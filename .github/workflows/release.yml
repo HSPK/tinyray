@@ -112,7 +112,7 @@ jobs:
           # release does not depend on the macos-13 Intel runners, which are
           # being retired and queue for a long time when they are available at
           # all.
-          - runner: macos-14
+          - runner: macos-15
             target: universal2-apple-darwin
             manylinux: "off"
     steps:
