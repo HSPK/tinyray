@@ -90,17 +90,20 @@ fn unusable_listener(error: &std::io::Error) -> bool {
     // Other errors (including exhausted fds/memory and pending network
     // errors on Linux) don't invalidate the listening socket.
     #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
-    ) {
-        return true;
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
+        )
     }
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10038 | 10022)) {
-        return true;
+    {
+        matches!(error.raw_os_error(), Some(10038 | 10022))
     }
-    false
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 pub(super) async fn accept_loop(state: Arc<ServerState>, listener: Arc<TcpListener>) {

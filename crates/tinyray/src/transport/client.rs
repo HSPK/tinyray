@@ -1512,19 +1512,23 @@ impl ClientConnection {
         {
             return false;
         }
-        if self
-            .idle_connections
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |idle| {
-                (idle < MAX_IDLE_CONNECTIONS).then_some(idle + 1)
-            })
-            .is_ok()
-        {
-            state.counted_idle = true;
-            state.last_activity = TokioInstant::now();
-            false
-        } else {
-            true
+        let mut idle = self.idle_connections.load(Ordering::Relaxed);
+        while idle < MAX_IDLE_CONNECTIONS {
+            match self.idle_connections.compare_exchange_weak(
+                idle,
+                idle + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    state.counted_idle = true;
+                    state.last_activity = TokioInstant::now();
+                    return false;
+                }
+                Err(current) => idle = current,
+            }
         }
+        true
     }
 
     fn retire_malformed(&self) {

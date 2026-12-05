@@ -227,9 +227,17 @@ impl Drop for RpcBlobOwners {
         };
         // Only this guard can clear a live slot; forks may clear inherited
         // slots but never register another owner in the retired table.
-        if let Ok(raw) = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current.addr() == address).then_some(std::ptr::null_mut())
-        }) {
+        let raw = slot.load(Ordering::Acquire);
+        if raw.addr() == address
+            && slot
+                .compare_exchange(
+                    raw,
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
             unsafe { drop(Box::from_raw(raw)) };
         }
     }
