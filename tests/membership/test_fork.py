@@ -368,7 +368,9 @@ FORK_THEN_BOTH_CALL = textwrap.dedent(
             kid = tinyray.join("forkcli", "churn")
             kid.ready()
             os.write(go_w, b"x")          # 加入完了再一起开打，让重叠最大
-            bad = loop.run_until_complete(hammer("C", 400))   # 沿用同一个 loop
+            # Leave the inherited loop untouched: its selector/wakeup fds are shared.
+            child_loop = asyncio.new_event_loop()
+            bad = child_loop.run_until_complete(hammer("C", 400))
             os.write(
                 res_w,
                 f"CHILD carried={carried} reset={reset} {len(bad)} {bad[:2]}".encode()[:400],
