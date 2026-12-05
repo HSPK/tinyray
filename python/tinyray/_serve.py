@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
+import os
 import threading
 import traceback
 import typing
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Coroutine
+from contextvars import ContextVar
 from typing import Any
 
 import msgspec
@@ -24,7 +28,7 @@ from ._msgpack import (
     is_model_type,
     loads,
 )
-from ._rpc import MAX_BATCH, _batch_request_id
+from ._rpc import MAX_BATCH, _batch_request_id, _identity_parts
 
 
 class CallContext:
@@ -32,12 +36,12 @@ class CallContext:
 
     __slots__ = ("identity", "pool", "slot", "incarnation", "request_id")
 
-    def __init__(self, identity: str, request_id: str = ""):
+    def __init__(self, identity: str, request_id: str = "", *, seated: bool | None = None):
         self.identity = identity
         self.request_id = request_id
-        self.pool, _, seat = identity.partition("/")
-        seat, _, tenure = seat.partition("#")
-        self.slot = int(seat) if seat.isdigit() else None
+        self.pool, key, tenure = _identity_parts(identity)
+        # A legacy sender supplies only the token: keep its numeric-seat interpretation.
+        self.slot = int(key) if seated is not False and key.isdigit() else None
         self.incarnation = int(tenure) if tenure.isdigit() else 0
 
     def __repr__(self) -> str:
@@ -72,8 +76,10 @@ def scan(obj: Any) -> dict[str, Callable[..., Any]]:
     return out
 
 
-_SHAPES: dict[Any, tuple[dict[str, Any], inspect.Signature | None]] = {}
-_RAW_INPUTS: dict[Any, bool] = {}
+class _MethodShape(typing.NamedTuple):
+    hints: dict[str, Any]
+    signature: inspect.Signature | None
+    raw_inputs: bool
 
 
 class _RawCall(msgspec.Struct, forbid_unknown_fields=True):
@@ -84,30 +90,20 @@ class _RawCall(msgspec.Struct, forbid_unknown_fields=True):
 _decode_raw_call = msgspec.msgpack.Decoder(_RawCall).decode
 
 
-def _shape(fn: Callable[..., Any]) -> tuple[dict[str, Any], inspect.Signature | None]:
-    key = getattr(fn, "__func__", fn)
-    got = _SHAPES.get(key)
-    if got is None:
-        try:
-            hints = typing.get_type_hints(fn)
-        except Exception:
-            hints = {}
-        try:
-            sig: inspect.Signature | None = inspect.signature(fn)
-        except (TypeError, ValueError):
-            sig = None
-        got = _SHAPES[key] = (hints, sig)
-    return got
-
-
-def _takes_model(fn: Callable[..., Any]) -> bool:
-    key = getattr(fn, "__func__", fn)
-    if key not in _RAW_INPUTS:
-        hints, sig = _shape(fn)
-        _RAW_INPUTS[key] = sig is not None and any(
-            is_model_type(hints.get(name)) for name in sig.parameters
-        )
-    return _RAW_INPUTS[key]
+def _shape(fn: Callable[..., Any]) -> _MethodShape:
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
+    try:
+        sig: inspect.Signature | None = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    return _MethodShape(
+        hints,
+        sig,
+        sig is not None and any(is_model_type(hints.get(name)) for name in sig.parameters),
+    )
 
 
 def _coerce_value(value: Any, want: Any) -> Any:
@@ -117,7 +113,12 @@ def _coerce_value(value: Any, want: Any) -> Any:
 
 
 def _coerce(
-    fn: Callable[..., Any], payload: Any, caller: str = "", request_id: str = ""
+    fn: Callable[..., Any],
+    payload: Any,
+    caller: str = "",
+    request_id: str = "",
+    caller_seated: bool | None = None,
+    shape: _MethodShape | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Unpack an argument envelope and validate it against the Python signature."""
     raw_values = isinstance(payload, _RawCall)
@@ -143,7 +144,7 @@ def _coerce(
     else:
         args, kwargs = [payload], {}
 
-    hints, sig = _shape(fn)
+    hints, sig, _ = shape if shape is not None else _shape(fn)
     if sig is None:
         return args, kwargs
     kinds = inspect.Parameter
@@ -176,7 +177,7 @@ def _coerce(
 
     if injected:
         bound.apply_defaults()
-        context = CallContext(caller, request_id)
+        context = CallContext(caller, request_id, seated=caller_seated)
         bound = inspect.BoundArguments(
             sig,
             {
@@ -279,6 +280,25 @@ def _reply(
     )
 
 
+_loop_dispatchers: weakref.WeakSet[_Dispatch] = weakref.WeakSet()
+
+
+@atexit.register
+def _prepare_serving_exit() -> None:
+    for dispatcher in list(_loop_dispatchers):
+        dispatcher.begin_drain(exiting=True)
+
+
+async def _handler_result(
+    coro: Coroutine[Any, Any, Any],
+) -> tuple[Any, asyncio.CancelledError | None]:
+    # run_coroutine_threadsafe otherwise drops the handler's cancellation reason and traceback.
+    try:
+        return await coro, None
+    except asyncio.CancelledError as exc:
+        return None, exc
+
+
 class _Dispatch:
     def __init__(
         self,
@@ -290,9 +310,99 @@ class _Dispatch:
         self.identity = identity
         self.loop = loop
         self.still_ours: Callable[[], bool] = lambda: True
+        self._shapes: dict[str, _MethodShape] = {}
+        self._active: ContextVar[list[bool] | None] = ContextVar("tinyray_handler", default=None)
+        self._gate = threading.Lock()
+        self._dispatching = 0
+        self._closing_on_loop = False
+        self._loop_waiters: set[threading.Event] = set()
+        self._draining = False
+        self._exiting = False
+        self.pid = os.getpid()
+        if loop is not None:
+            _loop_dispatchers.add(self)
+
+    def begin_drain(self, *, exiting: bool = False) -> None:
+        if self.pid != os.getpid():
+            return
+        with self._gate:
+            self._exiting |= exiting
+            self._draining = True
+            for wake in self._loop_waiters:
+                wake.set()
+
+    def check_can_close(self) -> None:
+        active = self._active.get()
+        if active and active[0]:
+            raise RuntimeError("cannot leave or close a service from its own RPC handler")
+        loop = self.loop
+        if loop is None or self.pid != os.getpid():
+            return
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        with self._gate:
+            if self._loop_waiters and not (loop.is_running() or loop.is_closed() or self._exiting):
+                raise RuntimeError("resume the serving event loop to drain its unfinished handlers")
+            if caller_loop is loop:
+                if self._dispatching:
+                    raise RuntimeError(
+                        "cannot synchronously drain an active service on its event loop; "
+                        "await asyncio.to_thread(member.leave) or "
+                        "await asyncio.to_thread(server.close) instead"
+                    )
+                # A worker admitted by the transport must not schedule a new
+                # coroutine on this loop after we commit to a synchronous drain.
+                self._closing_on_loop = True
+
+    def _run_async(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        loop = self.loop
+        if loop is None:
+            return asyncio.run(coro)
+        with self._gate:
+            pending = None
+            if loop.is_running():
+                wrapped = _handler_result(coro)
+                try:
+                    pending = asyncio.run_coroutine_threadsafe(wrapped, loop)
+                except RuntimeError:
+                    wrapped.close()
+                    coro.close()
+                    raise
+                wake = threading.Event()
+                pending.add_done_callback(lambda _: wake.set())
+                self._loop_waiters.add(wake)
+                if self._draining:
+                    wake.set()
+        if pending is None:
+            return asyncio.run(coro)
+        try:
+            wake.wait()
+            # Normal calls never poll. Only a drain needs to notice a loop
+            # closing without delivering the coroutine's completion callback.
+            while not pending.done():
+                if loop.is_closed() or (self._exiting and not loop.is_running()):
+                    pending.cancel()
+                    raise RuntimeError("the serving event loop stopped before the handler finished")
+                wake.clear()
+                if not pending.done():
+                    wake.wait(timeout=0.1)
+            result, cancelled = pending.result()
+            if cancelled is not None:
+                raise cancelled
+            return result
+        finally:
+            with self._gate:
+                self._loop_waiters.discard(wake)
 
     def owned(self) -> bool:
         return self.still_ours()
+
+    def _shape_for(self, name: str, fn: Callable[..., Any]) -> _MethodShape:
+        if name not in self._shapes:
+            self._shapes[name] = _shape(fn)
+        return self._shapes[name]
 
     def __call__(
         self,
@@ -302,9 +412,42 @@ class _Dispatch:
         caller: str,
         request_id: str,
         batch_len: int | None,
+        caller_seated: bool | None = None,
+    ) -> _Reply:
+        with self._gate:
+            if self._closing_on_loop or self._exiting:
+                return _reply(
+                    _native.RPC_STATUS_CONCURRENCY_REFUSED,
+                    error_type="Busy",
+                    message="the service is closing",
+                )
+            self._dispatching += 1
+        # run_coroutine_threadsafe carries this context onto the serving loop.
+        # Invalidate copies inherited by background tasks when dispatch finishes.
+        active = [True]
+        token = self._active.set(active)
+        try:
+            return self._dispatch_call(
+                operation, method, raw, caller, request_id, batch_len, caller_seated
+            )
+        finally:
+            active[0] = False
+            self._active.reset(token)
+            with self._gate:
+                self._dispatching -= 1
+
+    def _dispatch_call(
+        self,
+        operation: str,
+        method: str | None,
+        raw: bytes,
+        caller: str,
+        request_id: str,
+        batch_len: int | None,
+        caller_seated: bool | None,
     ) -> _Reply:
         if operation == "batch":
-            return self._batch(raw, caller, request_id, batch_len)
+            return self._batch(raw, caller, request_id, batch_len, caller_seated)
         if operation != "call" or method is None:
             return _reply(
                 _native.RPC_STATUS_MALFORMED_PROTOCOL,
@@ -318,7 +461,7 @@ class _Dispatch:
                 error_type="AttributeError",
                 message=f"no method {method!r}",
             )
-        return self._call(fn, method, raw, caller, request_id)
+        return self._call(fn, method, raw, caller, request_id, caller_seated)
 
     def _call(
         self,
@@ -327,30 +470,30 @@ class _Dispatch:
         raw: bytes,
         caller: str,
         request_id: str,
+        caller_seated: bool | None,
     ) -> _Reply:
-        with blob_decode_scope():
-            payload = None
-            if raw and _takes_model(fn):
-                try:
-                    payload = _decode_raw_call(raw)
-                except msgspec.DecodeError:
-                    pass
-            if payload is None:
-                try:
-                    payload = loads(raw)
-                except (BlobError, TypeError) as exc:
-                    return _reply(
-                        _native.RPC_STATUS_CALLER_FAULT,
-                        error_type="TypeError",
-                        message=f"{name}(): malformed MessagePack: {exc}",
-                    )
-                except (msgspec.DecodeError, UnicodeError, ValueError, RecursionError) as exc:
-                    return _reply(
-                        _native.RPC_STATUS_CALLER_FAULT,
-                        error_type="ValidationError",
-                        message=f"{name}(): malformed MessagePack: {exc}",
-                    )
-            return self._invoke(fn, name, payload, caller, request_id)
+        payload = None
+        if raw and self._shape_for(name, fn).raw_inputs:
+            try:
+                payload = _decode_raw_call(raw)
+            except msgspec.DecodeError:
+                pass
+        if payload is None:
+            try:
+                payload = loads(raw)
+            except (BlobError, TypeError) as exc:
+                return _reply(
+                    _native.RPC_STATUS_CALLER_FAULT,
+                    error_type="TypeError",
+                    message=f"{name}(): malformed MessagePack: {exc}",
+                )
+            except (msgspec.DecodeError, UnicodeError, ValueError, RecursionError) as exc:
+                return _reply(
+                    _native.RPC_STATUS_CALLER_FAULT,
+                    error_type="ValidationError",
+                    message=f"{name}(): malformed MessagePack: {exc}",
+                )
+        return self._invoke(fn, name, payload, caller, request_id, caller_seated)
 
     def _invoke(
         self,
@@ -359,9 +502,14 @@ class _Dispatch:
         payload: Any,
         caller: str,
         request_id: str,
+        caller_seated: bool | None,
     ) -> _Reply:
         try:
-            args, kwargs = _coerce(fn, payload, caller, request_id)
+            # Raw model arguments are decoded individually but share one request budget.
+            with blob_decode_scope():
+                args, kwargs = _coerce(
+                    fn, payload, caller, request_id, caller_seated, self._shape_for(name, fn)
+                )
         except (BlobError, msgspec.ValidationError, TypeError, ValueError) as exc:
             return _reply(
                 _native.RPC_STATUS_CALLER_FAULT,
@@ -371,12 +519,8 @@ class _Dispatch:
         try:
             result = fn(*args, **kwargs)
             if inspect.iscoroutine(result):
-                loop = self.loop
-                if loop is None or not loop.is_running():
-                    result = asyncio.run(result)
-                else:
-                    result = asyncio.run_coroutine_threadsafe(result, loop).result()
-        except Exception as exc:
+                result = self._run_async(result)
+        except (Exception, asyncio.CancelledError) as exc:
             return _reply(
                 _native.RPC_STATUS_REMOTE_ERROR,
                 error_type=type(exc).__name__,
@@ -390,7 +534,7 @@ class _Dispatch:
                 payload,
                 blob_owners=blob_owners,
             )
-        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        except (BlobError, TypeError, ValueError, OverflowError, RecursionError) as exc:
             return _reply(
                 _native.RPC_STATUS_REMOTE_ERROR,
                 error_type="TypeError",
@@ -403,6 +547,7 @@ class _Dispatch:
         caller: str,
         request_id: str,
         batch_len: int | None,
+        caller_seated: bool | None,
     ) -> _Reply:
         try:
             payload = loads(raw)
@@ -495,6 +640,7 @@ class _Dispatch:
                 {"args": item["args"], "kwargs": item["kwargs"]},
                 caller,
                 _batch_request_id(request_id, index),
+                caller_seated,
             )
             if result[0] != _native.RPC_STATUS_SUCCESS:
                 return _reply(
@@ -556,6 +702,10 @@ class MethodServer:
     def still_ours(self, value: Callable[[], bool]) -> None:
         self._dispatch.still_ours = value
 
+    def bind_membership(self, client: _native.Client) -> None:
+        self.still_ours = lambda: client.accepted
+        self._srv.withdraw_on_failure(client)
+
     @property
     def methods(self) -> list[str]:
         return sorted(self.dispatch)
@@ -569,14 +719,23 @@ class MethodServer:
         self._endpoints.add(endpoint)
 
     def close(self) -> None:
+        self.check_can_close()
         if self._closed:
             return
-        self._closed = True
+        self._dispatch.begin_drain()
         self._srv.close()
+        self._closed = True
         for endpoint in self._endpoints:
             _native.rpc_drop_endpoint(endpoint)
         self._endpoints.clear()
         self.dispatch.clear()
+        self._dispatch._shapes.clear()
+
+    def check_can_close(self) -> None:
+        self._dispatch.check_can_close()
+
+    def prepare_exit(self) -> None:
+        self._dispatch.begin_drain(exiting=True)
 
     def abandon(self) -> None:
         self._closed = True

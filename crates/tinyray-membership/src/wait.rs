@@ -1,4 +1,4 @@
-use super::cache::{identity_matches, member_identity};
+use super::cache::{identity_matches, identity_parts, member_identity};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,8 +79,16 @@ impl CacheWaiter {
         slot: u64,
         previous: Option<String>,
         capture: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        if let Some(identity) = &previous {
+            if !matches!(identity_parts(identity), Some((name, seat, _)) if name == pool && seat == slot)
+            {
+                return Err(format!(
+                    "{identity:?} is not a canonical identity for seat {slot} of pool {pool:?}"
+                ));
+            }
+        }
+        Ok(Self {
             shared,
             pool,
             condition: WaitCondition::Replacement {
@@ -92,15 +100,15 @@ impl CacheWaiter {
                 }),
             },
             closed: AtomicBool::new(false),
-        }
+        })
     }
 
     fn observe(&self) -> WaitResult {
         let cache = self.shared.cache.read().unwrap();
         let cached = cache.get(&self.pool);
         let (total, version) = cached
-            .map(|pool| (pool.ids(false).len(), pool.version))
-            .unwrap_or((0, 0));
+            .map(|pool| (pool.ids(false).len(), pool.revision))
+            .unwrap_or_else(|| (0, self.shared.unseen_revision()));
         match &self.condition {
             WaitCondition::Count { filter, target } => {
                 let matched = cached
@@ -186,8 +194,8 @@ impl CacheWaiter {
         let cache = self.shared.cache.read().unwrap();
         let (total, version) = cache
             .get(&self.pool)
-            .map(|pool| (pool.ids(false).len(), pool.version))
-            .unwrap_or((0, 0));
+            .map(|pool| (pool.ids(false).len(), pool.revision))
+            .unwrap_or_else(|| (0, self.shared.unseen_revision()));
         WaitResult {
             status,
             view: None,
@@ -198,11 +206,18 @@ impl CacheWaiter {
     }
 
     pub fn check(&self, initial: bool) -> WaitResult {
-        if self.closed.load(Ordering::Relaxed) {
+        self.check_until(initial, false)
+    }
+
+    fn check_until(&self, initial: bool, expired: bool) -> WaitResult {
+        if self.closed.load(Ordering::Relaxed) || self.shared.leaving.load(Ordering::Relaxed) {
             return self.with_status(WaitStatus::Closed);
         }
         if !initial && !self.shared.accepted.load(Ordering::Relaxed) {
             return self.with_status(WaitStatus::Fenced);
+        }
+        if !initial && expired {
+            return self.with_status(WaitStatus::Timeout);
         }
         let result = self.observe();
         if result.status == WaitStatus::Ready {
@@ -219,28 +234,9 @@ impl CacheWaiter {
         let mut initial = initial;
         loop {
             let revision = self.shared.revision.lock().unwrap();
-            if self.closed.load(Ordering::Relaxed) {
-                return self.with_status(WaitStatus::Closed);
-            }
-            if initial {
-                let result = self.observe();
-                if result.status == WaitStatus::Ready {
-                    return result;
-                }
-                if !self.shared.accepted.load(Ordering::Relaxed) {
-                    return self.with_status(WaitStatus::Fenced);
-                }
-            } else {
-                if !self.shared.accepted.load(Ordering::Relaxed) {
-                    return self.with_status(WaitStatus::Fenced);
-                }
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return self.with_status(WaitStatus::Timeout);
-                }
-                let result = self.observe();
-                if result.status == WaitStatus::Ready {
-                    return result;
-                }
+            let result = self.check_until(initial, deadline.is_some_and(|d| Instant::now() >= d));
+            if result.status != WaitStatus::Pending {
+                return result;
             }
             initial = false;
             match deadline {
@@ -269,23 +265,17 @@ impl CacheWaiter {
             let notified = self.shared.revision_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !initial && deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-            {
-                return self.with_status(WaitStatus::Timeout);
-            }
-            let result = self.check(initial);
+            let result = self.check_until(
+                initial,
+                deadline.is_some_and(|d| tokio::time::Instant::now() >= d),
+            );
             if result.status != WaitStatus::Pending {
                 return result;
             }
             initial = false;
             match deadline {
                 Some(deadline) => {
-                    if tokio::time::timeout_at(deadline, &mut notified)
-                        .await
-                        .is_err()
-                    {
-                        return self.with_status(WaitStatus::Timeout);
-                    }
+                    let _ = tokio::time::timeout_at(deadline, &mut notified).await;
                 }
                 None => notified.await,
             }

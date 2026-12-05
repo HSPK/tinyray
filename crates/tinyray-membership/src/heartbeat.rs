@@ -1,4 +1,5 @@
 use super::*;
+use tinyray_proto::sync::{PageAssembly, SyncReply, SyncRequest};
 
 /// Leave the rest of the lease available for a timed-out request and a retry.
 pub fn coalesce_gap(requested_ms: u64, interval_ms: u64) -> Duration {
@@ -42,43 +43,88 @@ pub(super) fn configure_registry_stream(stream: &TcpStream) -> Result<(), String
 }
 
 pub(super) struct RegistryConnection {
+    _registration: RegisteredSocket,
     stream: TcpStream,
+    staged: PageAssembly,
+}
+
+struct RegisteredSocket {
     #[cfg(unix)]
     shared: Arc<Shared>,
     #[cfg(unix)]
     fd: i32,
 }
 
+impl RegisteredSocket {
+    fn new(_stream: &TcpStream, _shared: &Arc<Shared>) -> Self {
+        #[cfg(unix)]
+        {
+            let fd = _stream.as_raw_fd();
+            _shared.registry_fds.register(fd);
+            Self {
+                fd,
+                shared: _shared.clone(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+impl Drop for RegisteredSocket {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.shared.registry_fds.unregister(self.fd);
+    }
+}
+
 impl RegistryConnection {
+    fn pending(addr: std::net::SocketAddr, shared: &Arc<Shared>) -> std::io::Result<Self> {
+        // Mio starts a nonblocking connect without waiting. Retain the same
+        // owner across readiness, SO_ERROR, and subsequent beats so all paths
+        // unregister before closing the fd (including cancellation).
+        let pending = mio::net::TcpStream::connect(addr)?;
+        let stream = TcpStream::from_std(pending.into())?;
+        Ok(Self {
+            _registration: RegisteredSocket::new(&stream, shared),
+            stream,
+            staged: PageAssembly::default(),
+        })
+    }
+
     async fn connect(
         shared: Arc<Shared>,
         deadline: tokio::time::Instant,
         budget: Duration,
     ) -> Result<Self, String> {
-        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(&shared.endpoint))
+        use tokio::net::lookup_host;
+        let connect = async {
+            let mut last_error = None;
+            for addr in lookup_host(&shared.endpoint).await? {
+                let result = async {
+                    let connection = Self::pending(addr, &shared)?;
+                    connection.stream.writable().await?;
+                    if let Some(error) = connection.stream.take_error()? {
+                        return Err(error);
+                    }
+                    connection.stream.peer_addr()?;
+                    Ok(connection)
+                }
+                .await;
+                match result {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| std::io::Error::other("no addresses for registry")))
+        };
+        let connection = tokio::time::timeout_at(deadline, connect)
             .await
             .map_err(|_| format!("no reply within {}ms", budget.as_millis()))?
             .map_err(|e| format!("cannot reach it: {e}"))?;
-        configure_registry_stream(&stream)?;
-        #[cfg(unix)]
-        {
-            let fd = stream.as_raw_fd();
-            shared.registry_fds.register(fd);
-            shared.registry_connects.fetch_add(1, Ordering::Relaxed);
-            Ok(Self { stream, shared, fd })
-        }
-        #[cfg(not(unix))]
-        {
-            shared.registry_connects.fetch_add(1, Ordering::Relaxed);
-            Ok(Self { stream })
-        }
-    }
-}
-
-impl Drop for RegistryConnection {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        self.shared.registry_fds.unregister(self.fd);
+        configure_registry_stream(&connection.stream)?;
+        shared.registry_connects.fetch_add(1, Ordering::Relaxed);
+        Ok(connection)
     }
 }
 
@@ -108,10 +154,10 @@ pub(super) async fn post(
             shared.registry_reuses.fetch_add(1, Ordering::Relaxed);
             connection
         }
-        None => RegistryConnection::connect(shared, deadline, budget).await?,
+        None => RegistryConnection::connect(shared.clone(), deadline, budget).await?,
     };
 
-    let request = RegistryEnvelope::new(request_id, OP_BEAT, beat);
+    let request = SyncRequest::beat(request_id, beat, true);
     tokio::time::timeout_at(
         deadline,
         write_frame(&mut connection.stream, &request, MAX_REQUEST_FRAME_BYTES),
@@ -159,8 +205,14 @@ pub(super) async fn post(
     }
     match header.operation.as_str() {
         OP_BEAT_ACK => {
-            let envelope: RegistryEnvelope<BeatAck> = decode_message(&bytes)
+            let mut envelope: SyncReply<BeatAck> = decode_message(&bytes)
                 .map_err(|e| format!("the reply is not a BeatAck envelope: {e}"))?;
+            connection.staged.accept(beat, &mut envelope)?;
+            if envelope.payload.accepted && !beat.leaving {
+                if let Some(size) = envelope.member_size {
+                    let _ = shared.learned_size.set(size);
+                }
+            }
             Ok((envelope.payload, connection))
         }
         OP_ERROR => {
@@ -177,6 +229,40 @@ pub(super) async fn post(
     }
 }
 
+fn retry_delay(failures: u32, interval_ms: u64) -> Duration {
+    let cap = (10u64 << failures.saturating_sub(1).min(5)).min((interval_ms / 2).clamp(10, 250));
+    Duration::from_millis(fastrand::u64(cap / 2..=cap))
+}
+
+pub(super) fn record_ack(
+    s: &Shared,
+    ack: &BeatAck,
+    beat: &Beat,
+    showing: u64,
+    sent_ms: u64,
+) -> bool {
+    s.interval_ms.store(ack.ttl_ms / 4, Ordering::Relaxed);
+    s.hold_ms
+        .store((ack.ttl_ms / 4).clamp(50, 30_000), Ordering::Relaxed);
+    s.note_registry(ack);
+    let (alive, changed) = s.apply(ack);
+    if alive && !beat.leaving {
+        s.lease_until_ms
+            .store(sent_ms.saturating_add(ack.ttl_ms), Ordering::Release);
+    }
+    if changed {
+        s.ring();
+    }
+    s.beats_ok.fetch_add(1, Ordering::Release);
+    s.mark_ok();
+    if alive && !beat.leaving {
+        s.confirmed.fetch_max(showing, Ordering::Release);
+        s.publication_acked.store(true, Ordering::Release);
+    }
+    s.note_beat();
+    alive
+}
+
 pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
     // Two workers, fixed. tokio defaults to one per core, which on a 128-core
     // trainer node means 128 threads competing with the job for CPU.
@@ -189,14 +275,16 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
 
     rt.spawn(async move {
         let mut cancelled_last = false;
+        let mut failures = 0u32;
         let mut connection = None;
         loop {
-            if shared.leaving.load(Ordering::Relaxed) && shared.beats_ok.load(Ordering::Relaxed) > 0
-            {
+            if shared.leaving.load(Ordering::Relaxed) || !shared.accepted.load(Ordering::Relaxed) {
                 // One final beat carrying `leaving` was already sent by leave().
                 return;
             }
             let started = tokio::time::Instant::now();
+            let sent_ms = shared.started.elapsed().as_millis() as u64;
+            let startup = shared.beats_ok.load(Ordering::Acquire) == 0;
             let (mut beat, showing) = shared.compose();
             let interval = shared.interval_ms.load(Ordering::Relaxed);
             // The request that replaces a cancelled one is never parked. It
@@ -205,7 +293,10 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
             // the cost of not being allowed to cancel it: one RTT rather than
             // a whole hold. Measured as subscription latency going from 432ms
             // against a 500ms interval back under 125ms.
-            let hold = if cancelled_last {
+            let paging = connection
+                .as_ref()
+                .is_some_and(|c: &RegistryConnection| c.staged.pending());
+            let hold = if cancelled_last || paging {
                 0
             } else {
                 shared.hold_ms.load(Ordering::Relaxed)
@@ -222,6 +313,9 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
                 tokio::pin!(sending);
                 tokio::select! {
                     done = &mut sending => Some(done),
+                    // The parallel join request learned the real lease. Discard
+                    // the startup request and its pre-negotiation timeout.
+                    _ = shared.negotiated.notified(), if startup => continue,
                     _ = shared.wake.notified(), if hold > 0 => None,
                 }
             };
@@ -248,45 +342,21 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
             };
             match outcome {
                 Ok((ack, returned)) => {
+                    failures = 0;
                     let previous_epoch = shared.seen_epoch.load(Ordering::Relaxed);
                     let restarted = previous_epoch != 0 && previous_epoch != ack.epoch;
-                    shared.interval_ms.store(ack.ttl_ms / 4, Ordering::Relaxed);
-                    // Ask to be parked for the interval we would have slept.
-                    // Same number of requests as the polling this replaces;
-                    // the difference is that the answer now arrives when
-                    // something happens rather than when the timer says so.
-                    shared
-                        .hold_ms
-                        .store((ack.ttl_ms / 4).clamp(50, 30_000), Ordering::Relaxed);
-                    shared.note_registry(&ack);
-                    let (alive, changed) = shared.apply(&ack);
-                    shared.beats_ok.fetch_add(1, Ordering::Relaxed);
-                    shared.mark_ok();
-                    // Only an accepted beat left the state anywhere. A refusal
-                    // -- the seat taken by a later tenure, a state over the
-                    // size cap, a pool whose shape we disagree with -- comes
-                    // back as an ordinary reply with `accepted: false`, and
-                    // the registry never stored what it carried. Counting it
-                    // as confirmed made flush() report that the registry had
-                    // the state when it had refused it: measured as
-                    // test_flush_says_the_seat_was_taken returning instead of
-                    // raising, intermittently, depending on whether the loop
-                    // got a refusal in before it stopped.
-                    if alive {
-                        shared.confirmed.fetch_max(showing, Ordering::Relaxed);
-                    }
+                    let alive = record_ack(&shared, &ack, &beat, showing, sent_ms);
                     shared.acked.notify_one();
-                    shared.note_beat();
-                    if changed {
-                        shared.ring();
-                    }
                     if !alive {
                         // Superseded. Beating on would only be waiting for the
                         // replacement to die so we could take the seat back.
                         return;
                     }
-                    if !restarted {
+                    if !restarted || returned.staged.pending() {
                         connection = Some(returned);
+                    }
+                    if connection.as_ref().is_some_and(|c| c.staged.pending()) {
+                        continue;
                     }
                 }
                 // Losing the registry is survivable: lookups keep working from
@@ -296,31 +366,32 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
                     shared.beats_failed.fetch_add(1, Ordering::Relaxed);
                     *shared.last_error.lock().unwrap() = why;
                     shared.note_beat();
+                    failures = failures.saturating_add(1);
+                    if shared.hold_ms.load(Ordering::Relaxed) == 0 {
+                        shared.short_polls.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_delay(failures, interval)) => {},
+                        _ = shared.negotiated.notified(), if startup => {},
+                    }
+                    continue;
                 }
             }
-            // Whether to sleep is decided by what this loop *intends* to do,
-            // not by what the last request happened to ask for. Reading the
-            // per-request `hold` here confused an unparked replacement with a
-            // registry too old to park anything, and sent the loop to sleep
-            // for a whole interval -- unparked, so the registry could no
-            // longer reach it. Measured on a superseded member: it took 940ms
-            // to notice it had been fenced, against 1-2ms when parked.
-            if shared.hold_ms.load(Ordering::Relaxed) == 0 {
-                shared.short_polls.fetch_add(1, Ordering::Relaxed);
-                let ms = shared.interval_ms.load(Ordering::Relaxed).clamp(50, 30_000);
-                // Wake early if the process has something new to say.
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(ms), shared.wake.notified()).await;
-            } else {
-                // The wait now happens inside the request, so the only reason
-                // to pause is to keep a pool that changes constantly from
-                // turning this into a spin: the answer would come back at once
-                // every time, and we would ask again just as fast.
-                coalesce(&shared, started, true).await;
-            }
+            coalesce(&shared, started, true).await;
         }
     });
     rt
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn pending_registry_socket_is_tracked_before_await_and_retires_on_drop() {
+    let shared = Arc::new(super::tests::shared());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pending = RegistryConnection::pending(listener.local_addr().unwrap(), &shared).unwrap();
+    assert_eq!(shared.registry_fds.snapshot(), [pending.stream.as_raw_fd()]);
+    drop(pending);
+    assert!(shared.registry_fds.snapshot().is_empty());
 }
 
 /// Send one beat synchronously, used by join() and leave() so that arrival and
@@ -345,6 +416,7 @@ pub fn beat_once(
             return true;
         }
         let (mut beat, showing) = s.compose();
+        let sent_ms = s.started.elapsed().as_millis() as u64;
         // One-shot, with a caller waiting: never parked, and given the
         // caller's budget rather than the loop's. A fixed five seconds here
         // meant join(timeout=) could not make the call shorter -- only longer.
@@ -368,21 +440,9 @@ pub fn beat_once(
         };
         let out = match landed {
             Ok((ack, _connection)) => {
-                s.interval_ms.store(ack.ttl_ms / 4, Ordering::Relaxed);
-                s.hold_ms
-                    .store((ack.ttl_ms / 4).clamp(50, 30_000), Ordering::Relaxed);
-                s.note_registry(&ack);
-                let (alive, changed) = s.apply(&ack);
-                s.beats_ok.fetch_add(1, Ordering::Relaxed);
-                s.mark_ok();
-                // Same rule as the loop: a refusal is an ordinary reply that
-                // stored nothing, so it confirms nothing.
-                if alive {
-                    s.confirmed.fetch_max(showing, Ordering::Relaxed);
-                }
-                s.note_beat();
-                if changed {
-                    s.ring();
+                record_ack(&s, &ack, &beat, showing, sent_ms);
+                if stop_when_registered {
+                    s.negotiated.notify_one();
                 }
                 true
             }

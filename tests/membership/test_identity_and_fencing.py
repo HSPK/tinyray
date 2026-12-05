@@ -6,17 +6,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 import textwrap
 import threading
 import time
 
+import msgspec
 import pytest
 import tinyray
 from tinyray import _rpc
 
 from tests.support.ordering_proxy import OrderingProxy
+from tests.support.rpc_wire import exchange, request
 
 ECHO_CALLER = textwrap.dedent(
     """
@@ -93,6 +96,22 @@ def test_the_callee_is_told_who_called_without_being_passed_it(peer):
     assert got["slot"] == 3
     assert got["incarnation"] == peer.incarnation
     assert got["identity"] == f"caller/3#{peer.incarnation}"
+
+
+def test_string_only_rpc_preserves_legacy_seat_interpretation(peer):
+    server = tinyray.pool("svc").slot(0)
+    reply = exchange(
+        server.url,
+        request(caller="jobs/blue/0#77", target=server.identity, method="whoami"),
+    )
+    assert reply["status"] == "success", reply
+    assert msgspec.msgpack.decode(reply["body"]) == {
+        "identity": "jobs/blue/0#77",
+        "pool": "jobs/blue",
+        "slot": 0,
+        "incarnation": 77,
+        "request_id": "raw-1",
+    }
 
 
 def test_every_call_carries_a_request_id_that_names_that_attempt(peer):
@@ -438,29 +457,36 @@ def test_one_spelling_of_the_fencing_token(registry, kw, seated):
     就等于 `slot`（`ident = slot if slot is not None else random`），所以连
     `slot or ident` 都恰好是对的 —— 实测那个变异体三例全过。
     """
-    from tinyray import _rpc
 
     class S:
-        def whoami(self) -> str:
-            return "served"
+        def whoami(self, ctx: tinyray.CallContext):
+            return [ctx.identity, ctx.pool, ctx.slot, ctx.incarnation, ctx.request_id]
 
-    me = tinyray.join("tok", serves=S(), **kw)
+    name = "jobs/blue"
+    me = tinyray.join(name, serves=S(), **kw)
     try:
         me.ready()
         me.flush()
-        pool = tinyray.pool("tok")
+        pool = tinyray.pool(name)
         pool.until(lambda s: bool(s.ready()), timeout=10)
         handle = pool.all()[0]
 
         assert me.identity == handle.identity, "成员自己的说法和对端手里的不一样"
-        assert me.identity == _rpc._identity, "调用头里带的和成员自己的不一样"
         assert me.identity == me._server._srv.identity, "服务端用来比对的和成员自己的不一样"
+        expected = [me.identity, name, me.slot, me.incarnation]
+        *fields, request = handle.whoami()
+        assert fields == expected
+        assert request.startswith(me.identity + "-")
+        with tinyray.request_id("caller-check"):
+            assert asyncio.run(tinyray.abatch(handle, [tinyray.Call("whoami")])) == [
+                [*expected, "caller-check:0"]
+            ]
 
-        seat = me.identity.partition("/")[2].partition("#")[0]
+        seat = me.identity.removeprefix(name + "/").partition("#")[0]
         if seated:
             assert seat == str(kw["slot"]), f"座位号丢了: {me.identity}"
         else:
-            assert seat.isdigit() and int(seat) > 0, f"无座位的该用自己的 id: {me.identity}"
+            assert seat == str(handle.id), f"无座位的该用自己的 id: {me.identity}"
     finally:
         me.leave()
 

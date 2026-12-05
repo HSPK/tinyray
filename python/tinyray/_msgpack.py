@@ -264,6 +264,8 @@ def _prepare_bigints(value: Any, active: set[int]) -> Any:
     if type(value) is int and not -(1 << 63) <= value < (1 << 64):
         return msgspec.msgpack.Ext(_EXT_BIG_INT, str(value).encode("ascii"))
     kind = type(value)
+    if isinstance(value, tuple) and hasattr(kind, "_fields"):
+        kind = tuple
     if kind not in (list, tuple, set, frozenset, dict) and not (
         is_dataclass(value) and not isinstance(value, type)
     ):

@@ -1,5 +1,7 @@
 use super::*;
 
+static GLOBAL_REPLIES: ProcessLocal<Arc<FrameBudgets>> = ProcessLocal::new();
+
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: String,
@@ -53,8 +55,13 @@ pub struct ServerStats {
 pub struct Server {
     pid: u32,
     pub(super) runtime: Option<Arc<RuntimeOwner>>,
+    listener: Option<Arc<TcpListener>>,
     state: Arc<ServerState>,
     endpoint: String,
+}
+
+tokio::task_local! {
+    pub(crate) static SERVING: usize;
 }
 
 struct ServerState {
@@ -66,6 +73,8 @@ struct ServerState {
     global_connections: Arc<Semaphore>,
     frames: Arc<FrameBudgets>,
     global_frames: Arc<FrameBudgets>,
+    replies: Arc<FrameBudgets>,
+    global_replies: Arc<FrameBudgets>,
     blob_budget: Arc<BlobReplyBudget>,
     global_blob_budget: Arc<BlobReplyBudget>,
     max_blob_refs_per_reply: usize,
@@ -75,8 +84,13 @@ struct ServerState {
     counters: Arc<ServerCounters>,
     closed: AtomicBool,
     shutdown: Notify,
-    finished: (Mutex<bool>, Condvar),
-    fds: Mutex<HashSet<i32>>,
+    listener_failure: Mutex<ListenerFailure>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+    drained: Notify,
+    // Only the parent takes this gate, to exclude fd reuse during shutdown().
+    fd_gate: Mutex<()>,
+    inherited_connections: FdTable,
+    abandoned: AtomicBool,
 }
 
 #[derive(Default)]
@@ -152,6 +166,20 @@ impl Server {
                 SERVER_BULK_FRAME_BUDGET_BYTES,
             )),
             global_frames: server_global_frames(),
+            replies: Arc::new(FrameBudgets::new(
+                SERVER_FRAME_LIMIT,
+                SERVER_SMALL_FRAME_BUDGET_BYTES,
+                SERVER_BULK_FRAME_BUDGET_BYTES,
+            )),
+            global_replies: GLOBAL_REPLIES
+                .get_or_init(|| {
+                    Arc::new(FrameBudgets::new(
+                        GLOBAL_FRAME_LIMIT,
+                        GLOBAL_SMALL_FRAME_BUDGET_BYTES,
+                        GLOBAL_BULK_FRAME_BUDGET_BYTES,
+                    ))
+                })
+                .clone(),
             blob_budget: Arc::new(BlobReplyBudget::new(
                 config.max_unacked_blob_refs,
                 config.max_unacked_blob_bytes,
@@ -164,13 +192,26 @@ impl Server {
             counters: Arc::new(ServerCounters::default()),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
-            finished: (Mutex::new(false), Condvar::new()),
-            fds: Mutex::new(HashSet::new()),
+            listener_failure: Mutex::default(),
+            finished: Arc::new((Mutex::new(false), Condvar::new())),
+            drained: Notify::new(),
+            fd_gate: Mutex::new(()),
+            inherited_connections: FdTable::new(),
+            abandoned: AtomicBool::new(false),
         });
-        handle.spawn(accept_loop(state.clone(), listener));
+        let listener = Arc::new(listener);
+        let accepting = accept_loop(state.clone(), listener.clone());
+        // A handler may request shutdown without waiting for itself. Keep an
+        // owned runtime alive until the accept loop has drained those handlers.
+        let keep_alive = runtime.clone();
+        handle.spawn(async move {
+            accepting.await;
+            drop(keep_alive);
+        });
         Ok(Self {
             pid: std::process::id(),
             runtime,
+            listener: Some(listener),
             state,
             endpoint,
         })
@@ -205,18 +246,70 @@ impl Server {
         }
     }
 
-    pub fn close(&mut self) {
-        self.state.begin_close();
-        if std::process::id() == self.pid {
-            self.state.wait_finished();
+    #[doc(hidden)]
+    pub fn begin_close(&self) {
+        if std::process::id() != self.pid {
+            self.close_inherited_sockets();
+        } else {
+            self.state.begin_close(self.listener.as_deref());
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_drained(&self) {
+        let drained = self.state.drained.notified();
+        if !*self.state.finished.0.lock().unwrap() {
+            drained.await;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn drain(&self) {
+        self.begin_close();
+        if std::process::id() != self.pid {
+            return;
+        }
+        self.drain_handle().wait();
+    }
+
+    /// Stop serving and drain active requests. In this server's own dispatch
+    /// task, initiate shutdown instead: the accept loop drains after it returns.
+    pub fn close(&mut self) {
+        if std::process::id() != self.pid {
+            self.abandon();
+            return;
+        }
+        self.drain();
+        self.listener.take();
         self.runtime.take();
     }
 
+    #[doc(hidden)]
+    pub fn close_inherited_sockets(&self) -> bool {
+        if self.pid == std::process::id() || self.state.abandoned.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(listener) = &self.listener {
+            unsafe { libc::close(listener.as_raw_fd()) };
+        }
+        self.state.inherited_connections.close_all();
+        true
+    }
+
     pub fn abandon(&mut self) {
-        self.state.close_inherited_fds();
-        clear_inherited_rpc_blob_owners();
-        reset_blob_reply_budgets_after_fork();
+        if self.pid == std::process::id() {
+            return;
+        }
+        if self.close_inherited_sockets() {
+            clear_inherited_rpc_blob_owners();
+            reset_blob_reply_budgets_after_fork();
+        }
+        // Neither the reactor nor the listener may drop in the child: the
+        // fd number was closed above and may already have been reused.
+        if let Some(listener) = self.listener.take() {
+            std::mem::forget(listener);
+        }
         if let Some(runtime) = self.runtime.take() {
             std::mem::forget(runtime);
         }
@@ -225,48 +318,20 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if self.runtime.is_some() {
+        if self.pid != std::process::id() {
+            self.abandon();
+        } else if self.runtime.is_some() {
             self.close();
+        } else {
+            // A borrowed runtime may be running on this very thread.
+            self.begin_close();
         }
     }
 }
 
-impl ServerState {
-    fn begin_close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.shutdown.notify_waiters();
-            #[cfg(unix)]
-            for fd in self.fds.lock().unwrap().iter().copied() {
-                unsafe {
-                    libc::shutdown(fd, libc::SHUT_RDWR);
-                }
-            }
-        }
-    }
-
-    fn wait_finished(&self) {
-        let (lock, bell) = &self.finished;
-        let mut finished = lock.lock().unwrap();
-        while !*finished {
-            finished = bell.wait(finished).unwrap();
-        }
-    }
-
-    fn mark_finished(&self) {
-        let (lock, bell) = &self.finished;
-        *lock.lock().unwrap() = true;
-        bell.notify_all();
-    }
-
-    fn close_inherited_fds(&self) {
-        #[cfg(unix)]
-        for fd in self.fds.lock().unwrap().drain() {
-            unsafe {
-                libc::close(fd);
-            }
-        }
-    }
-}
+mod listener;
+pub(crate) use listener::ServerDrain;
+use listener::{accept_loop, ListenerFailure};
 
 struct ConnectionAdmission {
     _global: OwnedSemaphorePermit,
@@ -329,61 +394,14 @@ impl Drop for Flight {
     }
 }
 
-async fn accept_loop(state: Arc<ServerState>, listener: TcpListener) {
-    #[cfg(unix)]
-    state.fds.lock().unwrap().insert(listener.as_raw_fd());
-    let mut connections = JoinSet::new();
-    loop {
-        if state.closed.load(Ordering::Acquire) {
-            break;
-        }
-        tokio::select! {
-            _ = state.shutdown.notified() => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    let Some(admission) = try_admit_connection(
-                        &state.global_connections,
-                        &state.connection_admission,
-                    ) else {
-                        state.counters.connections_refused.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
-                    let _ = stream.set_nodelay(true);
-                    connections.spawn(serve_connection(
-                        state.clone(),
-                        stream,
-                        admission,
-                    ));
-                }
-                Err(_) if state.closed.load(Ordering::Acquire) => break,
-                Err(error) => {
-                    eprintln!("tinyray Rust service accept failed: {error}");
-                    break;
-                }
-            },
-            joined = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(error)) = joined {
-                    eprintln!("tinyray Rust service connection failed: {error}");
-                }
-            }
-        }
-    }
-    state.closed.store(true, Ordering::Release);
-    state.shutdown.notify_waiters();
-    while connections.join_next().await.is_some() {}
-    #[cfg(unix)]
-    state.fds.lock().unwrap().remove(&listener.as_raw_fd());
-    drop(listener);
-    state.mark_finished();
-}
-
 struct ServerConnection {
     writer: AsyncMutex<Option<OwnedWriteHalf>>,
     closed: AtomicBool,
     shutdown: Notify,
     activity: Notify,
-    cancellations: Mutex<HashMap<String, CancellationToken>>,
-    blob_responses: Mutex<HashMap<String, BlobResponseLease>>,
+    requests: Mutex<RequestState>,
+    global_replies: Arc<FrameBudgets>,
+    replies: Arc<FrameBudgets>,
     blob_budget: Arc<BlobReplyBudget>,
     server_blob_budget: Arc<BlobReplyBudget>,
     process_blob_budget: Arc<BlobReplyBudget>,
@@ -391,41 +409,93 @@ struct ServerConnection {
     max_blob_bytes_per_reply: usize,
 }
 
+#[derive(Default)]
+struct RequestState {
+    active: HashMap<String, CancellationToken>,
+    blobs: HashMap<String, BlobResponseLease>,
+}
+
 impl ServerConnection {
-    async fn write(&self, reply: RpcReply) -> bool {
-        let bytes = match encode_message(&reply, MAX_RPC_FRAME_BYTES) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                self.blob_responses
-                    .lock()
-                    .unwrap()
-                    .remove(&reply.request_id);
-                return false;
-            }
-        };
-        let mut writer = self.writer.lock().await;
-        let Some(writer) = writer.as_mut() else {
-            self.blob_responses
-                .lock()
-                .unwrap()
-                .remove(&reply.request_id);
-            return false;
-        };
-        let written = matches!(
-            tokio::time::timeout(
-                SERVER_WRITE_TIMEOUT,
-                write_frame_bytes(writer, &bytes, MAX_RPC_FRAME_BYTES)
-            )
-            .await,
-            Ok(Ok(()))
-        );
-        if !written {
-            self.blob_responses
-                .lock()
-                .unwrap()
-                .remove(&reply.request_id);
+    fn new(state: &ServerState, writer: OwnedWriteHalf) -> Self {
+        Self {
+            writer: AsyncMutex::new(Some(writer)),
+            closed: AtomicBool::new(false),
+            shutdown: Notify::new(),
+            activity: Notify::new(),
+            requests: Mutex::default(),
+            global_replies: state.global_replies.clone(),
+            replies: state.replies.clone(),
+            blob_budget: Arc::new(BlobReplyBudget::new(
+                state.max_connection_blob_refs,
+                state.max_connection_blob_bytes,
+            )),
+            server_blob_budget: state.blob_budget.clone(),
+            process_blob_budget: state.global_blob_budget.clone(),
+            max_blob_refs_per_reply: state.max_blob_refs_per_reply,
+            max_blob_bytes_per_reply: state.max_blob_bytes_per_reply,
         }
-        written
+    }
+
+    fn prepare(&self, reply: &RpcReply) -> Option<AdmittedFrame> {
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.len() > MAX_RPC_FRAME_BYTES - self.0 {
+                    return Err(std::io::Error::other("RPC reply exceeds frame limit"));
+                }
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut length = Count(0);
+        rmp_serde::encode::write_named(&mut length, reply).ok()?;
+        let admission = try_admit_frame(&self.global_replies, &self.replies, length.0)?;
+        let mut bytes = Vec::with_capacity(length.0);
+        rmp_serde::encode::write_named(&mut bytes, reply).ok()?;
+        Some(AdmittedFrame { bytes, admission })
+    }
+
+    async fn write(&self, reply: RpcReply) {
+        let frame = self.prepare(&reply);
+        drop(reply);
+        self.write_prepared(frame, None).await;
+    }
+
+    async fn write_prepared(&self, frame: Option<AdmittedFrame>, active: Option<&str>) {
+        let Some(frame) = frame else {
+            // A handler may have already run: never report overload here as
+            // a retryable pre-dispatch refusal.
+            self.close();
+            return;
+        };
+        let mut slot = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(mut writer) = slot.take() else {
+            return;
+        };
+        if let Some(id) = active {
+            // Once this writer has the stream, a reused ID's reply cannot
+            // overtake ours. Retire before the peer can observe our frame.
+            self.requests.lock().unwrap().active.remove(id);
+        }
+        let shutdown = self.shutdown.notified();
+        let written = !self.closed.load(Ordering::Acquire)
+            && tokio::select! {
+                _ = shutdown => false,
+                result = tokio::time::timeout(SERVER_WRITE_TIMEOUT,
+                    write_frame_bytes(&mut writer, &frame.bytes, MAX_RPC_FRAME_BYTES)) => matches!(result, Ok(Ok(()))),
+            };
+        if written {
+            *slot = Some(writer);
+        } else {
+            // Never put a possibly partial frame's stream back into service.
+            self.close();
+        }
     }
 
     fn admit_blob_response(&self, reply: &mut RpcReply, blob_owners: Vec<BlobRef>) {
@@ -497,7 +567,11 @@ impl ServerConnection {
             }
         };
         reply.blob_refs = true;
-        self.blob_responses.lock().unwrap().insert(
+        let mut requests = self.requests.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        requests.blobs.insert(
             reply.request_id.clone(),
             BlobResponseLease {
                 _owners: owners,
@@ -513,7 +587,7 @@ impl ServerConnection {
     }
 
     fn acknowledge_blobs(&self, request_id: &str) {
-        self.blob_responses.lock().unwrap().remove(request_id);
+        self.requests.lock().unwrap().blobs.remove(request_id);
         self.activity.notify_waiters();
     }
 
@@ -526,26 +600,36 @@ impl ServerConnection {
         reply.payload.clear();
     }
 
-    fn has_unacknowledged_blobs(&self, request_id: &str) -> bool {
-        self.blob_responses.lock().unwrap().contains_key(request_id)
+    fn id_conflict(&self, request_id: &str) -> Option<&'static str> {
+        let state = self.requests.lock().unwrap();
+        if state.active.contains_key(request_id) {
+            Some("request id is already in flight")
+        } else if state.blobs.contains_key(request_id) {
+            Some("request id still owns an unacknowledged BlobRef response")
+        } else {
+            None
+        }
     }
 
-    fn read_deadline(&self) -> TokioInstant {
-        let responses = self.blob_responses.lock().unwrap();
-        responses
+    fn blob_deadline(&self) -> Option<TokioInstant> {
+        self.requests
+            .lock()
+            .unwrap()
+            .blobs
             .values()
             .map(|lease| lease.expires_at)
             .min()
             .map(TokioInstant::from_std)
-            .unwrap_or_else(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            for token in self.cancellations.lock().unwrap().values() {
+            let mut requests = self.requests.lock().unwrap();
+            for token in requests.active.values() {
                 token.cancel();
             }
-            self.blob_responses.lock().unwrap().clear();
+            requests.blobs.clear();
+            drop(requests);
             self.shutdown.notify_waiters();
             self.activity.notify_waiters();
         }
@@ -562,39 +646,49 @@ enum ServerConnectionEvent {
 
 async fn wait_server_readable(
     reader: &mut OwnedReadHalf,
-    deadline: TokioInstant,
+    deadline: Option<TokioInstant>,
 ) -> Result<std::io::Result<()>, tokio::time::error::Elapsed> {
-    tokio::time::timeout_at(deadline, reader.readable()).await
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,
+        None => Ok(reader.readable().await),
+    }
+}
+
+struct ServerReader {
+    state: Arc<ServerState>,
+    reader: OwnedReadHalf,
+}
+
+impl ServerReader {
+    fn new(state: Arc<ServerState>, reader: OwnedReadHalf) -> Self {
+        #[cfg(unix)]
+        state
+            .inherited_connections
+            .register(reader.as_ref().as_raw_fd());
+        Self { state, reader }
+    }
+}
+
+impl Drop for ServerReader {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _guard = self.state.fd_gate.lock().unwrap();
+            self.state
+                .inherited_connections
+                .unregister(self.reader.as_ref().as_raw_fd());
+        }
+    }
 }
 
 async fn serve_connection(
-    state: Arc<ServerState>,
-    stream: TcpStream,
+    mut tracked: ServerReader,
+    writer: OwnedWriteHalf,
     _admission: ConnectionAdmission,
 ) {
-    #[cfg(unix)]
-    let fd = stream.as_raw_fd();
-    #[cfg(not(unix))]
-    let fd = 0;
-    state.fds.lock().unwrap().insert(fd);
-    let (mut reader, writer) = stream.into_split();
-    let connection = Arc::new(ServerConnection {
-        writer: AsyncMutex::new(Some(writer)),
-        closed: AtomicBool::new(false),
-        shutdown: Notify::new(),
-        activity: Notify::new(),
-        cancellations: Mutex::new(HashMap::new()),
-        blob_responses: Mutex::new(HashMap::new()),
-        blob_budget: Arc::new(BlobReplyBudget::new(
-            state.max_connection_blob_refs,
-            state.max_connection_blob_bytes,
-        )),
-        server_blob_budget: state.blob_budget.clone(),
-        process_blob_budget: state.global_blob_budget.clone(),
-        max_blob_refs_per_reply: state.max_blob_refs_per_reply,
-        max_blob_bytes_per_reply: state.max_blob_bytes_per_reply,
-    });
-    let active_ids = Arc::new(Mutex::new(HashSet::new()));
+    let state = &tracked.state;
+    let reader = &mut tracked.reader;
+    let connection = Arc::new(ServerConnection::new(state, writer));
     let mut requests = JoinSet::new();
     loop {
         while let Some(joined) = requests.try_join_next() {
@@ -603,6 +697,9 @@ async fn serve_connection(
                 break;
             }
         }
+        let server_shutdown = state.shutdown.notified();
+        let peer_shutdown = connection.shutdown.notified();
+        tokio::pin!(server_shutdown, peer_shutdown);
         if state.closed.load(Ordering::Acquire) || connection.closed.load(Ordering::Acquire) {
             break;
         }
@@ -610,28 +707,21 @@ async fn serve_connection(
         let activity = connection.activity.notified();
         tokio::pin!(activity);
         activity.as_mut().enable();
-        let deadline = connection.read_deadline();
-        let event = if requests.is_empty() {
-            tokio::select! {
-                _ = state.shutdown.notified() => ServerConnectionEvent::Shutdown,
-                _ = connection.shutdown.notified() => ServerConnectionEvent::Shutdown,
-                _ = activity => ServerConnectionEvent::Activity,
-                ready = wait_server_readable(&mut reader, deadline) => match ready {
-                    Ok(ready) => ServerConnectionEvent::Ready(ready),
-                    Err(_) => ServerConnectionEvent::TimedOut,
-                },
-            }
-        } else {
-            tokio::select! {
-                _ = state.shutdown.notified() => ServerConnectionEvent::Shutdown,
-                _ = connection.shutdown.notified() => ServerConnectionEvent::Shutdown,
-                _ = activity => ServerConnectionEvent::Activity,
-                joined = requests.join_next() => ServerConnectionEvent::Joined(joined),
-                ready = wait_server_readable(&mut reader, deadline) => match ready {
-                    Ok(ready) => ServerConnectionEvent::Ready(ready),
-                    Err(_) => ServerConnectionEvent::TimedOut,
-                },
-            }
+        let blob_deadline = connection.blob_deadline();
+        let deadline = blob_deadline.or_else(|| {
+            requests
+                .is_empty()
+                .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)
+        });
+        let event = tokio::select! {
+            _ = &mut server_shutdown => ServerConnectionEvent::Shutdown,
+            _ = &mut peer_shutdown => ServerConnectionEvent::Shutdown,
+            _ = activity => ServerConnectionEvent::Activity,
+            joined = requests.join_next(), if !requests.is_empty() => ServerConnectionEvent::Joined(joined),
+            ready = wait_server_readable(reader, deadline) => match ready {
+                Ok(ready) => ServerConnectionEvent::Ready(ready),
+                Err(_) => ServerConnectionEvent::TimedOut,
+            },
         };
         match event {
             ServerConnectionEvent::Shutdown | ServerConnectionEvent::TimedOut => break,
@@ -671,11 +761,13 @@ async fn serve_connection(
                 }
             },
         }
+        let frame_deadline = TokioInstant::now() + SERVER_FRAME_TIMEOUT;
+        let deadline = deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));
         let frame = tokio::select! {
-            _ = state.shutdown.notified() => break,
-            _ = connection.shutdown.notified() => break,
+            _ = server_shutdown => break,
+            _ = peer_shutdown => break,
             frame = read_server_frame_after_first(
-                &mut reader,
+                reader,
                 first[0],
                 &state.global_frames,
                 &state.frames,
@@ -738,6 +830,7 @@ async fn serve_connection(
                 break;
             }
         };
+        drop(frame.bytes);
         if let Err(error) = validate_request(&request) {
             connection
                 .write(RpcReply::error(
@@ -753,13 +846,13 @@ async fn serve_connection(
             connection.acknowledge_blobs(&request.request_id);
             continue;
         }
-        if connection.has_unacknowledged_blobs(&request.request_id) {
+        if let Some(message) = connection.id_conflict(&request.request_id) {
             connection
                 .write(RpcReply::error(
                     request.request_id,
                     RpcStatus::MalformedProtocol,
                     "ProtocolError",
-                    "request id still owns an unacknowledged BlobRef response",
+                    message,
                 ))
                 .await;
             break;
@@ -806,26 +899,10 @@ async fn serve_connection(
                 .await;
             continue;
         }
-        let duplicate = !active_ids
-            .lock()
-            .unwrap()
-            .insert(request.request_id.clone());
-        if duplicate {
-            connection
-                .write(RpcReply::error(
-                    request.request_id,
-                    RpcStatus::MalformedProtocol,
-                    "ProtocolError",
-                    "request id is already in flight",
-                ))
-                .await;
-            break;
-        }
         let permit = match &state.admission {
             Some(admission) => match admission.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
-                    active_ids.lock().unwrap().remove(&request.request_id);
                     state.counters.refused.fetch_add(1, Ordering::Relaxed);
                     connection
                         .write(RpcReply::error(
@@ -841,31 +918,47 @@ async fn serve_connection(
             None => None,
         };
         let token = CancellationToken::default();
-        connection
-            .cancellations
-            .lock()
-            .unwrap()
-            .insert(request.request_id.clone(), token.clone());
+        {
+            let mut requests = connection.requests.lock().unwrap();
+            if connection.closed.load(Ordering::Acquire) {
+                break;
+            }
+            requests
+                .active
+                .insert(request.request_id.clone(), token.clone());
+        }
         let state_for_request = state.clone();
         let connection_for_request = connection.clone();
-        let ids = active_ids.clone();
         requests.spawn(async move {
             let request_id = request.request_id.clone();
             let mut flight = Flight::new(state_for_request.counters.clone(), permit);
             let context = CallContext {
                 caller: Arc::from(request.caller),
+                caller_seated: request.caller_seated,
                 request_id: Arc::from(request_id.clone()),
                 target: Arc::from(request.target),
                 cancellation: token,
             };
-            let response = state_for_request
-                .service
-                .dispatch(ServiceRequest {
-                    context,
-                    operation: request.operation,
-                    method: request.method,
-                    batch_len: request.batch_len,
-                    payload: request.payload,
+            let request = ServiceRequest {
+                context,
+                operation: request.operation,
+                method: request.method,
+                batch_len: request.batch_len,
+                payload: request.payload,
+            };
+            let response = SERVING
+                .scope(Arc::as_ptr(&state_for_request) as usize, async {
+                    let service = &state_for_request.service;
+                    match &state_for_request.ownership {
+                        Some(owned) => {
+                            service
+                                .dispatch_checked(request, &|| {
+                                    crate::ServiceError::check_ownership(owned)
+                                })
+                                .await
+                        }
+                        None => service.dispatch(request).await,
+                    }
                 })
                 .await;
             let mut reply = RpcReply {
@@ -880,28 +973,33 @@ async fn serve_connection(
             };
             let blob_owners = response.blob_owners;
             connection_for_request.admit_blob_response(&mut reply, blob_owners);
-            flight.answered(reply.status != RpcStatus::Success);
+            let prepared = connection_for_request.prepare(&reply).or_else(|| {
+                connection_for_request.acknowledge_blobs(&request_id);
+                reply = RpcReply::error(
+                    &request_id,
+                    RpcStatus::Internal,
+                    "ReplyError",
+                    "RPC reply exceeds the frame limit or the bounded reply queue is full",
+                );
+                connection_for_request.prepare(&reply)
+            });
+            flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);
+            drop(reply);
+            drop(frame.admission);
             drop(flight);
-            if !connection_for_request.write(reply).await {
-                connection_for_request.close();
-            }
             connection_for_request
-                .cancellations
-                .lock()
-                .unwrap()
-                .remove(&request_id);
-            ids.lock().unwrap().remove(&request_id);
+                .write_prepared(prepared, Some(&request_id))
+                .await;
         });
     }
     connection.close();
     connection.writer.lock().await.take();
     while requests.join_next().await.is_some() {}
-    state.fds.lock().unwrap().remove(&fd);
 }
 
 struct AdmittedFrame {
     bytes: Vec<u8>,
-    _admission: FrameAdmission,
+    admission: FrameAdmission,
 }
 
 enum ServerFrameError {
@@ -948,10 +1046,7 @@ async fn read_server_frame_after_first<R: tokio::io::AsyncRead + Unpin>(
         .await
         .map_err(|_| ServerFrameError::TimedOut)?
         .map_err(ServerFrameError::Frame)?;
-    Ok(AdmittedFrame {
-        bytes,
-        _admission: admission,
-    })
+    Ok(AdmittedFrame { bytes, admission })
 }
 
 #[derive(Deserialize)]
@@ -962,6 +1057,8 @@ struct BorrowedRpcRequest<'a> {
     request_id: String,
     #[serde(rename = "from")]
     caller: String,
+    #[serde(default)]
+    caller_seated: Option<bool>,
     #[serde(rename = "to")]
     target: String,
     #[serde(rename = "op")]
@@ -978,6 +1075,7 @@ struct ServerRpcRequest {
     protocol: u16,
     request_id: String,
     caller: String,
+    caller_seated: Option<bool>,
     target: String,
     operation: RpcOperation,
     method: Option<String>,
@@ -992,6 +1090,7 @@ fn decode_server_request(bytes: &[u8]) -> Result<ServerRpcRequest, FrameError> {
         protocol: request.protocol,
         request_id: request.request_id,
         caller: request.caller,
+        caller_seated: request.caller_seated,
         target: request.target,
         operation: request.operation,
         method: request.method,
@@ -1042,6 +1141,7 @@ fn validate_request(request: &ServerRpcRequest) -> Result<(), String> {
             if request.method.is_some()
                 || request.batch_len.is_some()
                 || !request.caller.is_empty()
+                || request.caller_seated.is_some()
                 || !request.target.is_empty()
                 || !request.payload.is_empty()
             {
@@ -1051,6 +1151,12 @@ fn validate_request(request: &ServerRpcRequest) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod fork_tests;
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1080,24 +1186,6 @@ mod tests {
         assert!(try_admit_connection(&global, &server).is_none());
         drop(first);
         assert!(try_admit_connection(&global, &server).is_some());
-    }
-
-    #[test]
-    fn rpc_runtime_owns_one_worker_pool_for_client_and_server() {
-        let runtime = RpcRuntime::new(2).unwrap();
-        let client = runtime.client();
-        let mut server = runtime
-            .start_server(
-                ServerConfig::new("127.0.0.1:0", "shared-runtime/0#1"),
-                Arc::new(crate::service::Router::new()),
-            )
-            .unwrap();
-
-        let client_runtime = client.runtime_owner().unwrap();
-        let server_runtime = server.runtime.as_ref().unwrap();
-        assert!(Arc::ptr_eq(&runtime.owner, client_runtime));
-        assert!(Arc::ptr_eq(&runtime.owner, server_runtime));
-        server.close();
     }
 
     #[test]
@@ -1143,7 +1231,9 @@ mod tests {
         let (mut reader, _) = stream.into_split();
         let started = TokioInstant::now();
         let deadline = started + Duration::from_secs(1);
-        assert!(wait_server_readable(&mut reader, deadline).await.is_err());
+        assert!(wait_server_readable(&mut reader, Some(deadline))
+            .await
+            .is_err());
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         drop(writer);
     }
@@ -1157,10 +1247,13 @@ mod tests {
         let (stream, _) = listener.accept().await.unwrap();
         let (mut reader, _) = stream.into_split();
         writer.write_all(&[0x7f]).await.unwrap();
-        wait_server_readable(&mut reader, TokioInstant::now() + Duration::from_secs(1))
-            .await
-            .unwrap()
-            .unwrap();
+        wait_server_readable(
+            &mut reader,
+            Some(TokioInstant::now() + Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let mut first = [0u8; 1];
         assert_eq!(reader.try_read(&mut first).unwrap(), 1);
         assert_eq!(first, [0x7f]);

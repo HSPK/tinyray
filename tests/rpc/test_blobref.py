@@ -72,6 +72,10 @@ class BlobService:
         self.calls += 1
         return len(values)
 
+    def nested(self, values: list[tinyray.BlobRef]):
+        with self.peer.make_blob() as reply:
+            return [len(values), bytes(reply)]
+
     def typed_blob(self, value: BlobBox) -> int:
         return len(value.data)
 
@@ -329,6 +333,20 @@ def test_decoder_budget_rejects_before_handler_invocation(blob_peer, monkeypatch
     assert service.calls == before
     source.close()
     other.close()
+
+
+def test_nested_rpc_has_its_own_blob_budget_but_batch_items_share_one(blob_peer, monkeypatch):
+    service, handle = blob_peer
+    service.peer = handle
+    monkeypatch.setattr(_msgpack, "_MAX_BLOB_REFS_PER_MESSAGE", 2)
+    with tinyray.blob(b"one") as ref:
+        expected = [2, b"made-by-handler"]
+        assert handle.nested([ref, ref]) == expected
+        assert tinyray.batch(handle, [tinyray.Call("nested", ([ref, ref],))]) == [expected]
+        before = service.calls
+        with pytest.raises(TypeError, match="BlobRef values"):
+            tinyray.batch(handle, [tinyray.Call("count_blobs", ([ref],))] * 3)
+        assert service.calls == before
 
 
 def test_public_from_descriptor_is_process_bounded():
@@ -757,6 +775,31 @@ def test_partial_batch_missing_method_keeps_completed_blob(blob_peer):
     assert len(completed) == 1
     assert bytes(completed[0]) == b"made-by-handler"
     completed[0].close()
+
+
+def test_closed_result_is_a_remote_encoding_error_even_in_a_batch(blob_peer):
+    service, handle = blob_peer
+    service.retained = tinyray.blob(b"already closed")
+    service.retained.close()
+    with pytest.raises(tinyray.RemoteError, match="closed BlobRef") as single:
+        handle.retained_blob()
+    assert single.value.type == "TypeError"
+
+    with pytest.raises(tinyray.BatchError) as batch:
+        tinyray.batch(
+            handle,
+            [tinyray.Call("make_blob"), tinyray.Call("retained_blob"), tinyray.Call("make_blob")],
+        )
+    assert batch.value.failed_index == 1
+    assert isinstance(batch.value.cause, tinyray.RemoteError)
+    assert batch.value.cause.type == single.value.type
+    (completed,) = batch.value.completed_results
+    try:
+        assert bytes(completed) == b"made-by-handler"
+    finally:
+        completed.close()
+    assert service.calls == 1
+    assert handle.count_blobs([]) == 0
 
 
 def test_partial_batch_fencing_keeps_completed_blob():

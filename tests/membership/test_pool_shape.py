@@ -10,6 +10,8 @@ import time
 import pytest
 import tinyray
 
+from tests.support.registry_wire import beat
+
 HOLD = textwrap.dedent(
     """
     import sys, tinyray
@@ -55,6 +57,19 @@ def test_not_declaring_a_size_is_not_a_disagreement(opened):
     with tinyray.join("t", "collective", slot=1) as m:
         m.ready()
         assert tinyray.pool("t")._c.pool_info("t")[2] == 4
+
+
+def test_omitting_size_cannot_freeze_an_epoch_with_an_out_of_range_rank(long_lease):
+    with tinyray.join("ranks", "collective", slot=0, size=2) as first:
+        first.ready().flush()
+        pool = tinyray.pool("ranks")
+        arriving = {"pool": "ranks", "policy": "collective", "incarnation": 1, "ready": True}
+        refused = beat(long_lease.endpoint, dict(arriving, slot=2, id=2))
+        assert not refused["accepted"] and "outside a world of 2" in refused["refused"]
+        with pytest.raises(TimeoutError):
+            pool.epoch(timeout=0.1)
+        assert beat(long_lease.endpoint, dict(arriving, slot=1, id=1))["accepted"]
+        assert [h.slot for h in pool.epoch(timeout=10).members] == [0, 1]
 
 
 def test_an_empty_pool_can_be_reshaped(registry):

@@ -38,8 +38,8 @@ tinyray --listen 127.0.0.1:8760
   on the wrong process.
 - **Who should I talk to** -- find by name, by seat or by filtering on state,
   then call the method directly.
-- **Roll call together** -- freeze one round's roster so every rank is handed
-  the same list.
+- **Roll call together** -- freeze a local roster and compare its fingerprint
+  across ranks before building a group.
 
 From 0.18, method calls and registry traffic both use native length-prefixed
 MessagePack over TCP. Method endpoints are bare `host:port`, connections are
@@ -59,10 +59,10 @@ safe to run twice.
 
 ## Status
 
-**0.18.0 is out** ([PyPI](https://pypi.org/project/tinyray/)). The native
-transport keeps standard dataclass and typed-container RPC values while
-intentionally removing Pydantic integration. Wheels target py3.10-3.13 on
-Linux x86_64 / aarch64 and macOS universal2.
+**0.19.0 is out** ([PyPI](https://pypi.org/project/tinyray/)). Large rosters
+can synchronize in pages, with stronger restart-safe watches, RPC delivery
+classification, concurrent shutdown and fork resource isolation. Wheels target
+py3.10-3.13 on Linux x86_64 / aarch64 and macOS universal2.
 
 Multi-host and scale are both measured: three containers across network
 namespaces discovered and called each other with matching fingerprints;

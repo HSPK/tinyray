@@ -1,7 +1,8 @@
 # Examples
 
-Every file runs on its own with no arguments. Each starts a registry on a free
-port, spawns the processes it needs, asserts what it claims, and cleans up.
+Every file runs on its own with no arguments. Its registry binds an ephemeral
+port and reports the address before any roles start. The restart example reuses
+that address. Each driver cleans up its own child processes.
 
 ```bash
 maturin develop --release      # the registry ships in the wheel
@@ -29,7 +30,7 @@ cargo run --release -p tinyray --example rust_service -- \
 
 | | What it shows |
 |---|---|
-| [02_weight_rollout](02_weight_rollout.py) | `serving`: an engine loading weights is present but must not be picked |
+| [02_weight_rollout](02_weight_rollout.py) | Readiness routes requests; the handler checks installed weights even for calls through an old handle |
 | [03_shard_router](03_shard_router.py) | `stateful`: reaching the wrong seat corrupts data, so an empty seat raises |
 | [04_singleton_leader](04_singleton_leader.py) | Election with `exclusive=True`, and why the default is the opposite |
 | [17_two_layer_dp](17_two_layer_dp.py) | `collective` inside `stateful`: losing a rank ends one group, not the job |
@@ -57,7 +58,7 @@ cargo run --release -p tinyray --example rust_service -- \
 | | What it shows |
 |---|---|
 | [05_elastic_dp](05_elastic_dp.py) | Rebuilding with `epoch(min=)`, and why the first round must be strict |
-| [dataloader_to_trainer](dataloader_to_trainer.py) | A 4 MB batch and a 103-byte handover note |
+| [dataloader_to_trainer](dataloader_to_trainer.py) | A 4 MB batch and a short handover note. Ranks acknowledge all steps in shared storage before anyone leaves the round. |
 
 ## Shape and scale
 
@@ -66,14 +67,14 @@ cargo run --release -p tinyray --example rust_service -- \
 | [10_backpressure](10_backpressure.py) | Refusing work instead of queueing it into staleness |
 | [16_cross_node](16_cross_node.py) | Advertising an address peers can reach, with no loopback fallback |
 | [18_observability](18_observability.py) | Everything worth looking at when something is wrong |
-| [19_pool_size_guard](19_pool_size_guard.py) | Memory tracks members × subscribers, measured |
+| [19_pool_size_guard](19_pool_size_guard.py) | Registry RSS at a verified load: every member has registered and every watcher has observed the full roster before sampling |
 
 ## Whole systems
 
 | | What it shows |
 |---|---|
-| [async_rl_fleet](async_rl_fleet.py) | Four kinds of member at once, with one killed mid-flight |
-| [agent_pool/](agent_pool/) | An agent tier from a real framework, ported over: 532 lines of membership plumbing gone |
+| [async_rl_fleet](async_rl_fleet.py) | One agent crashes holding DP 0's first lease. The fleet verifies that the dispatcher reclaims it and every task contributes exactly one result. |
+| [agent_pool/](agent_pool/) | Ownership and reclaim use the worker's membership identity, not its display name. Each dispatch also has its own token, so a late result cannot win. |
 
 ## Notes
 

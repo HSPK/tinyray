@@ -7,6 +7,7 @@ use tinyray::{BlobRef, MemberBuilder, Router, ServiceError};
 #[derive(Serialize)]
 struct SeenContext {
     caller: String,
+    caller_seated: Option<bool>,
     request_id: String,
 }
 
@@ -98,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .typed_no_args("context", |context| async move {
             Ok(SeenContext {
                 caller: context.caller.to_string(),
+                caller_seated: context.caller_seated,
                 request_id: context.request_id.to_string(),
             })
         })?
@@ -109,6 +111,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?
         .typed_no_args::<(), _, _>("fail", |_context| async move {
             Err(ServiceError::remote("RustError", "expected Rust failure"))
+        })?
+        .typed_no_args::<(), _, _>("busy", |_context| async move {
+            Err(ServiceError::Busy("method at capacity".into()))
         })?;
 
     let member = MemberBuilder::new(registry, pool)

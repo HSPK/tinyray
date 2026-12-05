@@ -7,7 +7,7 @@ import asyncio
 import tinyray
 
 
-def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop():
+def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop(monkeypatch):
     """构造 Pool 就是订阅，所以启动时建好要用的池子，热路径上就不必等。
 
     这个机制不能用墙钟时间钉：连接、Nagle 和调度优化已经把冷路径从 169ms 降到
@@ -43,6 +43,7 @@ def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop():
             return self.revision
 
     client = Client()
+    monkeypatch.setattr(tinyray, "_client", client)
     cold = tinyray.AsyncPool("cold", client)
     assert client.watched == ["cold"]
     cold._settle()

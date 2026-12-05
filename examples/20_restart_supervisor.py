@@ -74,18 +74,20 @@ def driver() -> int:
         me = tr.join("supervisor", "churn")
         me.ready()
         pools = {n: tr.pool(n) for n in ("env", "engine", "trainer")}
-        pools["trainer"].wait(count=2, timeout=25)
+        original_env = pools["env"].wait(name="e0", timeout=25)[0].identity
+        original_engine = pools["engine"].wait(name="g0", timeout=25)[0].identity
+        trainers = {h.identity for h in pools["trainer"].wait(count=2, timeout=25)}
 
         seen: dict[str, bool] = {}
         replaced = 0
         deadline = time.monotonic() + 14
         while time.monotonic() < deadline:
-            if not seen.get("env") and not pools["env"].all():
+            if not seen.get("env") and pools["env"].snapshot().get(original_env) is None:
                 seen["env"] = True
                 print("[supervisor] env gone -> replace it, nothing else to do", flush=True)
                 fleet.spawn(__file__, "env", "e1", 0, label="env1")
                 replaced += 1
-            if not seen.get("engine") and not pools["engine"].all():
+            if not seen.get("engine") and pools["engine"].snapshot().get(original_engine) is None:
                 seen["engine"] = True
                 print(
                     "[supervisor] engine gone -> replace it, but it stays out of "
@@ -94,7 +96,9 @@ def driver() -> int:
                 )
                 fleet.spawn(__file__, "engine", "g1", 0, label="engine1")
                 replaced += 1
-            if not seen.get("trainer") and len(pools["trainer"].all()) < 2:
+            if not seen.get("trainer") and trainers - {
+                h.identity for h in pools["trainer"].snapshot()
+            }:
                 seen["trainer"] = True
                 print(
                     "[supervisor] trainer gone -> the round is void; restart the "
@@ -113,8 +117,9 @@ def driver() -> int:
 
         # The replacements come back, and the engine only becomes eligible once
         # it has weights -- present is not the same as usable.
-        pools["env"].wait(count=1, timeout=15)
-        engine = pools["engine"].wait(count=1, timeout=15, model_version=5)[0]
+        env = pools["env"].wait(name="e1", timeout=15)[0]
+        engine = pools["engine"].wait(name="g1", timeout=15, model_version=5)[0]
+        assert env.identity != original_env and engine.identity != original_engine
         print(
             f"[supervisor] env is back; engine {engine.label} is back and now "
             f"reports model_version=5",

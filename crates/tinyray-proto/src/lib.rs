@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub mod limits;
 pub mod rpc;
+pub mod sync;
 pub mod wire;
 
 /// A member as seen by other processes. Being in a pool listing means alive,
@@ -61,6 +63,17 @@ pub const MAX_WATCH: usize = 64;
 /// Matches serde_json's default nesting ceiling, which was part of the
 /// registry and FFI input contract before the MessagePack cutover.
 pub const MAX_VALUE_DEPTH: usize = 128;
+
+/// Collective ranks use their slot as the registry key for ownership and fencing.
+pub fn collective_seat_error(policy: &str, id: u64, slot: Option<u64>) -> Option<String> {
+    if policy != "collective" || slot == Some(id) {
+        return None;
+    }
+    Some(match slot {
+        None => "a collective member must declare a slot".into(),
+        Some(slot) => format!("collective member id {id} must equal its slot {slot}"),
+    })
+}
 
 pub fn value_within_depth_limit(value: &Value) -> bool {
     let mut pending = vec![(value, 0usize)];
@@ -236,7 +249,8 @@ pub struct BeatAck {
 ///   2  honours `Beat.publication`: a delayed beat cannot roll back the
 ///      state, readiness or URL of the same incarnation
 ///   3  uses the native length-prefixed MessagePack registry transport
-pub const PROTOCOL: u32 = 3;
+///   4  supports opt-in, connection-scoped, bounded full snapshot pages
+pub const PROTOCOL: u32 = 4;
 
 #[cfg(test)]
 mod tests {

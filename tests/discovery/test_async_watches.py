@@ -10,6 +10,23 @@ import tinyray
 from tinyray._tinyray import Client
 
 
+def test_leave_from_worker_drains_waiters_on_their_own_loop(registry):
+    async def run():
+        with tinyray.join("off-loop") as member:
+            member.ready().flush()
+            watch = tinyray.apool(member.pool).achanges()
+            task = asyncio.create_task(anext(watch))
+            await asyncio.sleep(0)
+            bell = tinyray._loop_bell(member._c)
+            assert bell._waiters
+            await asyncio.to_thread(member.leave)
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(task, timeout=1)
+            assert bell._reader.closed and bell._writer.closed
+
+    asyncio.run(run(), debug=True)
+
+
 def test_async_rejoin_replaces_the_bell_and_releases_old_waiters(long_lease):
     async def run():
         first = tinyray.join("first")
@@ -64,9 +81,8 @@ def test_retired_async_operations_cannot_replace_the_current_bell(long_lease):
                             await anext(old_watch)
                         with pytest.raises(RuntimeError, match="has left"):
                             await first.await_fenced(timeout=1)
-                        async with old_pool.achanges(timeout=1) as retired:
-                            with pytest.raises(RuntimeError, match="has left"):
-                                await anext(retired)
+                        with pytest.raises(RuntimeError, match="membership that has left"):
+                            old_pool.achanges(timeout=1)
                         current.update(step=step).flush()
                         snapshot = await asyncio.wait_for(task, timeout=1)
                         assert snapshot.get(current.identity).state["step"] == step

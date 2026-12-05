@@ -54,7 +54,9 @@ me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
 me.ready()
 
 ep = tinyray.pool("trainer").epoch()   # 等人齐，然后冻住
-build_process_group(ep.members)        # 每个 rank 拿到的必然一样
+# 启动器提供的 rendezvous：本轮各 rank 的指纹不一致或等待超时就失败。
+require_agreed_roster(round_id, RANK, ep.roster, WORLD_SIZE)
+build_process_group(ep.members)
 
 def watchdog():                        # 训练循环里查是没用的：卡住的 rank 到不了
     while ep.valid:                    # 那一行。后台线程可以，因为 NCCL 阻塞时

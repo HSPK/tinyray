@@ -10,6 +10,7 @@ import textwrap
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import tinyray
@@ -268,7 +269,7 @@ def test_failed_join_releases_every_acquired_resource(registry, monkeypatch, fai
         with pytest.raises((ValueError, TypeError, tinyray.OldRegistryWarning)):
             tinyray.join("failed-start", serves=Ping(), **kwargs)
     assert tinyray._client is None
-    assert tinyray._method_server is None
+    assert tinyray._member is None
     for server in servers:
         assert server._closed
         with socket.socket() as connection:
@@ -291,6 +292,61 @@ def test_joining_twice_is_refused_rather_than_leaking_a_heartbeat(registry):
     me.leave()
     again = tinyray.join("env", "churn")  # allowed once the first one left
     again.leave()
+
+
+def test_concurrent_join_cannot_register_a_second_member(registry, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    native = tinyray._Client
+
+    def create(**kwargs):
+        if kwargs["pool"] == "first":
+            entered.set()
+            assert release.wait(5)
+        return native(**kwargs)
+
+    monkeypatch.setattr(tinyray, "_Client", create)
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        first = threads.submit(tinyray.join, "first")
+        try:
+            assert entered.wait(5)
+            with pytest.raises(RuntimeError, match="one process is one member"):
+                tinyray.join("second")
+        finally:
+            release.set()
+        with first.result(timeout=5) as member:
+            assert member.accepted
+            assert not tinyray.pool("second").snapshot().members
+
+
+def test_rejoin_is_refused_during_previous_servers_teardown(registry, monkeypatch):
+    first = tinyray.join("first", serves=Ping())
+    closing, release = threading.Event(), threading.Event()
+    close = first._server.close
+
+    def paused_close():
+        closing.set()
+        assert release.wait(5)
+        close()
+
+    monkeypatch.setattr(first._server, "close", paused_close)
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        leaving = threads.submit(first.leave)
+        try:
+            assert closing.wait(5)
+            with pytest.raises(RuntimeError, match="one process is one member"):
+                tinyray.join("second")
+        finally:
+            release.set()
+        leaving.result(timeout=5)
+    with tinyray.join("second") as second:
+        assert second.accepted
+
+
+@pytest.mark.parametrize("timeout", [-1, float("nan"), float("inf")])
+def test_invalid_join_timeout_is_refused_before_starting_a_server(monkeypatch, timeout):
+    monkeypatch.setattr(tinyray, "_MethodServer", lambda *a, **kw: pytest.fail("started a server"))
+    with pytest.raises(ValueError, match="join timeout.*finite non-negative"):
+        tinyray.join("p", timeout=timeout, serves=Ping())
 
 
 def test_advertised_address_is_reachable_from_elsewhere(registry):

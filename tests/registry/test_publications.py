@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import tinyray
@@ -78,3 +80,24 @@ def test_url_changes_advance_the_publication_sequence(registry):
         assert _member(registry, me.pool)["url"] == "127.0.0.1:12345"
         me._c.set_url("127.0.0.1:12345")
         assert me._c.publish_versions() == (before + 1, before + 1)
+
+
+def test_leaving_interrupts_an_unconfirmed_flush(registry, monkeypatch):
+    proxy = OrderingProxy(registry.endpoint)
+    with tinyray.join("closing_publication", registry_url=proxy.endpoint) as me:
+        proxy.close()
+        me.update(unconfirmed=True)
+        waiting = threading.Event()
+        native = type(me._c).wait_publication
+
+        def wait(client, version, timeout):
+            waiting.set()
+            return native(client, version, timeout)
+
+        monkeypatch.setattr(type(me._c), "wait_publication", wait)
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            flush = threads.submit(me.flush, 4)
+            assert waiting.wait(1)
+            me.leave()
+            with pytest.raises(RuntimeError, match="has left"):
+                flush.result(timeout=1)

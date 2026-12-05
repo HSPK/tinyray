@@ -32,8 +32,9 @@ their matching historical benchmark script.
 Known unsupported features are labeled `unsupported`; execution failures are
 errors and exit non-zero. `--check` also refuses missing metrics, empty
 comparisons, obsolete baseline formats and different workload settings. It
-never treats a failed measurement as an improvement. Workloads and cleanup
-still execute under `python -O`.
+never treats a failed measurement as an improvement. When combining `--json`
+and `--check`, write results to a different file from the baseline. Workloads
+and cleanup still execute under `python -O`.
 
 Format 2 records the Python/native versions, a library fingerprint, benchmark
 revision, workload settings and host details. Capture a new baseline with
@@ -362,6 +363,12 @@ Python RPC path (8 threads, one httpx client, the GIL). The two numbers
 measure two different things, and the notes did not say so, which makes it
 easy to read as a regression along one line. The 907 here also includes the
 callee sharing the caller's GIL; it is not an isolated caller ceiling.
+
+`loadgen` counts accepted beats in `beats_ok`. `beats_failed` includes network
+and protocol errors as well as refusals (the latter also appear in
+`beats_refused`). Requests still in flight at the run deadline are reported
+separately as `beats_unfinished`. `watcher_saw` counts distinct members in the
+first watcher's latest roster, not the number of updates it received.
 
 **Idle heartbeats are 2 a second, the same in all six versions.** That is not
 what long polling saves. The "14.5 a second against 0.12" in the notes is

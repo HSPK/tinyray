@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import tinyray
+
+CRASH_EXIT = 73
 
 
 class Worker:
@@ -19,7 +22,15 @@ class Worker:
         return {"killed": attempt_id}
 
 
-def run(worker_id: str, slots: int, capability: str, fingerprint: str, num_tasks: int) -> int:
+def run(
+    worker_id: str,
+    slots: int,
+    capability: str,
+    fingerprint: str,
+    num_tasks: int,
+    *,
+    crash: bool = False,
+) -> int:
     me_svc = Worker(worker_id)
     done = 0
     with tinyray.join("agent", "churn", serves=me_svc) as me:
@@ -32,18 +43,24 @@ def run(worker_id: str, slots: int, capability: str, fingerprint: str, num_tasks
             handles = pool.all()
             if not handles or handles[0].state.get("finished"):
                 break
-            work = pool.slot(0).pull_work(worker=worker_id)
+            work = pool.slot(0).pull_work(worker=me.identity)
             if work is None:
                 time.sleep(0.05)
                 continue
             attempt_id = work["attempt_id"]
             me_svc.active[attempt_id] = True
+            if crash:
+                print(f"[{worker_id}] dying while holding {attempt_id}", flush=True)
+                os._exit(CRASH_EXIT)
             time.sleep(0.02)  # the attempt itself
-            if attempt_id not in me_svc.active:
+            if not me_svc.active.pop(attempt_id, False):
                 continue  # cancelled while we ran
-            me_svc.active.pop(attempt_id, None)
-            pool.slot(0).submit_result(
-                worker=worker_id, attempt_id=attempt_id, result={"status": "ok", "reward": 1.0}
+            reply = pool.slot(0).submit_result(
+                worker=me.identity,
+                attempt_id=attempt_id,
+                token=work["token"],
+                result={"status": "ok", "reward": 1.0},
             )
-            done += 1
+            if reply["state"] == "completed":
+                done += 1
     return done

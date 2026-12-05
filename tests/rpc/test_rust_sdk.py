@@ -47,7 +47,8 @@ class PythonPeer:
     def ping(self):
         return "pong"
 
-    def echo(self, value):
+    def echo(self, value, context: tinyray.CallContext):
+        self.last_caller = context
         return value
 
     def echo_bytes(self, value: bytes):
@@ -117,11 +118,17 @@ def test_python_handle_calls_rust_service_and_mixed_pool(registry, rust_examples
                 context = pool.slot(0).context()
             assert context == {
                 "caller": python_member.identity,
+                "caller_seated": True,
                 "request_id": "python-to-rust",
             }
             with pytest.raises(tinyray.RemoteError) as caught:
                 pool.slot(0).fail()
             assert caught.value.type == "RustError"
+            with pytest.raises(tinyray.BatchError) as failed:
+                tinyray.batch(pool.slot(0), [tinyray.Call("echo", (17,)), tinyray.Call("busy")])
+            assert failed.value.failed_index == 1
+            assert failed.value.completed_results == [17]
+            assert isinstance(failed.value.cause, tinyray.NotDelivered)
 
             async def call_async():
                 return await tinyray.apool("mixed-sdk").slot(0).sleep_ms(7)
@@ -164,6 +171,7 @@ def test_python_handle_calls_rust_service_and_mixed_pool(registry, rust_examples
             assert rust_round_trip.returncode == 0, rust_round_trip.stderr
             assert int(rust_round_trip.stdout) == 1 << 20
             assert set(pool.slot(0)._methods) == {
+                "busy",
                 "context",
                 "blob_len",
                 "bytes_len",
@@ -180,6 +188,14 @@ def test_python_handle_calls_rust_service_and_mixed_pool(registry, rust_examples
                 "retained_len",
                 "sleep_ms",
             }
+        with tinyray.join("jobs/blue", "churn") as unseated:
+            rust = tinyray.pool("mixed-sdk").wait(count=1, timeout=10)[0]
+            with tinyray.request_id("unseated-to-rust"):
+                assert rust.context() == {
+                    "caller": unseated.identity,
+                    "caller_seated": False,
+                    "request_id": "unseated-to-rust",
+                }
     finally:
         if proc.stdin is not None:
             proc.stdin.write("\n")
@@ -194,12 +210,13 @@ def test_python_handle_calls_rust_service_and_mixed_pool(registry, rust_examples
 
 def test_rust_client_calls_python_service(registry, rust_examples):
     _, rust_client, rust_blob_client = rust_examples
+    service = PythonPeer()
     with tinyray.join(
         "python-for-rust",
         "stateful",
         slot=0,
         size=1,
-        serves=PythonPeer(),
+        serves=service,
         coalesce_ms=0,
     ) as member:
         member.ready(language="python").flush(timeout=5)
@@ -217,6 +234,13 @@ def test_rust_client_calls_python_service(registry, rust_examples):
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout) == {"from": "rust"}
+        # A standalone Rust client's string carries no explicit seat metadata.
+        context = service.last_caller
+        assert (context.identity, context.slot, context.request_id) == (
+            "rust-client/0#1",
+            0,
+            "rust-client-call",
+        )
         blob = subprocess.run(
             [str(rust_blob_client), handle.url, handle.identity, str(1 << 20)],
             capture_output=True,

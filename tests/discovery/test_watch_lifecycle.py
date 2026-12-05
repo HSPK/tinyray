@@ -73,6 +73,105 @@ def test_leave_ends_live_watchers(registry):
     assert done.wait(5), "leave() 之后 watcher 还在等"
 
 
+def test_close_while_a_watcher_reads_its_wakeup_cursor(long_lease, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tinyray.join("quiet") as member:
+        member.ready().flush()
+        watch = tinyray.pool(member.pool).changes(timeout=5)
+        reading, resume = threading.Event(), threading.Event()
+        revision = tinyray._Client.cache_revision
+
+        def gate(client):
+            reading.set()
+            assert resume.wait(3)
+            return revision(client)
+
+        monkeypatch.setattr(tinyray._Client, "cache_revision", gate)
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            result = threads.submit(next, watch, None)
+            try:
+                assert reading.wait(3)
+                watch.close()
+                resume.set()
+                assert result.result(timeout=1) is None
+            finally:
+                resume.set()
+                member._c.wake()
+
+
+def test_a_departed_pool_cannot_register_a_watch_on_the_next_membership(registry):
+    with tinyray.join("watch-owner") as me:
+        old, old_async = tinyray.pool(me.pool), tinyray.apool(me.pool)
+    with tinyray.join("next"):
+        for watch in (old.changes, old_async.achanges):
+            with pytest.raises(RuntimeError, match="membership that has left"):
+                watch(since=0)
+
+
+def test_leave_interrupts_a_synchronous_fencing_wait(long_lease, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    member = tinyray.join("pending-fence", "stateful", slot=0)
+    parked = threading.Event()
+    wait_revision = tinyray._Client.wait_revision
+
+    def observe_wait(client, since, timeout_ms):
+        parked.set()
+        return wait_revision(client, since, timeout_ms)
+
+    monkeypatch.setattr(tinyray._Client, "wait_revision", observe_wait)
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        result = threads.submit(member.wait_fenced, 4)
+        try:
+            assert parked.wait(2)
+        finally:
+            member.leave()
+        with pytest.raises(RuntimeError, match="membership that has left"):
+            result.result(timeout=2)
+    with pytest.raises(RuntimeError, match="membership that has left"):
+        member.wait_fenced(timeout=0)
+
+
+@pytest.mark.parametrize("kind", ["count", "departure", "replacement"])
+def test_leave_cannot_miss_a_native_wait_entering_concurrently(registry, monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+
+    created, resume = threading.Event(), threading.Event()
+    native_waiters = []
+    factory = getattr(tinyray._Client, f"{kind}_waiter")
+
+    def gate(client, *args):
+        waiter = factory(client, *args)
+        native_waiters.append(waiter)
+        created.set()
+        assert resume.wait(5)
+        return waiter
+
+    with tinyray.join("wait-admission", slot=0) as member:
+        member.ready().flush()
+        pool = tinyray.pool(member.pool)
+        pool.wait(timeout=2)
+        wait = {
+            "count": lambda: pool.wait(count=2),
+            "departure": lambda: pool.wait_departure(member.identity),
+            "replacement": lambda: pool.wait_replacement(slot=0),
+        }[kind]
+        monkeypatch.setattr(tinyray._Client, f"{kind}_waiter", gate)
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            result = threads.submit(wait)
+            try:
+                assert created.wait(3)
+                member.leave()
+                resume.set()
+                with pytest.raises(RuntimeError, match="membership that has left"):
+                    result.result(timeout=2)
+            finally:
+                resume.set()
+                for waiter in native_waiters:
+                    waiter.close()
+
+
 NON_DAEMON = textwrap.dedent(
     """
     import os, threading, tinyray
@@ -237,6 +336,18 @@ def test_wait_replacement_wants_exactly_one_of_slot_or_identity(registry):
                 pool.wait_replacement(**bad)
             with pytest.raises(TypeError, match=r"await_replacement\(\) takes exactly one"):
                 asyncio.run(tinyray.apool("p").await_replacement(**bad))
+
+
+def test_replacement_does_not_treat_an_unrelated_tenure_as_the_previous_occupant(registry):
+    with tinyray.join("jobs/blue", slot=0) as me:
+        me.ready().flush()
+        pool = tinyray.pool(me.pool)
+        assert pool.slot(0).identity == me.identity
+        foreign = f"jobs/red/0#{me.incarnation}"
+        with pytest.raises(ValueError, match="jobs/blue"):
+            pool.wait_replacement(identity=foreign, timeout=0)
+        with pytest.raises(ValueError, match="jobs/blue"):
+            asyncio.run(tinyray.apool(me.pool).await_replacement(identity=foreign, timeout=0))
 
 
 def test_await_fenced_holds_no_executor_thread_either(long_lease):
@@ -913,7 +1024,7 @@ def test_a_replacement_that_already_happened_is_not_missed(registry, kind):
         f"""
         import os, sys, tinyray
         os.environ["TINYRAY_REGISTRY"] = "{registry.endpoint}"
-        m = tinyray.join("late", slot=1, size=2)
+        m = tinyray.join("jobs/blue", slot=1, size=2)
         m.ready(who=sys.argv[1])
         print(m.identity, flush=True)
         sys.stdin.readline()
@@ -934,9 +1045,9 @@ def test_a_replacement_that_already_happened_is_not_missed(registry, kind):
         p.stdin.flush()
         p.wait(timeout=10)
 
-    with tinyray.join("late", slot=0, size=2) as me:
+    with tinyray.join("jobs/blue", slot=0, size=2) as me:
         me.ready()
-        pool = tinyray.pool("late")
+        pool = tinyray.pool("jobs/blue")
         first, was = start("first")
         pool.wait(count=2, timeout=10)
         stop(first)
@@ -957,7 +1068,7 @@ def test_a_replacement_that_already_happened_is_not_missed(registry, kind):
         if kind == "sync":
             got = pool.wait_replacement(identity=was, timeout=5)
         else:
-            got = asyncio.run(tinyray.apool("late").await_replacement(identity=was, timeout=5))
+            got = asyncio.run(tinyray.apool("jobs/blue").await_replacement(identity=was, timeout=5))
         spent = time.monotonic() - started
         stop(second)
 

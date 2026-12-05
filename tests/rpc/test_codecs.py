@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
+from typing import NamedTuple
 from uuid import UUID
 
 import msgspec
@@ -19,6 +20,26 @@ from tinyray._serve import MethodServer
 
 class Phase(Enum):
     READY = "ready"
+
+
+class Counter(NamedTuple):
+    value: int
+
+
+def test_named_tuple_keeps_big_integers(echo):
+    _, _, handle = echo
+    value = Counter(1 << 100)
+    assert handle.echo.returns(Counter)(value) == value
+
+
+def test_ids_do_not_deduplicate_and_return_mismatches_happen_after_execution(echo):
+    service, _, handle = echo
+    before = service.calls
+    with tinyray.request_id("same-attempt"):
+        assert handle.echo("hello") == "hello"
+        with pytest.raises(TypeError, match="does not match"):
+            handle.echo.returns(int)("hello")
+    assert service.calls == before + 2
 
 
 @dataclass(frozen=True)

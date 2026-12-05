@@ -46,23 +46,20 @@ class _Wire:
         )
         body.update(kw)
         j = registry_beat(self.endpoint, body, timeout=30)
+        assert j["accepted"], j.get("refused")
         d = j.get("pools", {}).get("t")
         if d:
             self.seen["t"] = d["version"]
             self.last = d
         return self.last
 
+    def observe(self) -> dict:
+        return self.beat(pool="obs", policy="churn", id=9999, slot=None, size=None)
+
 
 @pytest.fixture
 def wire(registry):
     yield _Wire(registry.endpoint)
-
-
-def _observer(registry) -> _Wire:
-    """独立观察者：离开的成员自己收不到自己的删除。"""
-    o = _Wire(registry.endpoint)
-    o.beat(pool="obs", id=9999, incarnation=(int(time.time() * 1000) << 20))
-    return o
 
 
 def test_publishing_state_moves_version_and_leaves_the_roster_alone(wire):
@@ -84,18 +81,15 @@ def test_occupancy_changes_do_move_the_roster(registry, wire):
     base = (int(time.time() * 1000)) << 20
     wire.beat(id=0, slot=0, incarnation=base)
     wire.beat(id=1, slot=1, incarnation=base + 1)
-    obs = _observer(registry)
-    try:
-        before = obs.beat(pool="obs", id=9999, incarnation=base + 5)["roster"]
-        wire.beat(id=1, slot=1, incarnation=base + 1, leaving=True)
-        after = obs.beat(pool="obs", id=9999, incarnation=base + 6)["roster"]
-        assert after != before, "有人离开，名单指纹却没动"
+    obs = _Wire(registry.endpoint)
+    before = obs.observe()["roster"]
+    wire.beat(id=1, slot=1, incarnation=base + 1, leaving=True)
+    after = obs.observe()["roster"]
+    assert after != before, "有人离开，名单指纹却没动"
 
-        wire.beat(id=1, slot=1, incarnation=base + 9000)  # 新任期回来
-        again = obs.beat(pool="obs", id=9999, incarnation=base + 7)["roster"]
-        assert again != after, "有人以新任期回来，名单指纹却没动"
-    finally:
-        pass
+    wire.beat(id=1, slot=1, incarnation=base + 9000)  # 新任期回来
+    again = obs.observe()["roster"]
+    assert again != after, "有人以新任期回来，名单指纹却没动"
 
 
 def test_readiness_does_not_move_the_roster(registry, wire):
@@ -141,12 +135,8 @@ def test_the_maintained_fingerprint_matches_a_fresh_one(registry, wire):
 
     # 有人走
     wire.beat(id=2, slot=2, incarnation=base + 2, leaving=True)
-    obs = _observer(registry)
-    try:
-        d = obs.beat(pool="obs", id=8888, incarnation=base + 50)
-        assert d["roster"] == expected(ids[:2]), "有人离开后指纹与重算的不一致"
-    finally:
-        pass
+    obs = _Wire(registry.endpoint)
+    assert obs.observe()["roster"] == expected(ids[:2]), "有人离开后指纹与重算的不一致"
 
 
 CHURNER = textwrap.dedent(

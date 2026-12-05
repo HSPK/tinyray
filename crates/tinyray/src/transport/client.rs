@@ -1,8 +1,9 @@
 use super::*;
+use std::collections::hash_map::{Entry, OccupiedEntry};
 
 #[derive(Clone)]
 pub struct Client {
-    inner: Arc<ClientInner>,
+    inner: ProcessOwned<Arc<ClientInner>>,
 }
 
 #[doc(hidden)]
@@ -21,12 +22,13 @@ pub struct Target {
 
 struct ClientInner {
     pid: u32,
+    member_caller: Option<(String, bool)>,
     handle: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeOwner>>,
     inline_async: bool,
     pools: Mutex<HashMap<String, Arc<ConnectionPool>>>,
     pool_clock: AtomicU64,
-    idle_connections: AtomicUsize,
+    idle_connections: Arc<AtomicUsize>,
     connections: AtomicUsize,
     connections_opened: AtomicU64,
     connection_admission: Arc<Semaphore>,
@@ -41,16 +43,20 @@ impl Client {
         Ok(RpcRuntime::new(config.worker_threads)?.client())
     }
 
-    pub(super) fn from_runtime(runtime: Arc<RuntimeOwner>) -> Self {
+    pub(super) fn from_runtime(
+        runtime: Arc<RuntimeOwner>,
+        member_caller: Option<(String, bool)>,
+    ) -> Self {
         Self {
-            inner: Arc::new(ClientInner {
-                pid: std::process::id(),
+            inner: ProcessOwned::new(Arc::new(ClientInner {
+                pid: runtime.pid,
+                member_caller,
                 handle: runtime.handle().clone(),
                 runtime: Some(runtime),
                 inline_async: false,
                 pools: Mutex::new(HashMap::new()),
                 pool_clock: AtomicU64::new(1),
-                idle_connections: AtomicUsize::new(0),
+                idle_connections: Arc::new(AtomicUsize::new(0)),
                 connections: AtomicUsize::new(0),
                 connections_opened: AtomicU64::new(0),
                 connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
@@ -62,7 +68,7 @@ impl Client {
                 )),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
-            }),
+            })),
         }
     }
 
@@ -71,6 +77,8 @@ impl Client {
         self.inner.runtime.as_ref()
     }
 
+    /// Borrow the current runtime. On a single-threaded executor use the async
+    /// methods, or make synchronous calls from an independent thread.
     pub fn from_current() -> Result<Self, CallError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
             CallError::NotDelivered(
@@ -78,14 +86,15 @@ impl Client {
             )
         })?;
         Ok(Self {
-            inner: Arc::new(ClientInner {
+            inner: ProcessOwned::new(Arc::new(ClientInner {
                 pid: std::process::id(),
+                member_caller: None,
                 handle,
                 runtime: None,
                 inline_async: true,
                 pools: Mutex::new(HashMap::new()),
                 pool_clock: AtomicU64::new(1),
-                idle_connections: AtomicUsize::new(0),
+                idle_connections: Arc::new(AtomicUsize::new(0)),
                 connections: AtomicUsize::new(0),
                 connections_opened: AtomicU64::new(0),
                 connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
@@ -97,7 +106,7 @@ impl Client {
                 )),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
-            }),
+            })),
         })
     }
 
@@ -379,9 +388,18 @@ impl Client {
         blob_owners: Vec<BlobRef>,
     ) -> Result<ReceivedRpcReply, CallError> {
         self.ensure_current()?;
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
+        let current = tokio::runtime::Handle::try_current().ok();
+        let same_executor = current
+            .as_ref()
+            .is_some_and(|handle| handle.id() == inner.handle.id());
+        let cannot_block = || {
+            CallError::NotDelivered(
+            "synchronous RPC cannot block this Tokio executor; use the async API or an independent thread".into(),
+        )
+        };
         if let Some(runtime) = &inner.runtime {
-            if tokio::runtime::Handle::try_current().is_err() {
+            if current.is_none() {
                 if let Ok(_guard) = inner.blocking.try_lock() {
                     return runtime.block_on(exchange(
                         inner.clone(),
@@ -395,14 +413,33 @@ impl Client {
             }
         }
         let handle = inner.handle.clone();
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        handle.spawn(async move {
-            let result = exchange(inner, endpoint, request, timeout, None, blob_owners).await;
-            let _ = send.send(result);
-        });
-        receive.recv().map_err(|_| {
-            CallError::OutcomeUnknown("the Rust RPC runtime stopped without an outcome".into())
-        })?
+        let run = || {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            handle.spawn(async move {
+                let result = exchange(inner, endpoint, request, timeout, None, blob_owners).await;
+                let _ = send.send(result);
+            });
+            receive.recv().map_err(|_| {
+                CallError::OutcomeUnknown("the Rust RPC runtime stopped without an outcome".into())
+            })?
+        };
+        if !same_executor {
+            return run();
+        }
+        // Hand off a worker's executor duties before waiting. On an existing
+        // blocking thread this just runs inline. A LocalSet can disallow it
+        // even on a multithread runtime; do not submit the RPC in that case.
+        let entered = std::cell::Cell::new(false);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::task::block_in_place(|| {
+                entered.set(true);
+                run()
+            })
+        })) {
+            Ok(result) => result,
+            Err(_) if !entered.get() => Err(cannot_block()),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     pub async fn request_async(
@@ -471,7 +508,12 @@ impl Client {
         cancellation: ClientRequestCancellation,
     ) -> Result<ReceivedRpcReply, CallError> {
         self.ensure_current()?;
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
+        if cancellation.inner.in_use.swap(true, Ordering::AcqRel) {
+            return Err(CallError::NotDelivered(
+                "this cancellation handle is already bound to another call".into(),
+            ));
+        }
         let guard = CancelOnDrop {
             cancellation: cancellation.inner.clone(),
             armed: true,
@@ -511,6 +553,9 @@ impl Client {
     }
 
     pub fn stats(&self) -> ClientStats {
+        if self.ensure_current().is_err() {
+            return ClientStats::default();
+        }
         let pools = self.inner.pools.lock().unwrap();
         let (connections, in_flight) = pools
             .values()
@@ -539,16 +584,25 @@ impl Client {
     }
 
     pub fn drop_endpoint(&self, endpoint: &str) {
+        if self.ensure_current().is_err() {
+            return;
+        }
         self.inner.pools.lock().unwrap().remove(endpoint);
     }
 
     #[doc(hidden)]
     pub fn clear_pools(&self) {
+        if self.ensure_current().is_err() {
+            return;
+        }
         self.inner.pools.lock().unwrap().clear();
     }
 
     #[doc(hidden)]
     pub fn abandon_after_fork(&self) {
+        if self.inner.pid == std::process::id() {
+            return;
+        }
         self.inner.fds.close_all();
         clear_inherited_rpc_blob_owners();
         reset_blob_reply_budgets_after_fork();
@@ -556,14 +610,18 @@ impl Client {
 
     fn ensure_current(&self) -> Result<(), CallError> {
         if self.inner.pid != std::process::id() {
-            self.inner.fds.close_all();
-            clear_inherited_rpc_blob_owners();
-            reset_blob_reply_budgets_after_fork();
+            self.abandon_after_fork();
             return Err(CallError::NotDelivered(
                 "the Rust RPC client was created before fork; create a new client".into(),
             ));
         }
         Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.abandon_after_fork();
     }
 }
 
@@ -749,6 +807,7 @@ impl Drop for CancelOnDrop {
         if self.armed {
             self.cancellation.cancel();
         }
+        self.cancellation.in_use.store(false, Ordering::Release);
     }
 }
 
@@ -809,6 +868,24 @@ struct ConnectionPoolState {
     connecting: bool,
 }
 
+// The dialling future owns the claim even while suspended in DNS or TCP connect.
+struct ConnectAttempt<'a> {
+    pool: &'a ConnectionPool,
+    established: Option<Arc<ClientConnection>>,
+}
+
+impl Drop for ConnectAttempt<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap();
+        if let Some(connection) = self.established.take() {
+            state.connections.push(connection);
+        }
+        state.connecting = false;
+        drop(state);
+        self.pool.available.notify_waiters();
+    }
+}
+
 impl ClientInner {
     fn pool(self: &Arc<Self>, endpoint: &str) -> Arc<ConnectionPool> {
         let mut pools = self.pools.lock().unwrap();
@@ -844,14 +921,22 @@ impl ClientInner {
 }
 
 struct ClientConnectionState {
-    pending: HashMap<String, PendingCall>,
+    pending: HashMap<Arc<str>, PendingCall>,
     abandoned: HashMap<String, RpcBlobOwners>,
     guarded_replies: HashSet<String>,
-    last_activity: Instant,
+    last_activity: TokioInstant,
     counted_idle: bool,
 }
 
 impl ClientConnectionState {
+    // Wire IDs may be reused. Only the original allocation owns this entry.
+    fn attempt(&mut self, id: &Arc<str>) -> Option<OccupiedEntry<'_, Arc<str>, PendingCall>> {
+        match self.pending.entry(id.clone()) {
+            Entry::Occupied(entry) if Arc::ptr_eq(entry.key(), id) => Some(entry),
+            _ => None,
+        }
+    }
+
     fn is_quiescent(&self) -> bool {
         self.pending.is_empty() && self.guarded_replies.is_empty()
     }
@@ -861,6 +946,7 @@ impl ClientConnectionState {
 enum WriteProgress {
     Queued,
     Writing,
+    WaitingForSocket,
     Written,
 }
 
@@ -883,10 +969,9 @@ struct PendingCall {
 }
 
 struct WriteCommand {
-    request_id: String,
+    attempt: Option<Arc<str>>,
     frame: Vec<u8>,
     deadline: TokioInstant,
-    tracked: bool,
 }
 
 pub struct ReceivedRpcReply {
@@ -965,20 +1050,28 @@ impl std::fmt::Debug for ReceivedRawReply {
 
 #[derive(Clone)]
 pub(super) struct BlobReplyAck {
-    inner: Arc<BlobReplyAckInner>,
+    inner: ProcessOwned<Arc<BlobReplyAckInner>>,
+    // Keep an owned reactor alive, using Client's ordinary child-fd cleanup.
+    _client: Option<Client>,
 }
 
 struct BlobReplyAckInner {
     connection: Weak<ClientConnection>,
+    // The pool owns the connection, but may be evicted while the reply is held.
+    _pool: Option<Arc<ConnectionPool>>,
     request_id: String,
 }
 
 impl BlobReplyAck {
     fn new(connection: &Arc<ClientConnection>, request_id: String) -> Self {
         Self {
-            inner: Arc::new(BlobReplyAckInner {
+            inner: ProcessOwned::new(Arc::new(BlobReplyAckInner {
                 connection: Arc::downgrade(connection),
+                _pool: connection.pool.upgrade(),
                 request_id,
+            })),
+            _client: connection.client.upgrade().map(|inner| Client {
+                inner: ProcessOwned::new(inner),
             }),
         }
     }
@@ -1083,15 +1176,13 @@ struct ClientConnection {
     pid: u32,
     pool: Weak<ConnectionPool>,
     client: Weak<ClientInner>,
+    idle_connections: Arc<AtomicUsize>,
     state: Mutex<ClientConnectionState>,
     outbound: mpsc::Sender<WriteCommand>,
     slots: Arc<Semaphore>,
     poisoned: AtomicBool,
     shutdown: Notify,
     activity: Notify,
-    writer_finished: AtomicBool,
-    writer_done: Notify,
-    tracking: Mutex<Option<ClientTrackedFd>>,
 }
 
 struct ConnectionReservation {
@@ -1103,6 +1194,7 @@ struct ConnectionReservation {
 enum AbandonedCall {
     Queued,
     Writing,
+    Incomplete,
     Written,
     Completed,
 }
@@ -1120,7 +1212,7 @@ impl ClientConnection {
         tracking: ClientTrackedFd,
         pool: &Arc<ConnectionPool>,
         client: &Arc<ClientInner>,
-        _connection: OwnedSemaphorePermit,
+        admission: OwnedSemaphorePermit,
     ) -> Arc<Self> {
         let (reader, writer) = stream.into_split();
         let (outbound, receive_outbound) = mpsc::channel(MAX_INFLIGHT_PER_CONNECTION);
@@ -1128,11 +1220,12 @@ impl ClientConnection {
             pid: client.pid,
             pool: Arc::downgrade(pool),
             client: Arc::downgrade(client),
+            idle_connections: client.idle_connections.clone(),
             state: Mutex::new(ClientConnectionState {
                 pending: HashMap::new(),
                 abandoned: HashMap::new(),
                 guarded_replies: HashSet::new(),
-                last_activity: Instant::now(),
+                last_activity: TokioInstant::now(),
                 counted_idle: false,
             }),
             outbound,
@@ -1140,18 +1233,19 @@ impl ClientConnection {
             poisoned: AtomicBool::new(false),
             shutdown: Notify::new(),
             activity: Notify::new(),
-            writer_finished: AtomicBool::new(false),
-            writer_done: Notify::new(),
-            tracking: Mutex::new(Some(tracking)),
         });
         client.connections_opened.fetch_add(1, Ordering::Relaxed);
-        let held = Arc::new(Mutex::new(Some(_connection)));
-        client
-            .handle
-            .spawn(client_writer(connection.clone(), receive_outbound, writer));
-        client
-            .handle
-            .spawn(client_reader(connection.clone(), reader, held));
+        let writer =
+            client
+                .handle
+                .spawn(client_writer(connection.clone(), receive_outbound, writer));
+        client.handle.spawn(client_reader(
+            connection.clone(),
+            reader,
+            writer,
+            tracking,
+            admission,
+        ));
         client.handle.spawn(client_idle(connection.clone()));
         connection
     }
@@ -1174,12 +1268,10 @@ impl ClientConnection {
             return None;
         }
         if state.counted_idle {
-            if let Some(client) = self.client.upgrade() {
-                client.idle_connections.fetch_sub(1, Ordering::Relaxed);
-            }
+            self.idle_connections.fetch_sub(1, Ordering::Relaxed);
             state.counted_idle = false;
         }
-        state.last_activity = Instant::now();
+        state.last_activity = TokioInstant::now();
         drop(state);
         self.activity.notify_waiters();
         Some(ConnectionReservation {
@@ -1190,7 +1282,7 @@ impl ClientConnection {
 
     fn register(
         &self,
-        request_id: String,
+        request_id: Arc<str>,
         sender: oneshot::Sender<Result<ReceivedRpcReply, CallError>>,
         admission: ClientAdmission,
         blob_owners: RpcBlobOwners,
@@ -1198,7 +1290,8 @@ impl ClientConnection {
         let mut state = self.state.lock().unwrap();
         if self.poisoned.load(Ordering::Acquire)
             || state.pending.contains_key(&request_id)
-            || state.abandoned.contains_key(&request_id)
+            || state.abandoned.contains_key(request_id.as_ref())
+            || state.guarded_replies.contains(request_id.as_ref())
         {
             return false;
         }
@@ -1214,31 +1307,50 @@ impl ClientConnection {
         true
     }
 
-    fn mark_writing(&self, request_id: &str) -> bool {
+    fn mark_writing(&self, request_id: &Arc<str>) -> bool {
         let mut state = self.state.lock().unwrap();
-        let Some(pending) = state.pending.get_mut(request_id) else {
+        let Some(mut pending) = state.attempt(request_id) else {
             return false;
         };
-        pending.progress = WriteProgress::Writing;
+        pending.get_mut().progress = WriteProgress::Writing;
         true
     }
 
-    fn mark_written(&self, request_id: &str) {
+    fn mark_written(&self, request_id: &Arc<str>) {
         let mut state = self.state.lock().unwrap();
-        if let Some(pending) = state.pending.get_mut(request_id) {
-            pending.progress = WriteProgress::Written;
+        if let Some(mut pending) = state.attempt(request_id) {
+            pending.get_mut().progress = WriteProgress::Written;
         }
-        state.last_activity = Instant::now();
+        state.last_activity = TokioInstant::now();
         drop(state);
         self.activity.notify_waiters();
     }
 
+    fn resume_write(&self, id: &Arc<str>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if let Some(mut pending) = state.attempt(id) {
+            pending.get_mut().progress = WriteProgress::Writing;
+            return true;
+        }
+        // Explicit cancellation of a started request still lets its frame
+        // finish. A timeout that retired an incomplete write does not.
+        state.abandoned.contains_key(id.as_ref())
+    }
+
+    fn waiting_for_socket(&self, id: &Arc<str>) {
+        if let Some(mut pending) = self.state.lock().unwrap().attempt(id) {
+            pending.get_mut().progress = WriteProgress::WaitingForSocket;
+        }
+    }
+
     fn send_blob_ack(self: &Arc<Self>, request_id: &str) {
+        // Keep the ID guarded until its ACK precedes any reuse in the writer.
+        self.queue_blob_ack(request_id);
         let mut state = self.state.lock().unwrap();
         if !state.guarded_replies.remove(request_id) {
             return;
         }
-        state.last_activity = Instant::now();
+        state.last_activity = TokioInstant::now();
         let close = self.mark_idle(&mut state);
         drop(state);
         self.activity.notify_waiters();
@@ -1249,11 +1361,9 @@ impl ClientConnection {
             self.poison(
                 CallError::NotDelivered("idle connection cap reached".into()),
                 CallError::OutcomeUnknown("idle connection cap reached".into()),
-                true,
+                None,
             );
-            return;
         }
-        self.queue_blob_ack(request_id);
     }
 
     fn queue_blob_ack(self: &Arc<Self>, request_id: &str) {
@@ -1262,44 +1372,44 @@ impl ClientConnection {
             self.poison(
                 CallError::NotDelivered("could not encode BlobRef acknowledgement".into()),
                 CallError::OutcomeUnknown("could not encode BlobRef acknowledgement".into()),
-                false,
+                None,
             );
             return;
         };
         if self
             .outbound
             .try_send(WriteCommand {
-                request_id: request_id.to_owned(),
+                attempt: None,
                 frame,
                 deadline: TokioInstant::now() + SERVER_WRITE_TIMEOUT,
-                tracked: false,
             })
             .is_err()
         {
             self.poison(
                 CallError::NotDelivered("could not queue BlobRef acknowledgement".into()),
                 CallError::OutcomeUnknown("could not queue BlobRef acknowledgement".into()),
-                false,
+                None,
             );
         }
     }
 
-    fn abandon(self: &Arc<Self>, request_id: &str) -> AbandonedCall {
+    fn abandon(self: &Arc<Self>, request_id: &Arc<str>, at_deadline: bool) -> AbandonedCall {
         let mut state = self.state.lock().unwrap();
-        let Some(pending) = state.pending.remove(request_id) else {
+        let Some(entry) = state.attempt(request_id) else {
             return AbandonedCall::Completed;
         };
-        let progress = pending.progress;
         let PendingCall {
+            progress,
             blob_owners,
             sender,
             _admission,
-            ..
-        } = pending;
+        } = entry.remove();
         drop(sender);
         drop(_admission);
-        if matches!(progress, WriteProgress::Writing | WriteProgress::Written) {
-            state.abandoned.insert(request_id.to_owned(), blob_owners);
+        if matches!(progress, WriteProgress::Writing | WriteProgress::Written)
+            || (progress == WriteProgress::WaitingForSocket && !at_deadline)
+        {
+            state.abandoned.insert(request_id.to_string(), blob_owners);
         }
         let overflow = state.abandoned.len() > MAX_ABANDONED_PER_CONNECTION;
         let close = self.mark_idle(&mut state);
@@ -1312,12 +1422,13 @@ impl ClientConnection {
             self.poison(
                 CallError::NotDelivered("cancelled reply tracking overflowed".into()),
                 CallError::OutcomeUnknown("cancelled reply tracking overflowed".into()),
-                false,
+                None,
             );
         }
         match progress {
             WriteProgress::Queued => AbandonedCall::Queued,
             WriteProgress::Writing => AbandonedCall::Writing,
+            WriteProgress::WaitingForSocket => AbandonedCall::Incomplete,
             WriteProgress::Written => AbandonedCall::Written,
         }
     }
@@ -1325,7 +1436,7 @@ impl ClientConnection {
     fn route(self: &Arc<Self>, reply: RpcReply) -> bool {
         let malformed = reply.status == RpcStatus::MalformedProtocol;
         let mut state = self.state.lock().unwrap();
-        if let Some(pending) = state.pending.remove(&reply.request_id) {
+        if let Some(pending) = state.pending.remove(reply.request_id.as_str()) {
             let PendingCall {
                 sender, _admission, ..
             } = pending;
@@ -1333,9 +1444,13 @@ impl ClientConnection {
             if reply.blob_refs {
                 state.guarded_replies.insert(reply.request_id.clone());
             }
-            state.last_activity = Instant::now();
+            state.last_activity = TokioInstant::now();
             let close = self.mark_idle(&mut state);
             drop(state);
+            self.activity.notify_waiters();
+            if malformed {
+                self.retire_malformed();
+            }
             if let Some(pool) = self.pool.upgrade() {
                 pool.available.notify_waiters();
             }
@@ -1347,22 +1462,30 @@ impl ClientConnection {
                 self.poison(
                     CallError::NotDelivered("idle connection cap reached".into()),
                     CallError::OutcomeUnknown("idle connection cap reached".into()),
-                    true,
+                    None,
                 );
             }
             return malformed;
         }
         if state.abandoned.remove(&reply.request_id).is_some() {
+            if reply.blob_refs {
+                state.guarded_replies.insert(reply.request_id.clone());
+            }
             let close = self.mark_idle(&mut state);
             drop(state);
+            self.activity.notify_waiters();
+            if malformed {
+                self.retire_malformed();
+                return true;
+            }
             if reply.blob_refs {
-                self.queue_blob_ack(&reply.request_id);
+                self.send_blob_ack(&reply.request_id);
             }
             if close {
                 self.poison(
                     CallError::NotDelivered("idle connection cap reached".into()),
                     CallError::OutcomeUnknown("idle connection cap reached".into()),
-                    true,
+                    None,
                 );
             }
             return false;
@@ -1376,7 +1499,7 @@ impl ClientConnection {
                 "unknown or duplicate reply id {:?}; pending={pending_ids:?} abandoned={abandoned_ids:?}",
                 reply.request_id
             )),
-            true,
+            None,
         );
         true
     }
@@ -1389,10 +1512,7 @@ impl ClientConnection {
         {
             return false;
         }
-        let Some(client) = self.client.upgrade() else {
-            return true;
-        };
-        if client
+        if self
             .idle_connections
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |idle| {
                 (idle < MAX_IDLE_CONNECTIONS).then_some(idle + 1)
@@ -1400,32 +1520,53 @@ impl ClientConnection {
             .is_ok()
         {
             state.counted_idle = true;
-            state.last_activity = Instant::now();
+            state.last_activity = TokioInstant::now();
             false
         } else {
             true
         }
     }
 
-    fn poison(&self, not_delivered: CallError, unknown: CallError, writing_unknown: bool) {
-        if self.poisoned.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn retire_malformed(&self) {
+        self.poison(
+            CallError::NotDelivered("peer reported a malformed RPC protocol".into()),
+            CallError::OutcomeUnknown("peer reported a malformed RPC protocol".into()),
+            None,
+        );
+    }
+
+    fn poison(&self, not_delivered: CallError, unknown: CallError, incomplete: Option<&Arc<str>>) {
+        self.poison_if(not_delivered, unknown, incomplete, |_| true);
+    }
+
+    fn poison_if(
+        &self,
+        not_delivered: CallError,
+        unknown: CallError,
+        incomplete: Option<&Arc<str>>,
+        predicate: impl FnOnce(&ClientConnectionState) -> bool,
+    ) {
         let pending = {
             let mut state = self.state.lock().unwrap();
+            if !predicate(&state) || self.poisoned.swap(true, Ordering::AcqRel) {
+                return;
+            }
             if state.counted_idle {
-                if let Some(client) = self.client.upgrade() {
-                    client.idle_connections.fetch_sub(1, Ordering::Relaxed);
-                }
+                self.idle_connections.fetch_sub(1, Ordering::Relaxed);
             }
             state.abandoned.clear();
             state.guarded_replies.clear();
             std::mem::take(&mut state.pending)
         };
-        for (_, pending) in pending {
+        for (attempt, pending) in pending {
             let error = match pending.progress {
                 WriteProgress::Queued => not_delivered.clone(),
-                WriteProgress::Writing if !writing_unknown => not_delivered.clone(),
+                WriteProgress::WaitingForSocket => not_delivered.clone(),
+                WriteProgress::Writing
+                    if incomplete.is_some_and(|id| Arc::ptr_eq(id, &attempt)) =>
+                {
+                    not_delivered.clone()
+                }
                 WriteProgress::Writing | WriteProgress::Written => unknown.clone(),
             };
             let _ = pending.sender.send(Err(error));
@@ -1437,10 +1578,10 @@ impl ClientConnection {
         }
     }
 
-    fn is_idle(&self) -> bool {
-        !self.poisoned.load(Ordering::Acquire) && {
-            let state = self.state.lock().unwrap();
-            state.is_quiescent()
+    async fn closed(&self) {
+        let notified = self.shutdown.notified();
+        if !self.poisoned.load(Ordering::Acquire) {
+            notified.await;
         }
     }
 }
@@ -1491,7 +1632,16 @@ impl ConnectionPool {
                 }
             };
             if create {
-                return self.connect(client, request_id, deadline).await;
+                let mut attempt = ConnectAttempt {
+                    pool: self,
+                    established: None,
+                };
+                let connection = self.connect(client, deadline).await?;
+                let reservation = connection.try_reserve(request_id);
+                attempt.established = Some(connection);
+                return reservation.ok_or_else(|| {
+                    CallError::NotDelivered("new connection could not reserve a request".into())
+                });
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Err(CallError::NotDelivered(
@@ -1504,29 +1654,17 @@ impl ConnectionPool {
     async fn connect(
         self: &Arc<Self>,
         client: &Arc<ClientInner>,
-        request_id: &str,
         deadline: TokioInstant,
-    ) -> Result<ConnectionReservation, CallError> {
-        let admission = match client.connection_admission.clone().try_acquire_owned() {
-            Ok(admission) => admission,
-            Err(_) => {
-                self.finish_connect(None);
-                return Err(CallError::NotDelivered(
-                    "process RPC connection limit reached".into(),
-                ));
-            }
-        };
-        let addresses = match tokio::time::timeout_at(deadline, lookup_host(&self.endpoint)).await {
-            Ok(Ok(addresses)) => addresses.collect::<Vec<_>>(),
-            Ok(Err(error)) => {
-                self.finish_connect(None);
-                return Err(CallError::NotDelivered(error.to_string()));
-            }
-            Err(_) => {
-                self.finish_connect(None);
-                return Err(CallError::NotDelivered("connect timed out".into()));
-            }
-        };
+    ) -> Result<Arc<ClientConnection>, CallError> {
+        let admission = client
+            .connection_admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CallError::NotDelivered("process RPC connection limit reached".into()))?;
+        let addresses = tokio::time::timeout_at(deadline, lookup_host(&self.endpoint))
+            .await
+            .map_err(|_| CallError::NotDelivered("connect timed out".into()))?
+            .map_err(|error| CallError::NotDelivered(error.to_string()))?;
         let mut last_error = None;
         let mut connected = None;
         for address in addresses {
@@ -1549,39 +1687,22 @@ impl ConnectionPool {
                     break;
                 }
                 Ok(Err(error)) => last_error = Some(error),
-                Err(_) => {
-                    self.finish_connect(None);
-                    return Err(CallError::NotDelivered("connect timed out".into()));
-                }
+                Err(_) => return Err(CallError::NotDelivered("connect timed out".into())),
             }
         }
         let Some((stream, tracking)) = connected else {
-            self.finish_connect(None);
             return Err(CallError::NotDelivered(
                 last_error
                     .map(|error| error.to_string())
                     .unwrap_or_else(|| "endpoint resolved to no addresses".into()),
             ));
         };
-        if let Err(error) = stream.set_nodelay(true) {
-            self.finish_connect(None);
-            return Err(CallError::NotDelivered(error.to_string()));
-        }
-        let connection = ClientConnection::new(stream, tracking, self, client, admission);
-        self.finish_connect(Some(connection.clone()));
-        connection.try_reserve(request_id).ok_or_else(|| {
-            CallError::NotDelivered("new connection could not reserve a request".into())
-        })
-    }
-
-    fn finish_connect(&self, connection: Option<Arc<ClientConnection>>) {
-        let mut state = self.state.lock().unwrap();
-        state.connecting = false;
-        if let Some(connection) = connection {
-            state.connections.push(connection);
-        }
-        drop(state);
-        self.available.notify_waiters();
+        stream
+            .set_nodelay(true)
+            .map_err(|error| CallError::NotDelivered(error.to_string()))?;
+        Ok(ClientConnection::new(
+            stream, tracking, self, client, admission,
+        ))
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -1606,7 +1727,7 @@ impl Drop for ConnectionPool {
             connection.poison(
                 CallError::NotDelivered("endpoint pool closed".into()),
                 CallError::OutcomeUnknown("endpoint pool closed after delivery".into()),
-                true,
+                None,
             );
         }
     }
@@ -1615,23 +1736,24 @@ impl Drop for ConnectionPool {
 #[derive(Default)]
 struct CallCancellation {
     requested: AtomicBool,
+    in_use: AtomicBool,
     target: Mutex<Option<CancellationTarget>>,
 }
 
 struct CancellationTarget {
     connection: Weak<ClientConnection>,
-    request_id: String,
+    request_id: Arc<str>,
 }
 
 impl CallCancellation {
-    fn register(&self, connection: &Arc<ClientConnection>, request_id: &str) -> bool {
+    fn register(&self, connection: &Arc<ClientConnection>, request_id: &Arc<str>) -> bool {
         let mut target = self.target.lock().unwrap();
         if self.requested.load(Ordering::Acquire) {
             return false;
         }
         *target = Some(CancellationTarget {
             connection: Arc::downgrade(connection),
-            request_id: request_id.to_owned(),
+            request_id: request_id.clone(),
         });
         true
     }
@@ -1640,59 +1762,72 @@ impl CallCancellation {
         self.requested.store(true, Ordering::Release);
         if let Some(target) = self.target.lock().unwrap().take() {
             if let Some(connection) = target.connection.upgrade() {
-                let _ = connection.abandon(&target.request_id);
+                let _ = connection.abandon(&target.request_id, false);
             }
         }
     }
 
-    fn clear(&self, request_id: &str) {
+    fn clear(&self, request_id: &Arc<str>) {
         let mut target = self.target.lock().unwrap();
         if target
             .as_ref()
-            .is_some_and(|target| target.request_id == request_id)
+            .is_some_and(|target| Arc::ptr_eq(&target.request_id, request_id))
         {
             target.take();
         }
     }
 }
 
-fn timed_out_error(
+fn incomplete_write_timeout(endpoint: &str) -> CallError {
+    CallError::NotDelivered(format!(
+        "the request was not completely written to {endpoint} before timeout"
+    ))
+}
+
+async fn finish_at_deadline(
     connection: &Arc<ClientConnection>,
-    request_id: &str,
+    request_id: &Arc<str>,
     endpoint: &str,
-) -> CallError {
-    match connection.abandon(request_id) {
-        AbandonedCall::Queued => CallError::NotDelivered(format!(
-            "the request was not completely written to {endpoint} before timeout"
-        )),
-        AbandonedCall::Writing => {
+    receive: oneshot::Receiver<Result<ReceivedRpcReply, CallError>>,
+) -> Result<ReceivedRpcReply, CallError> {
+    match connection.abandon(request_id, true) {
+        AbandonedCall::Queued => Err(incomplete_write_timeout(endpoint)),
+        AbandonedCall::Incomplete => {
+            let error = incomplete_write_timeout(endpoint);
             connection.poison(
-                CallError::NotDelivered(format!(
-                    "the request was not completely written to {endpoint} before timeout"
-                )),
-                CallError::OutcomeUnknown(format!(
-                    "{endpoint} became uncertain after another complete request"
-                )),
-                false,
+                error.clone(),
+                CallError::OutcomeUnknown(format!("{endpoint} closed after a partial request")),
+                None,
             );
-            CallError::NotDelivered(format!(
-                "the request was not completely written to {endpoint} before timeout"
-            ))
+            Err(error)
         }
-        AbandonedCall::Written | AbandonedCall::Completed => {
-            CallError::OutcomeUnknown(format!("{endpoint} did not answer before the call timeout"))
-        }
+        // The final write can have succeeded before mark_written runs.
+        AbandonedCall::Writing | AbandonedCall::Written => Err(CallError::OutcomeUnknown(format!(
+            "{endpoint} did not answer before the call timeout"
+        ))),
+        // The producer has taken the sender; use its actual outcome (in
+        // particular, a writer-proven incomplete frame) instead of guessing.
+        AbandonedCall::Completed => receive.await.unwrap_or_else(|_| {
+            Err(CallError::OutcomeUnknown(format!(
+                "{endpoint} ended without an outcome"
+            )))
+        }),
     }
 }
 
 async fn exchange(
     client: Arc<ClientInner>,
     endpoint: String,
-    request: RpcRequest,
+    mut request: RpcRequest,
     timeout: Duration,
     cancellation: Option<Arc<CallCancellation>>,
     blob_owners: Vec<BlobRef>,
 ) -> Result<ReceivedRpcReply, CallError> {
+    if let Some((identity, seated)) = &client.member_caller {
+        if request.caller == *identity && request.caller_seated.is_none() {
+            request.caller_seated = Some(*seated);
+        }
+    }
     let blob_owners = RpcBlobOwners::track(blob_owners)
         .map_err(|error| CallError::NotDelivered(error.to_string()))?;
     let frame = encode_message(&request, MAX_RPC_FRAME_BYTES)
@@ -1703,14 +1838,18 @@ async fn exchange(
             "{endpoint} is at the local native RPC in-flight or byte limit"
         )));
     };
-    let deadline = TokioInstant::now() + timeout;
+    // On platforms with a narrower Instant, use Tokio's far-future deadline
+    // rather than panicking on an otherwise valid duration.
+    let deadline = TokioInstant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| tokio::time::sleep(timeout).deadline());
     let reservation = pool.reserve(&client, &request.request_id, deadline).await?;
     let connection = reservation.connection;
     let admission = ClientAdmission {
         _base: base,
         _connection: reservation.permit,
     };
-    let request_id = request.request_id.clone();
+    let request_id: Arc<str> = request.request_id.into();
     let (send, mut receive) = oneshot::channel();
     if !connection.register(request_id.clone(), send, admission, blob_owners) {
         return Err(CallError::NotDelivered(format!(
@@ -1721,36 +1860,31 @@ async fn exchange(
         .as_ref()
         .is_some_and(|cancellation| !cancellation.register(&connection, &request_id))
     {
-        connection.abandon(&request_id);
+        connection.abandon(&request_id, false);
         return Err(CallError::NotDelivered("local call was cancelled".into()));
     }
-    if connection
+    let result = if connection
         .outbound
         .try_send(WriteCommand {
-            request_id: request_id.clone(),
+            attempt: Some(request_id.clone()),
             frame,
             deadline,
-            tracked: true,
         })
         .is_err()
     {
-        connection.poison(
-            CallError::NotDelivered(format!(
-                "the request could not enter the writer for {endpoint}"
-            )),
-            CallError::OutcomeUnknown(format!(
-                "{endpoint} writer stopped after another delivered request"
-            )),
-            false,
-        );
-    }
-    let result = match tokio::time::timeout_at(deadline, &mut receive).await {
-        Ok(result) => result.unwrap_or_else(|_| {
-            Err(CallError::OutcomeUnknown(
-                "the native RPC connection ended without an outcome".into(),
-            ))
-        }),
-        Err(_) => Err(timed_out_error(&connection, &request_id, &endpoint)),
+        connection.abandon(&request_id, false);
+        Err(CallError::NotDelivered(format!(
+            "the request could not enter the writer for {endpoint}"
+        )))
+    } else {
+        match tokio::time::timeout_at(deadline, &mut receive).await {
+            Ok(result) => result.unwrap_or_else(|_| {
+                Err(CallError::OutcomeUnknown(
+                    "the native RPC connection ended without an outcome".into(),
+                ))
+            }),
+            Err(_) => finish_at_deadline(&connection, &request_id, &endpoint, receive).await,
+        }
     };
     if let Some(cancellation) = cancellation {
         cancellation.clear(&request_id);
@@ -1770,154 +1904,8 @@ fn try_admit_client(
     })
 }
 
-async fn client_writer(
-    connection: Arc<ClientConnection>,
-    mut requests: mpsc::Receiver<WriteCommand>,
-    mut writer: OwnedWriteHalf,
-) {
-    while let Some(request) = tokio::select! {
-        _ = connection.shutdown.notified() => None,
-        request = requests.recv() => request,
-    } {
-        if request.tracked && !connection.mark_writing(&request.request_id) {
-            continue;
-        }
-        match tokio::time::timeout_at(
-            request.deadline,
-            write_frame_bytes(&mut writer, &request.frame, MAX_RPC_FRAME_BYTES),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                if request.tracked {
-                    connection.mark_written(&request.request_id);
-                }
-            }
-            Ok(Err(error)) => {
-                let endpoint = connection.endpoint();
-                connection.poison(
-                    CallError::NotDelivered(format!(
-                        "the request was not completely written to {endpoint}: {error}"
-                    )),
-                    CallError::OutcomeUnknown(format!(
-                        "{endpoint} failed after a complete request was written: {error}"
-                    )),
-                    false,
-                );
-                break;
-            }
-            Err(_) => {
-                let endpoint = connection.endpoint();
-                connection.poison(
-                    CallError::NotDelivered(format!(
-                        "the request was not completely written to {endpoint} before timeout"
-                    )),
-                    CallError::OutcomeUnknown(format!(
-                        "{endpoint} failed after a complete request was written"
-                    )),
-                    false,
-                );
-                break;
-            }
-        }
-    }
-    drop(writer);
-    connection.writer_finished.store(true, Ordering::Release);
-    connection.writer_done.notify_one();
-}
+mod io;
+use io::{client_idle, client_reader, client_writer};
 
-async fn client_reader(
-    connection: Arc<ClientConnection>,
-    mut reader: OwnedReadHalf,
-    admission: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
-) {
-    loop {
-        let frame = tokio::select! {
-            _ = connection.shutdown.notified() => break,
-            frame = read_frame(&mut reader, MAX_RPC_FRAME_BYTES) => frame,
-        };
-        let bytes = match frame {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                connection.poison(
-                    CallError::NotDelivered("peer closed before delivery".into()),
-                    CallError::OutcomeUnknown("peer closed after delivery".into()),
-                    true,
-                );
-                break;
-            }
-            Err(error) => {
-                connection.poison(
-                    CallError::NotDelivered(error.to_string()),
-                    CallError::OutcomeUnknown(error.to_string()),
-                    true,
-                );
-                break;
-            }
-        };
-        let reply: RpcReply = match decode_message(&bytes) {
-            Ok(reply) => reply,
-            Err(error) => {
-                connection.poison(
-                    CallError::NotDelivered(error.to_string()),
-                    CallError::OutcomeUnknown(error.to_string()),
-                    true,
-                );
-                break;
-            }
-        };
-        if reply.protocol != RPC_PROTOCOL {
-            connection.poison(
-                CallError::NotDelivered("reply protocol mismatch".into()),
-                CallError::OutcomeUnknown("reply protocol mismatch".into()),
-                true,
-            );
-            break;
-        }
-        if connection.route(reply) {
-            break;
-        }
-    }
-    while !connection.writer_finished.load(Ordering::Acquire) {
-        connection.writer_done.notified().await;
-    }
-    connection.tracking.lock().unwrap().take();
-    admission.lock().unwrap().take();
-}
-
-async fn client_idle(connection: Arc<ClientConnection>) {
-    loop {
-        if connection.poisoned.load(Ordering::Acquire) {
-            return;
-        }
-        let deadline = {
-            let state = connection.state.lock().unwrap();
-            (state.is_quiescent())
-                .then(|| TokioInstant::from_std(state.last_activity + CLIENT_IDLE_TIMEOUT))
-        };
-        match deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    _ = connection.shutdown.notified() => return,
-                    _ = connection.activity.notified() => continue,
-                    _ = tokio::time::sleep_until(deadline) => {
-                        if connection.is_idle() {
-                            connection.poison(
-                                CallError::NotDelivered("idle connection expired".into()),
-                                CallError::OutcomeUnknown("idle connection expired".into()),
-                                true,
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-            None => {
-                tokio::select! {
-                    _ = connection.shutdown.notified() => return,
-                    _ = connection.activity.notified() => {}
-                }
-            }
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,7 @@ pub struct Shared {
     pub incarnation: u64,
     pub policy: String,
     pub size: Option<u64>,
+    pub(super) learned_size: OnceLock<u64>,
     pub methods: Vec<String>,
     /// The payload and its sequence are captured under one lock, including
     /// the URL: a sequence must never describe two different publications.
@@ -17,6 +18,9 @@ pub struct Shared {
     pub exclusive: bool,
     pub watch: Mutex<Vec<String>>,
     pub cache: RwLock<HashMap<String, CachedPool>>,
+    /// Cursor of the unseen state after a reset, and starting point for the
+    /// next full answers. Written only while holding the cache write lock.
+    unseen_revision: AtomicU64,
     pub accepted: AtomicBool,
     pub beats_ok: AtomicU64,
     pub beats_failed: AtomicU64,
@@ -31,7 +35,11 @@ pub struct Shared {
     /// a beat composed before a change can be answered after it, and that ack
     /// says nothing about the newer state.
     pub confirmed: AtomicU64,
+    pub(super) publication_acked: AtomicBool,
     pub interval_ms: AtomicU64,
+    /// Conservative end of the last acknowledged lease, measured from send
+    /// rather than receipt (the registry may have held its reply).
+    pub(super) lease_until_ms: AtomicU64,
     pub coalesce_ms: u64,
     /// How long we let the registry sit on an answer that says nothing. Set to
     /// the interval we would otherwise have slept, so the request rate is the
@@ -57,6 +65,7 @@ pub struct Shared {
     /// landing means the caller is registered -- which is the only thing it
     /// was blocking for.
     pub acked: Notify,
+    pub(super) negotiated: Notify,
     /// Rung after every beat outcome. Registration, publication confirmation,
     /// and transport diagnostics wait here without waking discovery callers.
     pub beat_revision: Mutex<u64>,
@@ -74,18 +83,9 @@ pub struct Shared {
     pub revision_notify: Notify,
     /// How many semantic cache/lifecycle wakeups were broadcast.
     pub wakeups: AtomicU64,
-    /// Times the loop waited on a timer instead of on the registry.
-    ///
-    /// Only the path before the first ack should ever do this: with nobody
-    /// answering there is nothing to park on, and hammering a dead registry
-    /// is worse than waiting. Once a beat has landed the loop always parks,
-    /// so a number that keeps climbing means this client is polling rather
-    /// than being told -- which is the whole difference long polling buys.
-    ///
-    /// It is also the deterministic form of a bug that was otherwise only
-    /// visible as a race: reading the per-request hold here rather than the
-    /// loop's intent sent the loop to sleep unparked after every publish.
-    /// Measured over twenty publishes: 0 against 12.
+    /// Timer retries before the first ACK. A successful registration uses
+    /// held beats, not a polling timer. Transport failure backoff after
+    /// registration is tracked by `beats_failed`, not as normal polling.
     pub short_polls: AtomicU64,
     /// Pipes written one byte at a time when the bell rings, so an event loop
     /// can wait on an fd instead of parking a thread in `wait_revision`. One
@@ -139,6 +139,7 @@ impl Shared {
             incarnation,
             policy,
             size,
+            learned_size: OnceLock::new(),
             methods,
             published: Mutex::new(Published {
                 state: serde_json::Value::Object(Default::default()),
@@ -150,13 +151,16 @@ impl Shared {
             exclusive,
             watch: Mutex::new(Vec::new()),
             cache: RwLock::new(HashMap::new()),
+            unseen_revision: AtomicU64::new(0),
             accepted: AtomicBool::new(true),
             beats_ok: AtomicU64::new(0),
             beats_failed: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
             refused: Mutex::new(String::new()),
             confirmed: AtomicU64::new(0),
+            publication_acked: AtomicBool::new(false),
             interval_ms: AtomicU64::new(1000),
+            lease_until_ms: AtomicU64::new(4000),
             coalesce_ms,
             hold_ms: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
@@ -166,6 +170,7 @@ impl Shared {
             started: Instant::now(),
             wake: Notify::new(),
             acked: Notify::new(),
+            negotiated: Notify::new(),
             beat_revision: Mutex::new(0),
             beat_bell: Condvar::new(),
             beat_notify: Notify::new(),
@@ -178,6 +183,14 @@ impl Shared {
             registry_fds: FdTable::new(),
             registry_connects: AtomicU64::new(0),
             registry_reuses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn begin_leave(&self) {
+        if !self.leaving.swap(true, Ordering::Relaxed) {
+            self.ring();
+            self.note_beat();
+            self.wake.notify_one();
         }
     }
 
@@ -224,36 +237,55 @@ impl Shared {
     }
 
     pub fn wait_registered(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         loop {
             let revision = self.beat_revision.lock().unwrap();
             if self.beats_ok.load(Ordering::Relaxed) > 0 {
                 return true;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return false;
             }
-            drop(
-                self.beat_bell
-                    .wait_timeout(revision, deadline - now)
-                    .unwrap(),
-            );
+            drop(self.beat_bell.wait_timeout(revision, remaining).unwrap());
         }
     }
 
-    pub fn wait_publication(&self, wanted: u64, timeout: Duration) {
+    pub fn publication_status(&self, wanted: u64) -> WaitStatus {
+        if self.publication_acked.load(Ordering::Acquire)
+            && self.confirmed.load(Ordering::Acquire) >= wanted
+        {
+            WaitStatus::Ready
+        } else if self.leaving.load(Ordering::Relaxed) {
+            WaitStatus::Closed
+        } else if !self.accepted.load(Ordering::Relaxed) {
+            WaitStatus::Fenced
+        } else {
+            WaitStatus::Pending
+        }
+    }
+
+    pub fn set_url(&self, url: Option<String>) {
+        let mut published = self.published.lock().unwrap();
+        if published.url != url {
+            published.url = url;
+            published.version += 1;
+            drop(published);
+            self.wake.notify_one();
+        }
+    }
+
+    pub fn wait_publication(&self, wanted: u64, timeout: Duration) -> WaitStatus {
         let deadline = Instant::now() + timeout;
         loop {
             let revision = self.beat_revision.lock().unwrap();
-            if self.confirmed.load(Ordering::Relaxed) >= wanted
-                || !self.accepted.load(Ordering::Relaxed)
-            {
-                return;
+            let status = self.publication_status(wanted);
+            if status != WaitStatus::Pending {
+                return status;
             }
             let now = Instant::now();
             if now >= deadline {
-                return;
+                return WaitStatus::Timeout;
             }
             drop(
                 self.beat_bell
@@ -293,9 +325,14 @@ impl Shared {
         let deadline = Instant::now() + timeout;
         loop {
             let revision = self.revision.lock().unwrap();
-            if !self.accepted.load(Ordering::Relaxed) {
+            let leaving = self.leaving.load(Ordering::Relaxed);
+            if leaving || !self.accepted.load(Ordering::Relaxed) {
                 return EpochWaitResult {
-                    status: WaitStatus::Fenced,
+                    status: if leaving {
+                        WaitStatus::Closed
+                    } else {
+                        WaitStatus::Fenced
+                    },
                     view: None,
                     found: 0,
                     target: minimum.unwrap_or_default(),
@@ -304,13 +341,12 @@ impl Shared {
                     silence_ms: self.silence_ms(),
                 };
             }
-            let lease_ms = self
-                .interval_ms
-                .load(Ordering::Relaxed)
-                .saturating_mul(4)
-                .max(1000);
+            let remaining_lease = self
+                .lease_until_ms
+                .load(Ordering::Acquire)
+                .saturating_sub(self.started.elapsed().as_millis() as u64);
             let silence_ms = self.silence_ms();
-            if silence_ms > lease_ms {
+            if remaining_lease == 0 {
                 return EpochWaitResult {
                     status: WaitStatus::Stale,
                     view: None,
@@ -348,7 +384,9 @@ impl Shared {
                         };
                         let view = cached.frozen(true);
                         let found = view.members.len();
-                        let mismatched = view.members.roster() != view.roster;
+                        let mismatched = view.members.roster() != view.roster
+                            || (cached.collective
+                                && !view.members.valid_collective_seats(view.size));
                         let ready = (found as i128) >= target && !mismatched;
                         EpochWaitResult {
                             status: if ready {
@@ -367,8 +405,19 @@ impl Shared {
                 }
             };
             if result.status == WaitStatus::Ready {
-                if !self.accepted.load(Ordering::Relaxed) {
-                    result.status = WaitStatus::Fenced;
+                let status = if self.leaving.load(Ordering::Relaxed) {
+                    WaitStatus::Closed
+                } else if !self.accepted.load(Ordering::Relaxed) {
+                    WaitStatus::Fenced
+                } else if self.started.elapsed().as_millis()
+                    >= self.lease_until_ms.load(Ordering::Acquire) as u128
+                {
+                    WaitStatus::Stale
+                } else {
+                    WaitStatus::Ready
+                };
+                if status != WaitStatus::Ready {
+                    result.status = status;
                     result.view = None;
                 }
                 return result;
@@ -382,7 +431,7 @@ impl Shared {
                 };
                 return result;
             }
-            let stale_in = Duration::from_millis(lease_ms.saturating_sub(silence_ms) + 1);
+            let stale_in = Duration::from_millis(remaining_lease);
             let wait_for = (deadline - now).min(stale_in);
             let _ = self.bell.wait_timeout(revision, wait_for).unwrap();
         }
@@ -403,7 +452,7 @@ impl Shared {
             incarnation: self.incarnation,
             publication: Some(published.version),
             policy: self.policy.clone(),
-            size: self.size,
+            size: self.size.or_else(|| self.learned_size.get().copied()),
             url: published.url,
             state: published.state,
             ready: published.ready,
@@ -427,17 +476,24 @@ impl Shared {
         }
     }
 
+    pub fn unseen_revision(&self) -> u64 {
+        self.unseen_revision.load(Ordering::Relaxed)
+    }
+
     pub(super) fn apply(&self, ack: &BeatAck) -> (bool, bool) {
         // A restarted registry counts from zero again. Keeping a cache built
         // against the old numbering means asking for changes since a version
         // it has never reached, being told there are none, and holding a stale
         // roster forever with nothing to show for it.
+        let mut cache = self.cache.write().unwrap();
         let previous = self.seen_epoch.swap(ack.epoch, Ordering::Relaxed);
-        let restarted = previous != 0 && previous != ack.epoch;
+        let restarted = previous != ack.epoch && (previous != 0 || !cache.is_empty());
         let mut changed = false;
         if restarted {
-            let mut cache = self.cache.write().unwrap();
             changed = !cache.is_empty();
+            if let Some(last) = cache.values().map(|pool| pool.revision).max() {
+                self.unseen_revision.store(last + 1, Ordering::Relaxed);
+            }
             cache.clear();
         }
         if !ack.accepted {
@@ -447,57 +503,30 @@ impl Shared {
             }
             return (false, changed);
         }
-        let mut cache = self.cache.write().unwrap();
         for (name, d) in &ack.pools {
-            // An incremental delta answers "what changed since version V", and
-            // after a restart the V we asked from was issued by the previous
-            // process. This one has never used that numbering, so the answer
-            // silently omits everyone it placed at or below that number, and
-            // the version it comes with says we are up to date -- so nothing
-            // ever asks again. Measured: two members registered, the client
-            // holding one of them, and its roster fingerprint equal to the
-            // registry's, which is what an epoch freezes on.
-            //
-            // A full roster describes itself and is safe whoever numbered it.
-            // Dropping the rest leaves no entry for the pool, so the next beat
-            // asks with no position at all and is sent one.
-            //
-            // Note for whoever tries to test the `clear()` below: a restart
-            // empties the whole cache above, so the only way to reach a full
-            // roster with stale entries under it is to fall off the change log
-            // -- 4096 versions behind. That is hard to build on purpose,
-            // because the registry collapses a member's changes to one per
-            // beat: 4,300 rapid updates moved the version by 8. It stays
-            // reachable at scale, where a large pool can move that far during
-            // a stall shorter than a lease, so the clear stays.
-            // Kept without a mutant aimed at it, which wants saying. The
-            // registry now answers a position it never issued with a full
-            // roster, and clearing the cache above drops the `seen` we would
-            // have asked from, so the next beat asks fresh and is answered in
-            // full either way. Tried to build a case where this line is what
-            // saves us and could not: a restart with the watcher's position
-            // below the new version, which is the only path left, still ends
-            // with the whole roster. It stays because an older registry
-            // answers such a position incrementally and this is the only thing
-            // that would notice.
-            if restarted && !d.full {
+            // An in-flight request may still carry the previous epoch's seen
+            // version. Until a full answer arrives there is no base to patch.
+            if !d.full && !cache.contains_key(name) {
                 continue;
             }
-            let c = cache.entry(name.clone()).or_default();
+            let c = cache.entry(name.clone()).or_insert_with(|| {
+                changed = true; // Even an empty first answer settles a cold lookup.
+                CachedPool::at_revision(self.unseen_revision())
+            });
             if d.version < c.version {
                 continue;
             }
+            let previous = c.revision;
             c.apply(d);
-            changed = true;
+            if name == &self.pool {
+                if let Some(size) = d.size {
+                    let _ = self.learned_size.set(size);
+                }
+            }
+            changed |= previous != c.revision;
         }
-        // There used to be a loop here recording every watched pool as empty,
-        // for fear that a pool we asked about and heard nothing back for would
-        // stay missing and make the first lookup wait. It never did anything:
-        // the registry creates a pool the moment somebody watches it, and the
-        // first delta for a name we have not seen is a full one, so the entry
-        // arrives in the answer. Measured with the loop taken out -- the whole
-        // suite green, the cache entry still there for a pool nobody ever
-        // joined, and the first lookup of one still 41ms against 41ms.
+        // An omitted pool is not an authoritative empty roster. Only a full
+        // answer (including an explicitly empty one) can establish a baseline.
         (true, changed)
     }
 }

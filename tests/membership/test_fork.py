@@ -1,6 +1,8 @@
 """Membership and transport ownership across fork()."""
 
+import asyncio
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -8,6 +10,7 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import msgspec
 import pytest
@@ -27,6 +30,132 @@ def _proc_fd_links(fds=None) -> set[str]:
         except FileNotFoundError:
             pass
     return links
+
+
+def _listener_inode(port):
+    with open("/proc/net/tcp") as sockets:
+        for line in sockets.readlines()[1:]:
+            fields = line.split()
+            if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == port:
+                return f"socket:[{fields[9]}]"
+    raise AssertionError(f"no listener on port {port}")
+
+
+def _assert_fork_drops(inherited):
+    assert inherited and inherited <= _proc_fd_links()
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r)
+            os.write(w, repr(sorted(inherited & _proc_fd_links())).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    try:
+        if not select.select([r], [], [], 4)[0]:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("child blocked in a fork hook")
+        assert os.read(r, 4096) == b"[]"
+    finally:
+        os.close(r)
+        os.waitpid(pid, 0)
+    assert inherited <= _proc_fd_links()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs Linux fd inodes")
+def test_async_bell_releases_child_and_retired_membership_pipe(registry):
+    async def open_bell(me):
+        await tinyray.apool(me.pool).await_ready()
+        bell = tinyray._loop_bell(me._c)
+        return _proc_fd_links([bell._reader.fileno(), bell._writer.fileno()])
+
+    with tinyray.join("bell-fds") as me:
+        me.ready().flush()
+        pipes = asyncio.run(open_bell(me))
+        _assert_fork_drops(pipes)
+    assert not (pipes & _proc_fd_links())
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/net/tcp"), reason="needs Linux socket inodes")
+@pytest.mark.parametrize("stage", ["constructing", "registering", "draining"])
+def test_fork_drops_listener_throughout_member_lifetime(registry, monkeypatch, stage):
+    entered, release = threading.Event(), threading.Event()
+    ports = []
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    class Service:
+        def ping(self):
+            return "pong"
+
+        def hold(self):
+            pause()
+
+    native_server = tinyray._tinyray.RpcServer
+
+    def open_server(*args):
+        server = native_server(*args)
+        ports.append(server.port)
+        if stage == "constructing":
+            pause()  # Even MethodServer._srv isn't assigned yet.
+        return server
+
+    monkeypatch.setattr(tinyray._tinyray, "RpcServer", open_server)
+    clients = []
+    proxy = OrderingProxy(registry.endpoint, reply_gate=release)
+    if stage == "registering":
+        member_type = tinyray.Member
+
+        def finish_join(client, *args):
+            clients.append(client)
+            pause()  # The heartbeat is running, but join hasn't committed.
+            return member_type(client, *args)
+
+        monkeypatch.setattr(tinyray, "Member", finish_join)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        leaving = None
+        joining = workers.submit(
+            tinyray.join, "fork-window", slot=0, serves=Service(), registry_url=proxy.endpoint
+        )
+        try:
+            if stage == "draining":
+                member = joining.result(timeout=5).ready().flush()
+                inode = _listener_inode(ports[0])
+                caller = workers.submit(tinyray.pool(member.pool).slot(0).hold.timeout(8))
+                assert entered.wait(4)
+                leaving = workers.submit(member.leave)
+                with pytest.raises(tinyray.OutcomeUnknown):
+                    caller.result(timeout=4)
+                assert tinyray._client is None and not leaving.done()
+                _assert_fork_drops({inode})
+                assert not leaving.done(), "fork waited for the handler to drain"
+            else:
+                assert entered.wait(4)
+                inherited = {_listener_inode(ports[0])}
+                if stage == "registering":
+                    proxy.arm_reply.set()
+                    assert proxy.reply_held.wait(4)
+                    links = _proc_fd_links(clients[0].debug_registry_fds())
+                    assert links
+                    inherited.update(links)
+                assert tinyray._client is None and tinyray._member is None
+                _assert_fork_drops(inherited)
+                assert not joining.done(), "fork waited for join"
+                release.set()
+                member = joining.result(timeout=5).ready().flush()
+                assert tinyray.pool(member.pool).slot(0).ping() == "pong"
+        finally:
+            release.set()
+            try:
+                joining.result(timeout=5).leave()
+                if leaving is not None:
+                    leaving.result(timeout=5)
+            finally:
+                proxy.close()
 
 
 @pytest.mark.skipif(
@@ -143,10 +272,16 @@ def test_fork_child_gets_a_clear_error_not_a_frozen_client(registry):
 
 FORK_THEN_EXIT = textwrap.dedent(
     """
-    import os, sys, tinyray
+    import os, sys, warnings, tinyray
     me = tinyray.join("f2", "churn")
     me.ready()
-    pid = os.fork()
+    # Fork is deliberate here; stderr below checks interpreter shutdown.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="This process .* is multi-threaded",
+            category=DeprecationWarning,
+        )
+        pid = os.fork()
     if pid == 0:
         # 正常退出：跑 atexit，也跑解释器收尾。上面那条 fork 测试用的是
         # os._exit(0)，两段都跳过了。

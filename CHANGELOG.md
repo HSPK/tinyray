@@ -5,6 +5,52 @@
 
 ---
 
+## 0.19.0
+
+- 注册中心协议升到 4，新增可选 `paged_rosters`：同一连接上的多拍同步固定同一
+  roster 版本，客户端收齐后才安装，断线或跨 epoch 的残片不会替换现有名单。
+  仅双方支持时启用；分页限制单帧大小，不限制保存完整 roster 所需的内存。
+  增量大小估算与实际构造共用成员去重逻辑，避免重复发布误触发全量传输。
+- 空闲、无大小声明且无座位水位的池可在一个 lease 后回收；显式大小与 fencing
+  元数据保留在 dormant 池中。未知池的订阅与爆发后的 HashMap 容量也会清理。
+- discovery 的公开 revision 改为同一观察者、同一池跨注册中心重启单调递增的
+  本地游标。watch 原子读取游标、字段摘要与快照，修复冷启动、过滤和关闭竞态；
+  旧成员的 Pool/Epoch/waiter 不会在 rejoin 后重新生效。
+- collective 校验 slot、ID、声明大小及完整 rank 集合，按实际确认的 lease
+  拒绝过期的新 epoch。文档明确 `epoch()` 只冻结本地名单，跨 rank 建组前仍需
+  应用独立协商指纹；省略 size 的成员会学习并在注册中心重启后重申池大小。
+- 注册与重试共用 join 时间预算，传输失败使用退避。订阅批次先整体验证再应用，
+  pool 名称按 UTF-8 字节限制；Python/Rust 统一按紧凑 JSON 检查 16 KiB state
+  上限，无效发布不改变已有状态。Python 发布与读取隔离嵌套对象。
+- Python 串行化 join/leave 转换；离开唤醒 pending waits，flush 区分确认、离开、
+  fencing 与超时，告别不会确认未发布的状态。Rust 并发 leave 共享 drain 完成
+  信号，外部调用等待 handler 清理，自身 handler 发起关闭不等待自己。
+- RPC writer 精确跟踪独立调用尝试、排队和写入进度，修复复用 request ID、
+  timeout/cancel、部分写入与连接回收边界；同步调用允许 current-thread runtime
+  的 blocking worker，同时拒绝阻塞自身执行器。服务端排队输出按字节有界，
+  idle/partial-frame/reply 截止时间与 listener 故障处理得到加固。
+- RPC envelope 新增可选 `caller_seated`，区分 seat 0 和普通 member ID 0；
+  包含 `/` 的池名保持完整。Rust batch 每项执行前重新检查 ownership，被替换后
+  返回 Fenced 和已完成的前缀；重复 route 注册不再覆盖原 handler。
+- Rust runtime、连接、listener 与 Blob owner 使用进程隔离的生命周期；连接建立
+  中即跟踪 FD，fork child 不会操作继承锁或误释放本进程新资源。借用 runtime 的
+  Server 在 Drop 时启动非阻塞关闭，显式 close 可等待 handler 排空。
+- Python 服务关闭检测自身 handler 和事件循环上的阻塞风险，解释器退出时清理
+  停止 loop 上的协程；方法签名缓存随服务释放。取消、关闭 Blob 返回值和编码错误
+  正确归类，嵌套 RPC 与 batch 的 Blob decode 预算边界一致。
+- Handle 身份字段只读，新增 `h["ready"]()` 形式调用与字段同名的方法；保留
+  Rust 发布的 false、0、空数组与 null，修复 NamedTuple 内的大整数编码。
+  文档澄清方法发现是池级别，request ID 不提供自动去重，OutcomeUnknown 必须
+  先核对结果，除非操作幂等或应用自行去重。
+- agent pool 与 RL fleet 用 membership identity 和 dispatch token 校验归属，
+  防止重复任务、旧 worker 与迟到结果冒领；示例加强权重检查、故障注入验证、
+  训练完成确认、子进程 deadline、退出传播与清理。
+- benchmark 验证实际结果并禁止覆盖比较基线；loadgen 区分接受、拒绝、失败和
+  未完成请求，验证完整 roster 后采样，延迟使用固定空间直方图。mutation runner
+  在隔离副本和环境中先验证基线，不把工具失败或编译拒绝当作测试杀死 mutant。
+- 增加并发、重启、分页、fork、取消、示例与工具回归测试；发布前运行 slow
+  regressions。Python 支持范围明确为 3.10–3.13，与 wheel 矩阵一致。
+
 ## 0.18.0
 
 - 注册中心和方法 RPC 一起硬切到原生 Tokio TCP，没有 HTTP listener、JSON wire

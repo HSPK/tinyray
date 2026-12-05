@@ -13,6 +13,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 
@@ -42,13 +45,66 @@ def census() -> dict[str, int]:
     out["_bells"] = len(tinyray._bells)
     out["_rpc_pools"] = rpc["pools"]
     out["_rpc_idle"] = rpc["idle_connections"]
-    out["_SHAPES"] = len(_serve._SHAPES)
     return out
 
 
 class Served:
     def echo(self, x: int) -> int:
         return x
+
+
+def test_retired_live_objects_cannot_report_success_after_rejoin(registry):
+    with tinyray.join("retired", "collective", slot=0, size=1) as old:
+        old.ready().flush()
+        pool = tinyray.pool(old.pool)
+        frozen = pool.snapshot()
+        epoch = pool.epoch(timeout=2)
+    with tinyray.join(old.pool, "collective", slot=0, size=1) as current:
+        current.ready().flush()
+        assert [h.identity for h in tinyray.pool(old.pool).all()] == [current.identity]
+        assert frozen.get(old.identity) is not None
+        assert not epoch.valid and epoch.members[0].identity == old.identity
+        for operation in (pool.all, pool.pick, pool.snapshot, old.ready, old.update, old.flush):
+            with pytest.raises(RuntimeError, match="has left"):
+                operation()
+
+
+def test_handler_cannot_leave_its_own_member(registry):
+    # A regression can deadlock the event loop *and* interpreter shutdown.
+    script = """
+        import asyncio
+        import tinyray
+
+        class Service:
+            def stop(self):
+                self.member.leave()
+
+            async def close(self):
+                await asyncio.sleep(0)
+                self.member._server.close()
+
+            def ping(self):
+                return "pong"
+
+        async def main():
+            service = Service()
+            name = "handler-leave"
+            for _ in range(2):
+                with tinyray.join(name, slot=0, serves=service) as me:
+                    service.member = me.ready().flush()
+                    peer = tinyray.apool(name).slot(0)
+                    for method in (peer.stop, peer.close):
+                        try:
+                            await method.timeout(2)()
+                        except tinyray.RemoteError as error:
+                            assert "own RPC handler" in str(error), error
+                        else:
+                            raise AssertionError("handler closed its own service")
+                    assert await peer.ping.timeout(2)() == "pong"
+
+        asyncio.run(main())
+    """
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True, timeout=15)
 
 
 def _plain(name: str) -> None:

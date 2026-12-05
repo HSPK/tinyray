@@ -1,7 +1,6 @@
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
 use std::sync::Arc;
 use tinyray_proto::{BeatAck, PoolDelta};
 
@@ -110,34 +109,11 @@ impl DeltaCache {
     }
 }
 
-/// Use the serializer's exact escaping/number rules without allocating output.
-pub(crate) fn serialized_len(value: &impl Serialize, limit: usize) -> Option<usize> {
-    struct Counter {
-        bytes: usize,
-        limit: usize,
-    }
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.limit - self.bytes {
-                return Err(io::Error::other("serialized value exceeds its limit"));
-            }
-            self.bytes += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter { bytes: 0, limit };
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use tinyray_proto::limits::serialized_len;
 
     fn delta() -> Arc<PoolDelta> {
         Arc::new(PoolDelta {

@@ -83,8 +83,8 @@ def run_client(_: list[str]) -> None:
             results["Fenced"] = str(exc)[:48]
 
         # 4. We stopped waiting. The call may have been carried out in full --
-        #    this is the one case that needs a request id or an idempotent
-        #    operation, and the one the old advice got wrong.
+        #    reconcile before retrying unless the operation is idempotent
+        #    or the handler deduplicates attempts by request ID.
         try:
             svc.slow.timeout(0.2)(2.0)
         except tinyray.OutcomeUnknown:
@@ -118,11 +118,11 @@ def run_client(_: list[str]) -> None:
 
         print("[client] retry policy:", flush=True)
         print("           NotDelivered   -> send it again as it stands", flush=True)
-        print("           OutcomeUnknown -> same request id, or be idempotent", flush=True)
+        print("           OutcomeUnknown -> reconcile, be idempotent, or deduplicate", flush=True)
         print("           Fenced         -> re-resolve, then retry", flush=True)
         print("           RemoteError    -> yours to decide, never automatic", flush=True)
         print("           AttributeError -> fix the name; retrying cannot help", flush=True)
-        print("           TypeError      -> fix the call; retrying cannot help", flush=True)
+        print("           TypeError      -> bad input, or bad result after execution", flush=True)
         print("         (both of the first two are Unreachable, so an existing", flush=True)
         print("          `except Unreachable` still catches them -- but it", flush=True)
         print("          cannot tell you which of the two you have.)", flush=True)

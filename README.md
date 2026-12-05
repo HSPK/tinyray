@@ -58,7 +58,9 @@ me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
 me.ready()
 
 ep = tinyray.pool("trainer").epoch()  # wait for everyone, then freeze
-build_process_group(ep.members)       # every rank is handed the same list
+# Launcher-provided rendezvous: fail unless all ranks agree for this attempt.
+require_agreed_roster(round_id, RANK, ep.roster, WORLD_SIZE)
+build_process_group(ep.members)
 
 
 def watchdog():  # checking inside the training loop is useless: a stuck rank

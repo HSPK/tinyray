@@ -84,6 +84,10 @@ jobs:
       # with them broken.
       - run: pytest tests/ -q -m examples
 
+      - name: Run slow regressions before building release artifacts
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        run: pytest tests/ -q -m 'slow and not examples'
+
   # No abi3: the buffer protocol that makes results zero-copy is missing from
   # the limited API on older interpreters, so wheels are built per version.
   wheels:

@@ -11,12 +11,33 @@
 
 from __future__ import annotations
 
+import select
+import signal
+import subprocess
+import sys
 import warnings
 
 import pytest
 import tinyray
 
 from tests.support.registry_wire import health
+
+
+def test_python_registry_cli_stops_on_sigint():
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tinyray.registry", "--listen", "127.0.0.1:0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert select.select([proc.stdout], [], [], 5)[0]
+        assert health(proc.stdout.readline().strip(), timeout=2)["status"] == "ok"
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
 
 
 def test_health_names_the_registry(registry):
@@ -39,6 +60,7 @@ def test_a_member_can_ask_what_the_registry_can_do(registry):
         assert info.supports("long_poll") is True
         assert info.supports("publication_ordering") is True
         assert info.supports("native_registry") is True
+        assert info.supports("paged_rosters") is True
 
 
 def test_an_unknown_feature_is_an_error_not_a_false(registry):
@@ -57,9 +79,10 @@ def test_a_registry_too_old_to_say_reads_as_zero():
     assert tinyray.RegistryInfo(1, "0.14.0").supports("publication_ordering") is False
     assert tinyray.RegistryInfo(2, "").supports("publication_ordering") is True
     assert tinyray.RegistryInfo(2, "").supports("native_registry") is False
+    assert tinyray.RegistryInfo(3, "").supports("paged_rosters") is False
 
 
-@pytest.mark.parametrize("feature", ["long_poll", "publication_ordering", "native_registry"])
+@pytest.mark.parametrize("feature", list(tinyray.RegistryInfo.FEATURES))
 def test_wanting_more_than_the_registry_has_says_so_instead_of_degrading_quietly(
     registry, monkeypatch, feature
 ):

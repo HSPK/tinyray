@@ -62,8 +62,9 @@ impl Snapshot {
         self.frozen.members.is_empty()
     }
 
+    /// Monotonic cursor for this pool on this observer, including across registry restarts.
     pub fn revision(&self) -> u64 {
-        self.frozen.version
+        self.frozen.revision
     }
 
     pub fn fingerprint(&self) -> u64 {
@@ -137,6 +138,9 @@ impl Deref for Epoch {
     }
 }
 
+/// A subscription tied to its observer. Once the observer leaves, in-flight
+/// and new waits return [`MemberError::Closed`]; previously frozen snapshots
+/// remain readable.
 #[derive(Clone)]
 pub struct DiscoveryPool {
     name: Arc<str>,
@@ -289,7 +293,8 @@ impl DiscoveryPool {
             slot,
             previous.map(str::to_owned),
             previous.is_none(),
-        );
+        )
+        .map_err(MemberError::Invalid)?;
         replacement_wait_result(self, slot, waiter.wait(Some(timeout), true), timeout)
     }
 
@@ -305,7 +310,8 @@ impl DiscoveryPool {
             slot,
             previous.map(str::to_owned),
             previous.is_none(),
-        );
+        )
+        .map_err(MemberError::Invalid)?;
         replacement_wait_result(
             self,
             slot,
@@ -321,6 +327,7 @@ impl DiscoveryPool {
             .map_err(|_| MemberError::Invalid("minimum is too large".into()))?;
         let result = self.shared.wait_epoch(self.name(), minimum, timeout);
         match (result.status, result.view) {
+            (WaitStatus::Closed, _) => Err(MemberError::Closed),
             (WaitStatus::Ready, Some(view)) => Ok(Epoch {
                 snapshot: Snapshot::new(self.name.clone(), view),
                 shared: self.shared.clone(),
@@ -375,10 +382,7 @@ fn snapshot_wait_result(
             "this member lost its seat while waiting for pool {:?}",
             pool.name()
         ))),
-        (WaitStatus::Closed, _) => Err(MemberError::Registry(format!(
-            "wait for pool {:?} was closed",
-            pool.name()
-        ))),
+        (WaitStatus::Closed, _) => Err(MemberError::Closed),
         _ => Err(MemberError::Timeout(format!(
             "pool {:?} matched {} of the requested members within {}ms",
             pool.name(),
@@ -400,10 +404,7 @@ fn bool_wait_result(
             "this member lost its seat while waiting for pool {:?}",
             pool.name()
         ))),
-        WaitStatus::Closed => Err(MemberError::Registry(format!(
-            "wait for pool {:?} was closed",
-            pool.name()
-        ))),
+        WaitStatus::Closed => Err(MemberError::Closed),
         _ => Err(MemberError::Timeout(format!(
             "wait for pool {:?} did not complete within {}ms",
             pool.name(),
@@ -425,10 +426,7 @@ fn replacement_wait_result(
             "this member lost its seat while waiting for pool {:?}",
             pool.name()
         ))),
-        (WaitStatus::Closed, _) => Err(MemberError::Registry(format!(
-            "wait for pool {:?} was closed",
-            pool.name()
-        ))),
+        (WaitStatus::Closed, _) => Err(MemberError::Closed),
         _ => Err(MemberError::Timeout(format!(
             "seat {slot} of pool {:?} was not replaced within {}ms",
             pool.name(),

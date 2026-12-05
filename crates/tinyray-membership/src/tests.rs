@@ -4,6 +4,7 @@ use super::*;
 use serde_json::json;
 use tinyray_proto::PoolDelta;
 use tokio::io::AsyncWriteExt;
+mod control;
 
 fn member(id: u64, slot: Option<u64>, ready: bool) -> Member {
     Member {
@@ -450,6 +451,37 @@ fn epoch_waits_for_the_ready_view_fingerprint_not_only_the_count() {
     let ready = shared.wait_epoch("p", Some(1), Duration::ZERO);
     assert_eq!(ready.status, WaitStatus::Ready);
     assert_eq!(ready.view.unwrap().members.len(), 2);
+}
+
+#[test]
+fn collective_epoch_validates_ranks_even_when_the_fingerprint_matches() {
+    let shared = shared();
+    for (ranks, minimum, expected) in [
+        (vec![(0, Some(0)), (1, Some(0))], None, WaitStatus::Mismatch),
+        (vec![(0, Some(0)), (1, None)], None, WaitStatus::Mismatch),
+        (vec![(0, Some(0)), (2, Some(2))], None, WaitStatus::Mismatch),
+        (vec![(1, Some(1))], Some(1), WaitStatus::Ready),
+        (vec![(0, Some(0)), (1, Some(1))], None, WaitStatus::Ready),
+    ] {
+        let members = ranks
+            .into_iter()
+            .map(|(id, slot)| member(id, slot, true))
+            .collect();
+        let mut d = delta(1, true, members, vec![]);
+        d.policy = "collective".into();
+        d.size = Some(2);
+        shared
+            .cache
+            .write()
+            .unwrap()
+            .entry("p".into())
+            .or_default()
+            .apply(&d);
+        assert_eq!(
+            shared.wait_epoch("p", minimum, Duration::ZERO).status,
+            expected
+        );
+    }
 }
 
 #[test]
@@ -1010,7 +1042,7 @@ async fn registry_reply_body_keeps_the_exchange_deadline() {
     assert_eq!(started.elapsed(), budget);
 }
 
-fn shared() -> Shared {
+pub(super) fn shared() -> Shared {
     Shared::new(
         "127.0.0.1:1".into(),
         "p".into(),
@@ -1045,6 +1077,58 @@ fn a_composed_beat_carries_the_version_of_its_whole_publication() {
     assert_eq!(beat.url.as_deref(), Some("http://new"));
     assert_eq!(beat.state, json!({"value": "new"}));
     assert!(beat.ready);
+}
+
+#[test]
+fn a_pool_cursor_survives_resync_without_becoming_a_wire_position() {
+    let s = Arc::new(shared());
+    s.watch.lock().unwrap().push("p".into());
+    let ack = |epoch, d| BeatAck {
+        epoch,
+        protocol: tinyray_proto::PROTOCOL,
+        version: String::new(),
+        ttl_ms: 2000,
+        accepted: true,
+        refused: None,
+        pools: HashMap::from([("p".into(), d)]),
+    };
+    let roster = |version, tenure, full| {
+        let mut occupant = member(0, Some(0), true);
+        occupant.incarnation = tenure;
+        delta(version, full, vec![occupant], vec![])
+    };
+    let view = || s.cache.read().unwrap()["p"].frozen(false);
+    assert!(s.apply(&ack(1, roster(2, 1, true))).1);
+    let old = view();
+    assert_eq!(s.compose().0.seen["p"], 2);
+
+    // The restart's first ack was computed from the old wire position. An
+    // incremental answer must leave the pool unseen until a full one arrives.
+    s.apply(&ack(2, roster(3, 99, false)));
+    s.apply(&ack(2, roster(4, 100, false)));
+    assert!(!s.compose().0.seen.contains_key("p"));
+    let missing = s.unseen_revision();
+    assert!(missing > old.revision);
+    assert!(s.apply(&ack(2, roster(2, 2, true))).1);
+    let new = view();
+    assert!(new.revision > missing);
+    assert_eq!(new.members.slot(0).unwrap().incarnation, 2);
+    assert_eq!(old.members.slot(0).unwrap().incarnation, 1);
+    assert_eq!(s.compose().0.seen["p"], 2);
+
+    let waiter = CacheWaiter::count(s.clone(), "p".into(), json!({"n": 3}), 1);
+    let found = waiter.check(true);
+    assert_eq!(found.version, new.revision);
+    assert_eq!(found.view.unwrap().revision, new.revision);
+    let epoch = s.wait_epoch("p", Some(1), Duration::ZERO);
+    assert_eq!(epoch.view.unwrap().revision, new.revision);
+
+    assert!(!s.apply(&ack(2, roster(2, 2, true))).1);
+    assert_eq!(view().revision, new.revision);
+    s.apply(&ack(2, delta(3, false, vec![], vec![0])));
+    assert!(view().revision > new.revision);
+    assert!(view().members.is_empty());
+    assert_eq!(s.compose().0.seen["p"], 3);
 }
 
 #[test]

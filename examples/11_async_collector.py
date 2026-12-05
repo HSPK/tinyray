@@ -67,9 +67,7 @@ def run_driver(_: list[str]) -> None:
             # apool gives handles whose methods are awaitable. Same lookups --
             # they read the local cache and never block.
             collectors = tinyray.apool("collector")
-            collectors.wait(count=2, timeout=20)
-
-            handles = collectors.all()
+            handles = await collectors.await_ready(count=2, timeout=20)
             # Thirty rollouts in flight at once over two collectors.
             results = await asyncio.gather(
                 *(handles[i % len(handles)].rollout(f"q{i}") for i in range(TASKS))

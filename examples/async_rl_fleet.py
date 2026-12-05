@@ -18,74 +18,114 @@ from __future__ import annotations
 
 import os
 import random
-import socket
-import subprocess
 import sys
 import time
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
-REGISTRY = Path(sys.executable).parent / "tinyray"
+sys.path.insert(0, str(ROOT / "examples"))
+from _harness import Fleet  # noqa: E402
+
+CRASH_WORKER = "n1-w0"
+CRASH_EXIT = 73  # Distinguish the demo crash from a Python exception (exit 1).
 
 
 # --------------------------------------------------------------------------
 # The dispatcher: one per data-parallel group, addressed by seat, never by
 # "any of them". Sending DP 3's work to DP 5 silently corrupts a batch.
 # --------------------------------------------------------------------------
-def run_dispatcher(dp_rank: int, total_tasks: int) -> None:
-    import tinyray
+@dataclass(frozen=True)
+class Lease:
+    worker: str
+    token: str
+    deadline: float
 
-    class Dispatcher:
-        """Work is leased, not given away.
 
-        An agent that dies holding an attempt would otherwise strand it
-        forever. tinyray reports that the worker is gone, but only the
-        application knows what its disappearance means for the work it held --
-        so re-queueing lives here, not in the library.
-        """
+class Dispatcher:
+    """Work is leased, not given away.
 
-        LEASE = 3.0
+    An agent that dies holding an attempt would otherwise strand it forever.
+    Only the application knows what a lost lease means for the work it held.
+    """
 
-        def __init__(self) -> None:
-            self.queue = [f"dp{dp_rank}-task-{i}" for i in range(total_tasks)]
-            self.leased: dict[str, tuple[str, float]] = {}
-            self.done: list[dict] = []
-            self.requeued = 0
+    LEASE = 3.0
 
-        def take(self, worker: str) -> dict | None:
-            """An idle agent asks for work. Nothing is handed out in advance."""
-            self._reclaim()
+    def __init__(self, dp_rank: int, total_tasks: int) -> None:
+        self.queue = [f"dp{dp_rank}-task-{i}" for i in range(total_tasks)]
+        self.leased: dict[str, Lease] = {}
+        self.done: list[dict] = []
+        self.reclaimed_from: Counter[str] = Counter()
+        self._lock = Lock()
+
+    @property
+    def requeued(self) -> int:
+        return self.reclaimed_from.total()
+
+    def take(self, worker: str) -> dict | None:
+        """An idle agent asks for work. Nothing is handed out in advance."""
+        with self._lock:
+            now = time.monotonic()
+            self._reclaim(now)
             if not self.queue:
                 return None
             task = self.queue.pop(0)
-            self.leased[task] = (worker, time.monotonic() + self.LEASE)
-            return {"task": task, "worker": worker}
+            lease = Lease(worker, uuid4().hex, now + self.LEASE)
+            self.leased[task] = lease
+            return {"task": task, "worker": worker, "token": lease.token}
 
-        def submit(self, task: str, reward: float, model_version: int) -> dict:
-            self.leased.pop(task, None)
-            self.done.append({"task": task, "reward": reward, "version": model_version})
-            return {"remaining": len(self.queue), "collected": len(self.done)}
+    def submit(self, task: str, worker: str, token: str, reward: float, model_version: int) -> dict:
+        with self._lock:
+            lease = self.leased.get(task)
+            accepted = (
+                lease is not None
+                and lease.worker == worker
+                and lease.token == token
+                and time.monotonic() < lease.deadline
+            )
+            if accepted:
+                del self.leased[task]
+                self.done.append({"task": task, "reward": reward, "version": model_version})
+            return {"accepted": accepted, **self._progress()}
 
-        def progress(self) -> dict:
-            return {"remaining": len(self.queue), "collected": len(self.done)}
+    def progress(self) -> dict:
+        with self._lock:
+            return self._progress()
 
-        def _reclaim(self) -> None:
-            now = time.monotonic()
-            for task, (_, deadline) in list(self.leased.items()):
-                if deadline <= now:
-                    del self.leased[task]
-                    self.queue.append(task)
-                    self.requeued += 1
+    def _progress(self) -> dict:
+        return {"remaining": len(self.queue), "collected": len(self.done)}
 
-        def outstanding(self) -> int:
-            self._reclaim()
+    def _reclaim(self, now: float) -> None:
+        for task, lease in list(self.leased.items()):
+            if lease.deadline <= now:
+                del self.leased[task]
+                self.queue.append(task)
+                self.reclaimed_from[lease.worker] += 1
+
+    def outstanding(self) -> int:
+        with self._lock:
+            self._reclaim(time.monotonic())
             return len(self.queue) + len(self.leased)
 
-    svc = Dispatcher()
+
+def run_dispatcher(dp_rank: int, total_tasks: int, expect_reclaim_from: str | None = None) -> None:
+    import tinyray
+
+    svc = Dispatcher(dp_rank, total_tasks)
+    expected_tasks = set(svc.queue)
     with tinyray.join("dispatcher", "stateful", slot=dp_rank, serves=svc) as me:
         me.ready(dp_rank=dp_rank)
         while svc.outstanding():
             time.sleep(0.05)
+        if len(svc.done) != total_tasks or {d["task"] for d in svc.done} != expected_tasks:
+            raise RuntimeError(f"dispatcher/{dp_rank}: missing or duplicate completions")
+        if expect_reclaim_from and not svc.reclaimed_from[expect_reclaim_from]:
+            raise RuntimeError(
+                f"dispatcher/{dp_rank}: no lease reclaimed from {expect_reclaim_from}"
+            )
         me.ready(finished=True)
         rewards = [d["reward"] for d in svc.done]
         print(
@@ -111,6 +151,8 @@ def run_engine(index: int, versions: int) -> None:
 
     svc = Engine()
     with tinyray.join("engine", "serving", serves=svc) as me:
+        dispatchers = tinyray.pool("dispatcher")
+        dispatchers.wait(count=1, timeout=30)
         for v in range(versions):
             # While loading weights the engine is present but not eligible:
             # pick() must not route to it.
@@ -119,14 +161,16 @@ def run_engine(index: int, versions: int) -> None:
             svc.version = v
             me.ready(model_version=v)
             time.sleep(1.2)
-        time.sleep(0.5)
+        # The last weights must remain routable until even a reclaimed lease finishes.
+        while any(not h.state.get("finished") for h in dispatchers.all()):
+            time.sleep(0.1)
 
 
 # --------------------------------------------------------------------------
 # The agent worker: pure churn. Nobody is named, nobody is missed, and one
 # dying costs exactly one attempt.
 # --------------------------------------------------------------------------
-def run_agent(worker_id: str, dp_groups: int, crash_after: int = 0) -> None:
+def run_agent(worker_id: str, dp_groups: int, crash_on: int = 0) -> None:
     import tinyray
 
     with tinyray.join("agent", "churn") as me:
@@ -176,6 +220,10 @@ def run_agent(worker_id: str, dp_groups: int, crash_after: int = 0) -> None:
                 time.sleep(0.05)
                 continue
 
+            if crash_on and handled + 1 == crash_on:
+                print(f"[agent {worker_id}] dying while holding {work['task']}", flush=True)
+                os._exit(CRASH_EXIT)  # No submit or farewell; only lease expiry releases this task.
+
             try:
                 engine = engines.pick()
                 out = engine.generate(work["task"])
@@ -186,13 +234,20 @@ def run_agent(worker_id: str, dp_groups: int, crash_after: int = 0) -> None:
                 time.sleep(0.05)
                 continue
 
-            dispatchers.slot(dp).submit(
-                task=work["task"], reward=random.random(), model_version=out["version"]
-            )
+            try:
+                reply = dispatchers.slot(dp).submit(
+                    task=work["task"],
+                    worker=worker_id,
+                    token=work["token"],
+                    reward=random.random(),
+                    model_version=out["version"],
+                )
+            except (tinyray.NotFound, tinyray.Unreachable, tinyray.Fenced):
+                # The dispatcher may already be gone by the time a late agent reports.
+                continue
+            if not reply["accepted"]:
+                continue
             handled += 1
-            if crash_after and handled >= crash_after:
-                print(f"[agent {worker_id}] dying after {handled} attempts", flush=True)
-                os._exit(1)  # no farewell: only the lease can notice
         print(f"[agent {worker_id}] finished {handled} attempts", flush=True)
 
 
@@ -220,17 +275,11 @@ def run_trainer(rank: int, world: int) -> None:
 
 
 ROLES = {
-    "dispatcher": lambda a: run_dispatcher(int(a[0]), int(a[1])),
+    "dispatcher": lambda a: run_dispatcher(int(a[0]), int(a[1]), *a[2:]),
     "engine": lambda a: run_engine(int(a[0]), int(a[1])),
     "agent": lambda a: run_agent(a[0], int(a[1]), int(a[2])),
     "trainer": lambda a: run_trainer(int(a[0]), int(a[1])),
 }
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def main() -> int:
@@ -238,48 +287,32 @@ def main() -> int:
         ROLES[sys.argv[1]](sys.argv[2:])
         return 0
 
-    if not REGISTRY.exists():
-        print(f"install first: maturin develop --release ({REGISTRY} missing)")
-        return 1
-
-    port = free_port()
-    registry = subprocess.Popen(
-        [str(REGISTRY), "--listen", f"127.0.0.1:{port}", "--ttl-ms", "3000"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    env = dict(os.environ, TINYRAY_REGISTRY=f"127.0.0.1:{port}")
-    time.sleep(0.8)
-
     dp_groups, world, engines, agents_per_node = 2, 4, 2, 3
-    plan: list[list[str]] = []
-    for dp in range(dp_groups):
-        plan.append(["dispatcher", str(dp), "40"])
-    for rank in range(world):
-        plan.append(["trainer", str(rank), str(world)])
-    for e in range(engines):
-        plan.append(["engine", str(e), "3"])
-    for node in range(2):
-        for i in range(agents_per_node):
-            # One agent is killed mid-flight to show that churn costs nothing.
-            crash = "2" if (node, i) == (1, 0) else "0"
-            plan.append(["agent", f"n{node}-w{i}", str(dp_groups), crash])
+    with Fleet(ttl_ms=3000) as fleet:
+        print(f"registry on {fleet.endpoint}; starting fleet\n", flush=True)
+        t0 = time.monotonic()
+        for dp in range(dp_groups):
+            fleet.spawn(__file__, "dispatcher", dp, 40, CRASH_WORKER if dp == 0 else "")
+        for rank in range(world):
+            fleet.spawn(__file__, "trainer", rank, world)
+        for e in range(engines):
+            fleet.spawn(__file__, "engine", e, 3)
 
-    print(f"registry on 127.0.0.1:{port}; starting {len(plan)} processes\n", flush=True)
-    procs = [
-        subprocess.Popen([sys.executable, __file__, *args], env=env, cwd=str(ROOT)) for args in plan
-    ]
-    t0 = time.monotonic()
-    rc = 0
-    for p, args in zip(procs, plan, strict=True):
-        code = p.wait(timeout=120)
-        # The deliberately killed agent is expected to exit non-zero.
-        if code != 0 and not (args[0] == "agent" and args[3] != "0"):
-            print(f"!! {' '.join(args)} exited {code}")
-            rc = 1
-    print(f"\nfleet finished in {time.monotonic() - t0:.1f}s")
-    registry.terminate()
-    return rc
+        # Give this agent DP 0's first lease before starting its competitors.
+        victim = fleet.spawn(__file__, "agent", CRASH_WORKER, 1, 1, label=CRASH_WORKER)
+        code = victim.wait(timeout=45)
+        if code != CRASH_EXIT:
+            raise RuntimeError(
+                f"{CRASH_WORKER} exited {code}, expected injected crash {CRASH_EXIT}"
+            )
+        for node in range(2):
+            for i in range(agents_per_node):
+                worker = f"n{node}-w{i}"
+                if worker != CRASH_WORKER:
+                    fleet.spawn(__file__, "agent", worker, dp_groups, 0)
+        rc = fleet.wait_all(timeout=120, expect_nonzero=(CRASH_WORKER,))
+        print(f"\nfleet finished in {time.monotonic() - t0:.1f}s")
+        return rc
 
 
 if __name__ == "__main__":

@@ -49,9 +49,11 @@ def _remaining(deadline: float) -> float:
     return left
 
 
-def read_exact(sock: socket.socket, count: int) -> bytes:
+def read_exact(sock: socket.socket, count: int, *, deadline: float | None = None) -> bytes:
     out = bytearray()
     while len(out) < count:
+        if deadline is not None:
+            sock.settimeout(_remaining(deadline))
         part = sock.recv(count - len(out))
         if not part:
             raise EOFError(f"socket ended after {len(out)} of {count} bytes")
@@ -59,8 +61,10 @@ def read_exact(sock: socket.socket, count: int) -> bytes:
     return bytes(out)
 
 
-def read_frame(sock: socket.socket, maximum: int = MAX_RESPONSE_FRAME_BYTES) -> bytes:
-    prefix = read_exact(sock, LENGTH_PREFIX_BYTES)
+def read_frame(
+    sock: socket.socket, maximum: int = MAX_RESPONSE_FRAME_BYTES, *, deadline: float | None = None
+) -> bytes:
+    prefix = read_exact(sock, LENGTH_PREFIX_BYTES, deadline=deadline)
     length = int.from_bytes(prefix, "big")
     if length == 0:
         raise RegistryWireError("empty_frame", "zero-length frames are not valid")
@@ -68,7 +72,7 @@ def read_frame(sock: socket.socket, maximum: int = MAX_RESPONSE_FRAME_BYTES) -> 
         raise RegistryWireError(
             "frame_too_large", f"frame declares {length} bytes, over the {maximum}-byte limit"
         )
-    return read_exact(sock, length)
+    return read_exact(sock, length, deadline=deadline)
 
 
 def write_frame(sock: socket.socket, payload: bytes) -> None:
@@ -101,9 +105,8 @@ def raw_exchange(endpoint: str, payload: bytes, timeout: float = 5.0) -> dict[st
             # side is still writing the body. Prefer the structured reply if
             # it made it back before the close.
             send_error = exc
-        sock.settimeout(_remaining(deadline))
         try:
-            return decode_envelope(read_frame(sock))
+            return decode_envelope(read_frame(sock, deadline=deadline))
         except (EOFError, OSError) as exc:
             if send_error is not None:
                 raise send_error from exc

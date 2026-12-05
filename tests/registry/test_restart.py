@@ -65,7 +65,7 @@ OBSERVER = textwrap.dedent(
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and len(w.all()) != 1:
             time.sleep(0.02)
-        print(json.dumps({"synced": w._c.pool_info("w")[0], "n": len(w.all())}), flush=True)
+        print(json.dumps({"n": len(w.all())}), flush=True)
         for line in sys.stdin:
             if line.strip() == "q":
                 break
@@ -73,7 +73,7 @@ OBSERVER = textwrap.dedent(
             print(
                 json.dumps(
                     {
-                        "version": None if info is None else info[0],
+                        "revision": None if info is None else info[0],
                         "who": sorted(x for x in (h.state.get("who") for h in w.all()) if x),
                     }
                 ),
@@ -108,19 +108,8 @@ def test_a_restart_does_not_freeze_the_cache(registry):
     )
     try:
         assert bumper.stdout.readline().strip() == "DONE"
-        # Wait on the counter itself: an entry now appears as soon as the
-        # registry answers, empty pool included, so its presence says nothing
-        # about how far the counter got.
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            info = watched._c.pool_info("w")
-            if info is not None and info[0] > 5:
-                break
-            time.sleep(0.05)
-        info = watched._c.pool_info("w")
-        assert info is not None
-        high = info[0]
-        assert high > 5, f"the counter only reached {high}"
+        old = watched.until(lambda snap: any(h.state.get("n") == 199 for h in snap), timeout=20)
+        high = _await_version(registry.endpoint, "w", 6)
     finally:
         _stop(bumper)
 
@@ -147,7 +136,8 @@ def test_a_restart_does_not_freeze_the_cache(registry):
                 f"never saw the newcomer; registry has {server_side}, client is "
                 f"stuck at version {watched._c.pool_info('w')}"
             )
-        assert watched._c.pool_info("w")[0] < high, "the client kept the old numbering"
+        assert _server_version(registry.endpoint, "w") < high, "the wire counter did not restart"
+        assert watched.snapshot().revision > old.revision, "the observer cursor went backwards"
     finally:
         _stop(newcomer)
         me.leave()
@@ -233,6 +223,24 @@ def _await_version(endpoint: str, pool: str, at_least: int, timeout: float = 20)
     raise AssertionError(f"{pool} never reached version {at_least}")
 
 
+def test_collective_recovers_when_rank_without_explicit_size_returns_first(registry, monkeypatch):
+    for variable in tinyray._SIZE_VARS:
+        monkeypatch.delenv(variable, raising=False)
+    name = "reverse-recovery"
+    first = dict(pool=name, policy="collective", id=0, slot=0, size=2, incarnation=1, ready=True)
+    assert beat(registry.endpoint, first)["accepted"]
+    with tinyray.join(name, "collective", slot=1) as second:
+        second.ready().flush()
+        pool = tinyray.pool(name)
+        initial = pool.epoch(timeout=2)
+        registry.stop()
+        registry.start()
+        _await_version(registry.endpoint, name, 1, timeout=5)
+        assert beat(registry.endpoint, first)["accepted"], "size=2 must still be compatible"
+        second.update(recovered=True).flush()
+        assert [h.slot for h in pool.epoch(timeout=5)] == [h.slot for h in initial] == [0, 1]
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP to remove the race")
 def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(registry):
     """The other direction, and the dangerous one.
@@ -260,7 +268,7 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
     """
     endpoint = registry.endpoint
     first = _spawn(NAMED, "m1")
-    _await_version(endpoint, "w", 2)
+    held = _await_version(endpoint, "w", 2)
 
     placed: list[subprocess.Popen] = []
     observer = subprocess.Popen(
@@ -269,7 +277,6 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
     try:
         synced = json.loads(observer.stdout.readline())
         assert synced["n"] == 1, f"the observer never synced to begin with: {synced}"
-        held = synced["synced"]
 
         # Freeze it, so its next beat is the first one against the new process.
         os.kill(observer.pid, signal.SIGSTOP)
@@ -308,7 +315,7 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
             time.sleep(0.1)
 
         assert set(view["who"]) == expected, (
-            f"the observer holds {view['who']} at version {view['version']}, but the "
+            f"the observer holds {view['who']} at revision {view['revision']}, but the "
             f"registry has {_server_version(endpoint, 'w')} with both members; it was "
             f"holding version {held} from the previous registry process"
         )

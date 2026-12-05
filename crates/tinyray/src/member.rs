@@ -1,5 +1,7 @@
 use crate::discovery::DiscoveryPool;
-use crate::membership_core::{beat_once, spawn, Shared};
+use crate::fork::ProcessOwned;
+use crate::membership_core::{beat_once, spawn, Shared, WaitStatus};
+use crate::transport::{ServerDrain, SERVING};
 use crate::{
     CallError, Client, Router, RpcRuntime, Server, ServerConfig, Service, ServiceError,
     ServiceRequest, ServiceResponse,
@@ -7,11 +9,12 @@ use crate::{
 use async_trait::async_trait;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tinyray_proto::{Member as DiscoveredMember, MAX_WATCH};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tinyray_proto::limits::{check_pool_name, serialized_len, MAX_STATE};
+use tinyray_proto::{value_within_depth_limit, Member as DiscoveredMember, MAX_VALUE_DEPTH};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MemberStats {
     pub beats_ok: u64,
     pub beats_failed: u64,
@@ -23,6 +26,8 @@ pub struct MemberStats {
 
 #[derive(Debug)]
 pub enum MemberError {
+    /// The member has left or belongs to the parent process after a fork.
+    Closed,
     Invalid(String),
     Registry(String),
     Timeout(String),
@@ -33,6 +38,7 @@ pub enum MemberError {
 impl std::fmt::Display for MemberError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Closed => f.write_str("the member has left or belongs to another process"),
             Self::Invalid(message)
             | Self::Registry(message)
             | Self::Timeout(message)
@@ -151,10 +157,11 @@ impl MemberBuilder {
         self.service(Arc::new(router))
     }
 
+    /// The initial heartbeat and any registration retries share one time budget.
     pub fn join(self, timeout: Duration) -> Result<Member, MemberError> {
-        if self.pool.is_empty() {
-            return Err(MemberError::Invalid("pool cannot be empty".into()));
-        }
+        let started = Instant::now();
+        let remaining = || timeout.saturating_sub(started.elapsed());
+        check_pool_name(&self.pool).map_err(MemberError::Invalid)?;
         if self.size == Some(0) {
             return Err(MemberError::Invalid("size must be positive".into()));
         }
@@ -170,6 +177,9 @@ impl MemberBuilder {
         let id = self
             .id
             .unwrap_or_else(|| self.slot.unwrap_or_else(|| fastrand::u64(..(1 << 63))));
+        if let Some(message) = tinyray_proto::collective_seat_error(&self.policy, id, self.slot) {
+            return Err(MemberError::Invalid(message));
+        }
         let incarnation = self.incarnation.unwrap_or_else(|| {
             let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -197,7 +207,7 @@ impl MemberBuilder {
         ));
         let identity = identity(&self.pool, self.slot, id, incarnation);
         let rpc_runtime = RpcRuntime::new(self.rpc_worker_threads)?;
-        let client = rpc_runtime.client();
+        let client = rpc_runtime.member_client(&identity, self.slot.is_some());
         let mut server = if let Some(service) = self.service {
             let owned = Arc::new(OwnedService {
                 shared: shared.clone(),
@@ -212,15 +222,17 @@ impl MemberBuilder {
                 publication.url = Some(endpoint);
                 publication.version += 1;
             }
+            let publisher = shared.clone();
+            server.on_listener_failure(move || publisher.set_url(None));
             Some(server)
         } else {
             None
         };
         shared.watch.lock().unwrap().push(self.pool.clone());
         let runtime = spawn(shared.clone());
-        let first_budget = timeout.min(Duration::from_secs(5));
+        let first_budget = remaining().min(Duration::from_secs(5));
         let _ = beat_once(&runtime, &shared, first_budget, true);
-        if !shared.wait_registered(timeout) {
+        if !shared.wait_registered(remaining()) {
             if let Some(server) = server.as_mut() {
                 server.close();
             }
@@ -238,12 +250,18 @@ impl MemberBuilder {
             runtime.shutdown_background();
             return Err(MemberError::Refused(shared.refused.lock().unwrap().clone()));
         }
+        let server = server.map(Arc::new);
+        let server_drain = server.as_ref().map(|server| server.drain_handle());
         Ok(Member {
             identity,
-            shared,
-            runtime: Mutex::new(Some(runtime)),
-            server: Mutex::new(server),
-            client,
+            resources: ProcessOwned::new(MemberResources {
+                shared,
+                runtime: Mutex::new(Some(runtime)),
+                inherited_server: server.as_ref().map(Arc::downgrade).unwrap_or_default(),
+                server: Mutex::new(server),
+                server_drain,
+                client,
+            }),
         })
     }
 
@@ -256,37 +274,62 @@ impl MemberBuilder {
 
 pub struct Member {
     identity: String,
+    resources: ProcessOwned<MemberResources>,
+}
+
+struct MemberResources {
     shared: Arc<Shared>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
-    server: Mutex<Option<Server>>,
+    server: Mutex<Option<Arc<Server>>>,
+    server_drain: Option<ServerDrain>,
+    inherited_server: Weak<Server>,
     client: Client,
 }
 
 impl Member {
+    fn shared(&self) -> Result<&Arc<Shared>, MemberError> {
+        self.resources
+            .is_current()
+            .then_some(&self.resources.shared)
+            .ok_or(MemberError::Closed)
+    }
+
     pub fn identity(&self) -> &str {
         &self.identity
     }
 
     pub fn endpoint(&self) -> Option<String> {
-        self.shared.published.lock().unwrap().url.clone()
+        self.shared().ok()?.published.lock().unwrap().url.clone()
     }
 
     pub fn rpc(&self) -> &Client {
-        &self.client
+        &self.resources.client
     }
 
     pub fn ready<T: Serialize>(&self, state: &T) -> Result<bool, MemberError> {
         self.publish(state, Some(true))
     }
 
+    /// Invalid state leaves both the previous state and readiness unchanged.
     pub fn publish<T: Serialize>(
         &self,
         state: &T,
         ready: Option<bool>,
     ) -> Result<bool, MemberError> {
+        let shared = self.shared()?;
         let state =
             serde_json::to_value(state).map_err(|error| MemberError::Invalid(error.to_string()))?;
-        let mut publication = self.shared.published.lock().unwrap();
+        if !value_within_depth_limit(&state) {
+            return Err(MemberError::Invalid(format!(
+                "state exceeds the nesting depth limit of {MAX_VALUE_DEPTH}"
+            )));
+        }
+        if serialized_len(&state, MAX_STATE).is_none() {
+            return Err(MemberError::Invalid(format!(
+                "serialized state exceeds the {MAX_STATE} byte limit"
+            )));
+        }
+        let mut publication = shared.published.lock().unwrap();
         let ready = ready.unwrap_or(publication.ready);
         if publication.state == state && publication.ready == ready {
             return Ok(false);
@@ -295,50 +338,43 @@ impl Member {
         publication.ready = ready;
         publication.version += 1;
         drop(publication);
-        self.shared.wake.notify_one();
+        shared.wake.notify_one();
         Ok(true)
     }
 
     pub fn set_ready(&self, ready: bool) -> bool {
-        let mut publication = self.shared.published.lock().unwrap();
+        let Ok(shared) = self.shared() else {
+            return false;
+        };
+        let mut publication = shared.published.lock().unwrap();
         if publication.ready == ready {
             return false;
         }
         publication.ready = ready;
         publication.version += 1;
         drop(publication);
-        self.shared.wake.notify_one();
+        shared.wake.notify_one();
         true
     }
 
+    /// Subscribe to all the named pools, or leave every subscription unchanged.
     pub fn watch(&self, pools: impl IntoIterator<Item = String>) -> Result<(), MemberError> {
-        let mut watch = self.shared.watch.lock().unwrap();
-        for pool in pools {
-            if !watch.contains(&pool) {
-                if watch.len() >= MAX_WATCH {
-                    return Err(MemberError::Invalid(format!(
-                        "cannot watch more than {MAX_WATCH} pools"
-                    )));
-                }
-                watch.push(pool);
-            }
-        }
-        drop(watch);
-        self.shared.wake.notify_one();
-        Ok(())
+        self.shared()?
+            .watch_pools(pools)
+            .map_err(MemberError::Invalid)
     }
 
     pub fn pool(&self, name: impl Into<String>) -> Result<DiscoveryPool, MemberError> {
         let name = name.into();
-        if name.is_empty() {
-            return Err(MemberError::Invalid("pool cannot be empty".into()));
-        }
         self.watch(std::iter::once(name.clone()))?;
-        Ok(DiscoveryPool::new(name, self.shared.clone()))
+        Ok(DiscoveryPool::new(name, self.shared()?.clone()))
     }
 
     pub fn members(&self, pool: &str, require_ready: bool) -> Vec<DiscoveredMember> {
-        self.shared
+        let Ok(shared) = self.shared() else {
+            return Vec::new();
+        };
+        shared
             .cache
             .read()
             .unwrap()
@@ -355,7 +391,10 @@ impl Member {
     }
 
     pub fn pool_methods(&self, pool: &str) -> Vec<String> {
-        self.shared
+        let Ok(shared) = self.shared() else {
+            return Vec::new();
+        };
+        shared
             .cache
             .read()
             .unwrap()
@@ -364,74 +403,89 @@ impl Member {
             .unwrap_or_default()
     }
 
+    /// Wait for a publication ACK. Leaving before the requested version was
+    /// confirmed returns [`MemberError::Closed`]; a goodbye is not an ACK.
     pub fn flush(&self, timeout: Duration) -> Result<(), MemberError> {
-        let wanted = self.shared.published.lock().unwrap().version;
-        self.shared.wait_publication(wanted, timeout);
-        if self.shared.confirmed.load(Ordering::Relaxed) >= wanted {
-            return Ok(());
-        }
-        if !self.shared.accepted.load(Ordering::Relaxed) {
-            return Err(MemberError::Refused(
-                self.shared.refused.lock().unwrap().clone(),
-            ));
-        }
-        Err(MemberError::Timeout(format!(
-            "publication {wanted} was not acknowledged within {}ms",
-            timeout.as_millis()
-        )))
+        let shared = self.shared()?;
+        let wanted = shared.published.lock().unwrap().version;
+        Self::flush_result(
+            shared,
+            shared.wait_publication(wanted, timeout),
+            wanted,
+            timeout,
+        )
     }
 
+    fn flush_result(
+        shared: &Shared,
+        status: WaitStatus,
+        wanted: u64,
+        timeout: Duration,
+    ) -> Result<(), MemberError> {
+        match status {
+            WaitStatus::Ready => Ok(()),
+            WaitStatus::Closed => Err(MemberError::Closed),
+            WaitStatus::Fenced => Err(MemberError::Refused(shared.refused.lock().unwrap().clone())),
+            _ => Err(MemberError::Timeout(format!(
+                "publication {wanted} was not acknowledged within {}ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+
+    /// Asynchronous equivalent of [`Member::flush`].
     pub async fn flush_async(&self, timeout: Duration) -> Result<(), MemberError> {
-        let wanted = self.shared.published.lock().unwrap().version;
+        let shared = self.shared()?;
+        let wanted = shared.published.lock().unwrap().version;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let notified = self.shared.beat_notify.notified();
+            let notified = shared.beat_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.shared.confirmed.load(Ordering::Relaxed) >= wanted {
-                return Ok(());
-            }
-            if !self.shared.accepted.load(Ordering::Relaxed) {
-                return Err(MemberError::Refused(
-                    self.shared.refused.lock().unwrap().clone(),
-                ));
+            let status = shared.publication_status(wanted);
+            if status != WaitStatus::Pending {
+                return Self::flush_result(shared, status, wanted, timeout);
             }
             if tokio::time::timeout_at(deadline, &mut notified)
                 .await
                 .is_err()
             {
-                if self.shared.confirmed.load(Ordering::Relaxed) >= wanted {
-                    return Ok(());
-                }
-                if !self.shared.accepted.load(Ordering::Relaxed) {
-                    return Err(MemberError::Refused(
-                        self.shared.refused.lock().unwrap().clone(),
-                    ));
-                }
-                return Err(MemberError::Timeout(format!(
-                    "publication {wanted} was not acknowledged within {}ms",
-                    timeout.as_millis()
-                )));
+                return Self::flush_result(
+                    shared,
+                    shared.publication_status(wanted),
+                    wanted,
+                    timeout,
+                );
             }
         }
     }
 
     pub fn stats(&self) -> MemberStats {
+        let Ok(shared) = self.shared() else {
+            return MemberStats::default();
+        };
         MemberStats {
-            beats_ok: self.shared.beats_ok.load(Ordering::Relaxed),
-            beats_failed: self.shared.beats_failed.load(Ordering::Relaxed),
-            interval_ms: self.shared.interval_ms.load(Ordering::Relaxed),
-            confirmed_publication: self.shared.confirmed.load(Ordering::Relaxed),
-            published_version: self.shared.published.lock().unwrap().version,
-            accepted: self.shared.accepted.load(Ordering::Relaxed),
+            beats_ok: shared.beats_ok.load(Ordering::Relaxed),
+            beats_failed: shared.beats_failed.load(Ordering::Relaxed),
+            interval_ms: shared.interval_ms.load(Ordering::Relaxed),
+            confirmed_publication: shared.confirmed.load(Ordering::Relaxed),
+            published_version: shared.published.lock().unwrap().version,
+            accepted: shared.accepted.load(Ordering::Relaxed),
         }
     }
 
+    /// Leave in the owning process. After a fork this only abandons the
+    /// inherited resources; it does not unregister the parent.
     pub fn leave(&self) {
+        if !self.resources.is_current() {
+            self.abandon();
+            return;
+        }
+        let serving = SERVING.try_with(|id| *id).unwrap_or_default();
         if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::scope(|scope| {
                 scope
-                    .spawn(|| self.leave_inner())
+                    .spawn(|| SERVING.sync_scope(serving, || self.leave_inner()))
                     .join()
                     .expect("tinyray leave worker panicked");
             });
@@ -441,21 +495,40 @@ impl Member {
     }
 
     pub async fn leave_async(self) -> Result<(), MemberError> {
-        tokio::task::spawn_blocking(move || self.leave())
+        if !self.resources.is_current() {
+            return Ok(()); // Drop abandons the inherited resources.
+        }
+        let serving = SERVING.try_with(|id| *id).unwrap_or_default();
+        tokio::task::spawn_blocking(move || SERVING.sync_scope(serving, || self.leave()))
             .await
             .map_err(|error| MemberError::Registry(format!("leave worker failed: {error}")))
     }
 
     fn leave_inner(&self) {
-        self.shared.leaving.store(true, Ordering::Relaxed);
-        if let Some(runtime) = self.runtime.lock().unwrap().take() {
-            if self.shared.beats_ok.load(Ordering::Relaxed) > 0 {
-                let _ = beat_once(&runtime, &self.shared, Duration::from_secs(5), false);
+        let resources = &*self.resources;
+        resources.shared.begin_leave();
+        if let Some(runtime) = resources.runtime.lock().unwrap().take() {
+            if resources.shared.beats_ok.load(Ordering::Relaxed) > 0 {
+                let _ = beat_once(&runtime, &resources.shared, Duration::from_secs(5), false);
             }
             runtime.shutdown_background();
         }
-        if let Some(mut server) = self.server.lock().unwrap().take() {
-            server.close();
+        let server = resources.server.lock().unwrap().take();
+        drop(server); // The last strong reference closes and drains the server.
+                      // Other callers may have taken the server, or initiated shutdown from
+                      // its own handler. External callers must still wait for that drain.
+        if let Some(drain) = &resources.server_drain {
+            drain.wait();
+        }
+    }
+
+    fn abandon(&self) {
+        // A vanished worker may hold any of the member's mutexes. Close the
+        // child copies of descriptors, but never shut down the parent's sockets.
+        self.resources.shared.registry_fds.close_all();
+        self.resources.client.abandon_after_fork();
+        if let Some(server) = self.resources.inherited_server.upgrade() {
+            server.close_inherited_sockets();
         }
     }
 }
@@ -478,12 +551,11 @@ impl Service for OwnedService {
     }
 
     async fn dispatch(&self, request: ServiceRequest) -> ServiceResponse {
-        if !self.shared.accepted.load(Ordering::Acquire) {
-            return ServiceResponse::error(ServiceError::Fenced(
-                "the member is held by a later tenure".into(),
-            ));
-        }
-        self.inner.dispatch(request).await
+        self.inner
+            .dispatch_checked(request, &|| {
+                ServiceError::check_ownership(&self.shared.accepted)
+            })
+            .await
     }
 }
 

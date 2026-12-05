@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[cfg(target_os = "linux")]
@@ -140,25 +140,20 @@ struct DecodedResources {
     cache: HashMap<BlobDescriptor, Weak<BlobInner>>,
 }
 
-struct DecodedHandle;
+struct DecodedHandle(u32);
 
 struct DecodedMapping {
+    pid: u32,
     key: BlobDescriptor,
     bytes: usize,
 }
 
+type OwnerSlot = AtomicPtr<Vec<BlobRef>>;
+
 pub struct RpcBlobOwners {
-    state: Option<Arc<RpcBlobOwnerState>>,
-    slot: usize,
+    // The slot owns the boxed Vec; the address is just a registration cookie.
+    registration: Option<(&'static OwnerSlot, usize)>,
 }
-
-struct RpcBlobOwnerState {
-    released: AtomicBool,
-    owners: std::cell::UnsafeCell<Option<Vec<BlobRef>>>,
-}
-
-unsafe impl Send for RpcBlobOwnerState {}
-unsafe impl Sync for RpcBlobOwnerState {}
 
 thread_local! {
     static DECODE_SESSION: RefCell<Option<BlobDecodeSession>> = const { RefCell::new(None) };
@@ -166,7 +161,8 @@ thread_local! {
 }
 
 fn decoded_resources() -> &'static Mutex<DecodedResources> {
-    static RESOURCES: OnceLock<Mutex<DecodedResources>> = OnceLock::new();
+    static RESOURCES: crate::fork::ProcessLocal<Mutex<DecodedResources>> =
+        crate::fork::ProcessLocal::new();
     RESOURCES.get_or_init(|| {
         Mutex::new(DecodedResources {
             handles: 0,
@@ -177,46 +173,30 @@ fn decoded_resources() -> &'static Mutex<DecodedResources> {
     })
 }
 
-fn rpc_blob_owner_slots() -> &'static [AtomicPtr<RpcBlobOwnerState>] {
-    static SLOTS: OnceLock<Box<[AtomicPtr<RpcBlobOwnerState>]>> = OnceLock::new();
-    SLOTS.get_or_init(|| {
-        (0..MAX_TRACKED_RPC_BLOB_OWNER_SETS)
-            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    })
-}
-
-impl RpcBlobOwnerState {
-    fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            unsafe {
-                (*self.owners.get()).take();
+fn rpc_blob_owner_slots() -> &'static [OwnerSlot] {
+    type Slots = [OwnerSlot; MAX_TRACKED_RPC_BLOB_OWNER_SETS];
+    static SLOTS: crate::fork::ProcessLocal<Slots> = crate::fork::ProcessLocal::new();
+    SLOTS.get_or_init_after_fork(|inherited| {
+        if let Some(old) = inherited {
+            for slot in old {
+                let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !raw.is_null() {
+                    // The swap transfers the slot's Box to this thread.
+                    unsafe { drop(Box::from_raw(raw)) };
+                }
             }
         }
-    }
-}
-
-impl Drop for RpcBlobOwnerState {
-    fn drop(&mut self) {
-        self.release();
-    }
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_TRACKED_RPC_BLOB_OWNER_SETS]
+    })
 }
 
 impl RpcBlobOwners {
     pub fn track(owners: Vec<BlobRef>) -> Result<Self, BlobError> {
         if owners.is_empty() {
-            return Ok(Self {
-                state: None,
-                slot: usize::MAX,
-            });
+            return Ok(Self { registration: None });
         }
-        let state = Arc::new(RpcBlobOwnerState {
-            released: AtomicBool::new(false),
-            owners: std::cell::UnsafeCell::new(Some(owners)),
-        });
-        let raw = Arc::into_raw(state.clone()) as *mut RpcBlobOwnerState;
-        for (index, slot) in rpc_blob_owner_slots().iter().enumerate() {
+        let raw = Box::into_raw(Box::new(owners));
+        for slot in rpc_blob_owner_slots() {
             if slot
                 .compare_exchange(
                     std::ptr::null_mut(),
@@ -227,13 +207,12 @@ impl RpcBlobOwners {
                 .is_ok()
             {
                 return Ok(Self {
-                    state: Some(state),
-                    slot: index,
+                    registration: Some((slot, raw.addr())),
                 });
             }
         }
         unsafe {
-            drop(Arc::from_raw(raw));
+            drop(Box::from_raw(raw));
         }
         Err(BlobError::ResourceLimit(format!(
             "more than {MAX_TRACKED_RPC_BLOB_OWNER_SETS} RPC calls retain BlobRef owners"
@@ -243,37 +222,38 @@ impl RpcBlobOwners {
 
 impl Drop for RpcBlobOwners {
     fn drop(&mut self) {
-        let Some(state) = self.state.take() else {
+        let Some((slot, address)) = self.registration.take() else {
             return;
         };
-        state.release();
-        let raw = rpc_blob_owner_slots()[self.slot].swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            unsafe {
-                drop(Arc::from_raw(raw));
-            }
+        // Only this guard can clear a live slot; forks may clear inherited
+        // slots but never register another owner in the retired table.
+        if let Ok(raw) = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current.addr() == address).then_some(std::ptr::null_mut())
+        }) {
+            unsafe { drop(Box::from_raw(raw)) };
         }
     }
 }
 
 pub fn clear_inherited_rpc_blob_owners() {
-    for slot in rpc_blob_owner_slots() {
-        let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            let state = unsafe { Arc::from_raw(raw) };
-            state.release();
-        }
-    }
+    // Rotation retires only the previous process's table, even when a new
+    // client registered owners before the inherited client was abandoned.
+    rpc_blob_owner_slots();
 }
 
 impl Drop for DecodedHandle {
     fn drop(&mut self) {
-        decoded_resources().lock().unwrap().handles -= 1;
+        if self.0 == std::process::id() {
+            decoded_resources().lock().unwrap().handles -= 1;
+        }
     }
 }
 
 impl Drop for DecodedMapping {
     fn drop(&mut self) {
+        if self.pid != std::process::id() {
+            return;
+        }
         let mut resources = decoded_resources().lock().unwrap();
         resources.mappings -= 1;
         resources.mapped_bytes -= self.bytes;
@@ -630,6 +610,7 @@ impl BlobDescriptor {
                 mapping,
                 descriptor: local,
                 _decoded_mapping: Some(DecodedMapping {
+                    pid: std::process::id(),
                     key: key.clone(),
                     bytes: total,
                 }),
@@ -674,7 +655,7 @@ fn reserve_decoded_handle() -> Result<DecodedHandle, BlobError> {
         )));
     }
     resources.handles += 1;
-    Ok(DecodedHandle)
+    Ok(DecodedHandle(std::process::id()))
 }
 
 fn open_for_decode(bytes: &[u8]) -> Result<BlobRef, BlobError> {

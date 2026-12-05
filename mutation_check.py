@@ -4,6 +4,15 @@
 A test that passes is worth nothing on its own -- it has to fail when the
 behaviour it describes is broken. Each entry here breaks exactly one thing and
 names the test that must go red for it.
+
+Run with the project's development interpreter. Build and test a private copy
+of the current worktree, using its own Cargo target and Python environment.
+Keep TMPDIR outside the checkout and development environment; unset
+PYTEST_ADDOPTS so external output directories cannot override the runner.
+Each distinct selector must pass there first. A runner, build, setup or
+collection error aborts the run; it is not evidence of a detected mutant.
+The catalog targets behavior: a rustc rejection is reported separately as an
+invalid catalog entry, never credited to the named regression test.
 """
 
 # Exact source anchors are intentionally kept on one line.
@@ -12,17 +21,24 @@ names the test that must go red for it.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent
-PY = ROOT / ".venv/bin/python"
+PY = pathlib.Path(sys.executable)
+if sys.prefix == sys.base_prefix and (ROOT / ".venv/bin/python").is_file():
+    PY = ROOT / ".venv/bin/python"
 
 PY_INIT = "python/tinyray/__init__.py"
-PY_JSON = "python/tinyray/_json.py"
 PY_MSGPACK = "python/tinyray/_msgpack.py"
-RS_BEAT = "crates/tinyray-membership/src/lib.rs"
 RS_MEMBERSHIP_CACHE = "crates/tinyray-membership/src/cache.rs"
 RS_MEMBERSHIP_HEARTBEAT = "crates/tinyray-membership/src/heartbeat.rs"
 RS_MEMBERSHIP_SHARED = "crates/tinyray-membership/src/shared.rs"
@@ -54,6 +70,14 @@ UNTIL_BOOTSTRAP = (
     "        # Hand over the revision this snapshot stood at, so a change that\n"
 )
 AWAIT_READY = "        result = await _await_native(self._c, waiter, deadline)"
+ASYNC_WATCH_REGISTER = (
+    "            try:\n"
+    "                bell = _loop_bell(self._c)\n"
+    "            except RuntimeError:\n"
+    "                if self._closed:\n"
+    "                    raise StopAsyncIteration from None\n"
+    "                raise\n"
+)
 
 # (label, file, find, replace, test that must fail)
 # fmt: off
@@ -77,7 +101,7 @@ MUTANTS = [
     (
         "a departed tenure is forgotten, so a beat in flight revives it",
         RS_STATE,
-        "            p.gone\n                .insert(b.id, (b.incarnation, Instant::now() + self.ttl));",
+        "            p.gone.insert(b.id, (b.incarnation, now + self.ttl));",
         "",
         "tests/registry/test_departures.py"
         "::test_a_beat_still_in_flight_cannot_undo_a_leave",
@@ -88,14 +112,6 @@ MUTANTS = [
         "    if hold_ms == 0 {",
         "    if false {",
         "cargo:tinyray-membership",
-    ),
-    (
-        "a beat body is read whatever size it announces",
-        "crates/tinyray-registry/src/server.rs",
-        "const MAX_BODY: usize = 512 << 10;",
-        "const MAX_BODY: usize = 1 << 40;",
-        "tests/registry/test_admission.py"
-        "::test_a_body_too_big_to_be_a_beat_is_refused_before_it_is_read",
     ),
     (
         "every parked watcher is woken at the same instant",
@@ -124,16 +140,18 @@ MUTANTS = [
     (
         "a position past the end of the log is answered incrementally",
         RS_STATE,
-        "let since = seen.filter(|v| *v < self.version && *v + 1 >= oldest);",
-        "let since = seen.filter(|v| *v < self.version);",
+        "fn replayable(&self, seen: Option<u64>) -> Option<u64> {",
+        "fn replayable(&self, seen: Option<u64>) -> Option<u64> {\n"
+        "        let seen = seen.map(|v| self.log.front().map_or(v, |(oldest, _)| v.max(oldest - 1)));",
         "tests/registry/test_wire_fields.py"
         "::test_full_says_to_drop_what_you_had",
     ),
     (
         "a position the registry never issued is answered incrementally",
         RS_STATE,
-        "let since = seen.filter(|v| *v < self.version && *v + 1 >= oldest);",
-        "let since = seen.filter(|v| *v + 1 >= oldest);",
+        "fn replayable(&self, seen: Option<u64>) -> Option<u64> {",
+        "fn replayable(&self, seen: Option<u64>) -> Option<u64> {\n"
+        "        let seen = seen.map(|v| if v > self.version { self.version.saturating_sub(1) } else { v });",
         "tests/registry/test_restart.py"
         "::test_asking_from_a_version_the_registry_never_issued_gets_the_whole_roster",
     ),
@@ -148,19 +166,16 @@ MUTANTS = [
     (
         "the first member through decides the pool serves nothing",
         RS_STATE,
-        "        } else if p.methods.is_empty() && !b.methods.is_empty() {",
-        "        } else if false {",
+        "&& p.methods.is_empty() && !b.methods.is_empty()",
+        "&& false",
         "tests/membership/test_pool_shape.py"
         "::test_the_first_member_through_does_not_decide_the_pool_serves_nothing",
     ),
     (
         "a parked watcher is never handed what changed",
-        RS_STATE,
-        "    pub(crate) fn deltas_shared_for(&self, b: &Beat) -> SharedPools {\n"
-        "        let mut deferred = Deferred::default();",
-        "    pub(crate) fn deltas_shared_for(&self, b: &Beat) -> SharedPools {\n"
-        "        let b = &Beat { watch: Vec::new(), ..b.clone() };\n"
-        "        let mut deferred = Deferred::default();",
+        RS_REGISTRY_SERVER,
+        "let fresh = reg.deltas_sync(beat, sync.as_deref_mut());",
+        "let fresh = reg.deltas_sync(&tinyray_proto::Beat { watch: Vec::new(), ..beat.clone() }, sync.as_deref_mut());",
         "tests/registry/test_long_poll.py"
         "::test_a_change_arrives_long_before_the_next_beat_would_have",
     ),
@@ -199,8 +214,8 @@ MUTANTS = [
     (
         "the pool's declared shape is never disagreed with",
         RS_STATE,
-        "        } else if let Some(why) = disagreement(p, b) {",
-        "        } else if let Some(why) = None::<String> {",
+        ".then(|| disagreement(p, b))",
+        ".then(|| None::<String>)",
         "tests/membership/test_pool_shape.py",
     ),
     (
@@ -247,7 +262,7 @@ MUTANTS = [
     (
         "a round never notices it has broken",
         PY_INIT,
-        "        return self._c.epoch_valid(self.pool, self.roster)",
+        "        return self._c is _client and self._c.epoch_valid(self.pool, self.roster)",
         "        return True",
         "tests/collectives/test_epochs.py"
         "::test_readiness_does_not_break_a_round_but_leaving_does",
@@ -267,22 +282,6 @@ MUTANTS = [
         "        host = explicit",
         "tests/rpc/test_validation.py"
         "::test_a_bare_host_is_taken_as_given",
-    ),
-    (
-        "the listen backlog goes back to socketserver's default of 5",
-        "python/tinyray/_serve.py",
-        "    request_queue_size = socket.SOMAXCONN",
-        "    request_queue_size = 5",
-        "tests/rpc/test_concurrency.py"
-        "::test_a_fleet_connecting_at_once_does_not_wait_out_a_syn_retransmit",
-    ),
-    (
-        "a method name that cannot go in a URL is served anyway",
-        "python/tinyray/_serve.py",
-        "        if not (name.isascii() and name.isidentifier()):",
-        "        if False:",
-        "tests/rpc/test_validation.py"
-        "::test_a_method_name_that_cannot_be_a_url_is_refused",
     ),
     (
         "method discovery reads the instance and runs its properties",
@@ -313,14 +312,6 @@ MUTANTS = [
         "python/tinyray/_serve.py",
         "sig.replace(parameters=[p for p in sig.parameters.values() if p.name not in injected])",
         "sig",
-        "tests/membership/test_identity_and_fencing.py"
-        "::test_the_context_can_sit_anywhere_in_the_signature",
-    ),
-    (
-        "positional arguments are left positional when a context is injected",
-        "python/tinyray/_serve.py",
-        "    if injected:\n        # Defaults fill positional gaps",
-        "    if False:\n        # Defaults fill positional gaps",
         "tests/membership/test_identity_and_fencing.py"
         "::test_the_context_can_sit_anywhere_in_the_signature",
     ),
@@ -359,8 +350,10 @@ MUTANTS = [
         "wait_departure watches the seat instead of the tenure",
         PY_INIT,
         "        result = _wait_native(\n"
+        "            self._c,\n"
         "            self._c.departure_waiter(self._name, identity),",
         "        result = _wait_native(\n"
+        "            self._c,\n"
         '            self._c.departure_waiter(self._name, f"{self._name}/0#0"),',
         "tests/discovery/test_waiting.py"
         "::test_wait_departure_says_no_rather_than_hanging",
@@ -369,7 +362,7 @@ MUTANTS = [
         "await_ready blocks the event loop",
         PY_INIT,
         AWAIT_READY,
-        "        result = _wait_native(waiter, deadline)",
+        "        result = _wait_native(self._c, waiter, deadline)",
         "tests/discovery/test_waiting.py"
         "::test_await_ready_leaves_the_event_loop_turning",
     ),
@@ -377,7 +370,7 @@ MUTANTS = [
         "await_ready borrows an executor thread",
         PY_INIT,
         AWAIT_READY,
-        "        result = await asyncio.to_thread(_wait_native, waiter, deadline)",
+        "        result = await asyncio.to_thread(_wait_native, self._c, waiter, deadline)",
         "tests/discovery/test_waiting.py"
         "::test_await_ready_holds_no_executor_thread",
     ),
@@ -408,8 +401,8 @@ MUTANTS = [
     (
         "leave() does not end live watchers",
         PY_INIT,
-        "            for w in list(_live_watches):\n                w.close()",
-        "            pass",
+        "                for watch in list(_live_watches):\n                    watch._closed = True\n",
+        "",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_leave_ends_live_watchers",
     ),
@@ -419,7 +412,7 @@ MUTANTS = [
         "            raise StopAsyncIteration\n            await bell.wait(ms / 1000)",
         "            raise StopAsyncIteration\n"
         "            await asyncio.to_thread(\n"
-        "                self._c.wait_revision, self._tick, min(ms, 2000)\n"
+        "                self._c.wait_revision, self._c.cache_revision(), min(ms, 2000)\n"
         "            )",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_async_watchers_hold_no_executor_thread",
@@ -451,8 +444,8 @@ MUTANTS = [
     (
         "the request replacing a cancelled one is parked like any other",
         RS_MEMBERSHIP_HEARTBEAT,
-        "            let hold = if cancelled_last {\n                0\n            } else {\n                shared.hold_ms.load(Ordering::Relaxed)\n            };",
-        "            let hold = shared.hold_ms.load(Ordering::Relaxed);",
+        "let hold = if cancelled_last || paging {",
+        "let hold = if paging {",
         "tests/registry/test_long_poll.py"
         "::test_publishing_flat_out_does_not_starve_the_heartbeat",
     ),
@@ -468,25 +461,28 @@ MUTANTS = [
         "dedup compares raw bytes instead of parsed values",
         RS_LIB,
         "            if cur.state == state && cur.ready == ready {",
-        "            if cur.state.to_string() == state_json && cur.ready == ready {",
+        "            if rmp_serde::to_vec_named(&cur.state).unwrap() == state_msgpack && cur.ready == ready {",
         "tests/membership/test_readiness.py"
         "::test_key_order_is_not_a_change",
     ),
     (
-        "the post-beat pause reads the last request's hold, not the loop's intent",
+        "successful unparked requests fall back to short polling",
         RS_MEMBERSHIP_HEARTBEAT,
-        "            if shared.hold_ms.load(Ordering::Relaxed) == 0 {\n"
-        "                shared.short_polls",
-        "            if hold == 0 {\n                shared.short_polls",
+        "coalesce(&shared, started, true).await;",
+        "if hold == 0 { shared.short_polls.fetch_add(1, Ordering::Relaxed); "
+        "tokio::time::sleep(Duration::from_millis(interval)).await; }\n"
+        "            coalesce(&shared, started, true).await;",
         "tests/registry/test_long_poll.py"
         "::test_publishing_never_makes_the_loop_fall_back_to_a_timer",
     ),
     (
         "the registry does not report its protocol on the ack",
         RS_STATE,
+        "        let ack = SharedBeatAck {\n            epoch: self.epoch,\n"
         "            protocol: tinyray_proto::PROTOCOL,\n"
         '            version: env!("CARGO_PKG_VERSION").to_string(),\n'
         "            ttl_ms:",
+        "        let ack = SharedBeatAck {\n            epoch: self.epoch,\n"
         "            protocol: 0,\n            version: String::new(),\n            ttl_ms:",
         "tests/registry/test_capabilities.py"
         "::test_a_member_can_ask_what_the_registry_can_do",
@@ -576,11 +572,8 @@ MUTANTS = [
     (
         "a field-scoped watch yields on everything anyway",
         PY_INIT,
-        "            digest = self._c.field_digest(self._pool._name, self._fields)\n"
-        "            if digest != self._digest:\n"
-        "                self._digest = digest\n"
-        "                return self._pool.snapshot(), 0",
-        "            return self._pool.snapshot(), 0",
+        "self._c.watch_view(self._pool._name, self._fields, self._digest)",
+        "self._c.watch_view(self._pool._name, self._fields, None)",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_a_watch_on_named_fields_ignores_the_rest",
     ),
@@ -595,8 +588,8 @@ MUTANTS = [
     (
         "async work goes to the join-time loop even if it stopped",
         "python/tinyray/_serve.py",
-        "                if loop is None or not loop.is_running():",
-        "                if loop is None:",
+        "            if loop.is_running():",
+        "            if loop is not None:",
         "tests/rpc/test_async.py"
         "::test_a_member_still_answers_after_the_loop_it_joined_on_stops",
     ),
@@ -625,36 +618,10 @@ MUTANTS = [
         "::test_the_registry_ends_a_round_where_it_started",
     ),
     (
-        "a call is counted only after its answer is on the wire",
+        "a process-wide shape cache keeps bound handlers alive",
         "python/tinyray/_serve.py",
-        "            counters.answered(failed)\n            counted = True\n"
-        "            self._send_raw(code, encoded)",
-        "            self._send_raw(code, encoded)\n            counters.answered(failed)\n"
-        "            counted = True",
-        "tests/rpc/test_stats.py"
-        "::test_a_call_you_have_the_answer_to_is_already_counted",
-    ),
-    (
-        "closing leaves the handler threads parked",
-        "python/tinyray/_serve.py",
-        "        for conn in list(self._srv.live):",
-        "        for conn in []:",
-        "tests/membership/test_cleanup.py"
-        "::test_a_round_of_membership_leaves_nothing_behind",
-    ),
-    (
-        "a closed server keeps its lookup table",
-        "python/tinyray/_serve.py",
-        "        self.dispatch.clear()\n        self._srv.dispatch = {}\n",
-        "",
-        "tests/membership/test_membership.py"
-        "::test_leaving_lets_go_of_what_it_was_serving",
-    ),
-    (
-        "the shape cache is keyed by the bound method",
-        "python/tinyray/_serve.py",
-        '    key = getattr(fn, "__func__", fn)\n    got = _SHAPES.get(key)',
-        "    key = fn\n    got = _SHAPES.get(key)",
+        "def _shape(fn: Callable[..., Any]) -> _MethodShape:",
+        "from functools import cache\n@cache\ndef _shape(fn: Callable[..., Any]) -> _MethodShape:",
         "tests/membership/test_membership.py"
         "::test_leaving_lets_go_of_what_it_was_serving",
     ),
@@ -681,88 +648,6 @@ MUTANTS = [
         "",
         "tests/membership/test_membership.py"
         "::test_leaving_lets_go_of_what_it_was_serving",
-    ),
-    (
-        "missing required arguments pass through signature binding",
-        "python/tinyray/_serve.py",
-        "public.bind(*args, **{k: v for k, v in kwargs.items() if k not in injected})",
-        "public.bind_partial(*args, **{k: v for k, v in kwargs.items() if k not in injected})",
-        "tests/rpc/test_validation.py"
-        "::test_arguments_that_do_not_fit_are_the_callers_mistake",
-    ),
-    (
-        "a dispatch that came apart is never counted",
-        "python/tinyray/_serve.py",
-        "            if not counted:",
-        "            if False:",
-        "tests/rpc/test_http.py"
-        "::test_a_body_the_parser_gives_up_on_still_counts_as_a_call",
-    ),
-    (
-        "any path at all reaches a method",
-        "python/tinyray/_serve.py",
-        '        if not batching and not (raw_result or self.path.startswith("/call/")):',
-        "        if False:",
-        "tests/rpc/test_http.py"
-        "::test_only_the_call_path_reaches_a_method",
-    ),
-    (
-        "a body that timed out leaves the connection open",
-        "python/tinyray/_serve.py",
-        "                self.close_connection = True\n                return self._send(408",
-        "                return self._send(408",
-        "tests/rpc/test_http.py"
-        "::test_a_body_the_server_gave_up_on_takes_the_connection_with_it",
-    ),
-    (
-        "an unreadable content-length leaves the connection open",
-        "python/tinyray/_serve.py",
-        "            self.close_connection = True\n"
-        '            return self._send(400, {"error": "content-length is not a number"})',
-        '            return self._send(400, {"error": "content-length is not a number"})',
-        "tests/rpc/test_http.py"
-        "::test_a_body_the_server_gave_up_on_takes_the_connection_with_it",
-    ),
-    (
-        "a negative content-length leaves the connection open",
-        "python/tinyray/_serve.py",
-        "            self.close_connection = True\n"
-        '            return self._send(400, {"error": "content-length is negative"})',
-        '            return self._send(400, {"error": "content-length is negative"})',
-        "tests/rpc/test_http.py"
-        "::test_a_body_the_server_gave_up_on_takes_the_connection_with_it",
-    ),
-    (
-        "a payload refused as too large is not the caller's fault",
-        PY_RPC,
-        "    if status == 413:",
-        "    if False:",
-        "tests/rpc/test_outcomes.py"
-        "::test_every_status_lands_in_the_right_class",
-    ),
-    (
-        "a status nobody agreed on is read as a good answer",
-        PY_RPC,
-        "    if status != 200:\n        raise OutcomeUnknown(f\"{target} returned HTTP {status}\")",
-        "    if False:\n        raise OutcomeUnknown(f\"{target} returned HTTP {status}\")",
-        "tests/rpc/test_outcomes.py"
-        "::test_every_status_lands_in_the_right_class",
-    ),
-    (
-        "typed RPC returns are handed back as raw JSON",
-        PY_RPC,
-        "        return convert_json(raw, want)",
-        "        return loads(raw)",
-        "tests/rpc/test_calling.py"
-        "::test_returns_restores_a_nested_named_tuple",
-    ),
-    (
-        "legacy typed RPC returns stop coercing JSON values",
-        PY_JSON,
-        "    return msgspec.convert(value, want, strict=False)",
-        "    return msgspec.convert(value, want, strict=True)",
-        "tests/rpc/test_models.py"
-        "::test_legacy_result_fallback_restores_json_object_keys",
     ),
     (
         "setting a timeout forgets the requested return type",
@@ -795,54 +680,6 @@ MUTANTS = [
         "::test_returns_restores_the_async_result_too",
     ),
     (
-        "a typed return mismatch omits which call and type were wrong",
-        PY_RPC,
-        '        raise TypeError(f"{target} returned JSON that does not match {type_name}: {e}") from e',
-        "        raise TypeError(str(e)) from e",
-        "tests/rpc/test_calling.py"
-        "::test_returns_names_the_call_and_json_path_when_the_shape_is_wrong",
-    ),
-    (
-        "a handle with no address is posted to anyway",
-        PY_RPC,
-        "    if handle.url is None:",
-        "    if False:",
-        "tests/rpc/test_outcomes.py"
-        "::test_no_address_never_left_this_process",
-    ),
-    (
-        "a method the far side does not have is called a maybe",
-        PY_RPC,
-        "    if status == 404:",
-        "    if False:",
-        "tests/rpc/test_outcomes.py"
-        "::test_a_method_the_far_side_does_not_have_is_not_a_maybe",
-    ),
-    (
-        "a request the callee never read is called maybe-ran",
-        PY_RPC,
-        "    if status in (400, 408, 411):",
-        "    if status == 411:",
-        "tests/rpc/test_http.py"
-        "::test_a_request_the_callee_never_read_whole_is_safe_to_send_again",
-    ),
-    (
-        "a forked child keeps the parent's shared connection",
-        PY_RPC,
-        "    _sync = None\n",
-        "",
-        "tests/membership/test_fork.py"
-        "::test_a_forked_child_does_not_share_the_synchronous_connection",
-    ),
-    (
-        "a forked child keeps the parent's transports",
-        PY_RPC,
-        "    _loops.clear()\n",
-        "",
-        "tests/membership/test_fork.py"
-        "::test_a_forked_child_does_not_talk_down_the_parents_sockets",
-    ),
-    (
         "a forked child inherits the lock still held",
         PY_INIT,
         "    _live_watches.clear()\n"
@@ -857,7 +694,7 @@ MUTANTS = [
         "the blocking replacement wait only sees what comes next",
         PY_INIT,
         "        waiter = self._c.replacement_waiter(self._name, seat, was, capture)\n"
-        "        result = _wait_native(waiter, deadline)\n"
+        "        result = _wait_native(self._c, waiter, deadline)\n"
         "        if result[0] == _WAIT_FENCED:\n"
         "            _fenced_wait(self._name)\n"
         "        if result[0] != _WAIT_READY or result[1] is None:\n"
@@ -911,18 +748,10 @@ MUTANTS = [
         "::test_a_watch_on_fields_notices_a_seat_changing_hands",
     ),
     (
-        "the serving side stops counting refusals",
-        "python/tinyray/_serve.py",
-        "            counters.refuse()\n",
-        "",
-        "tests/rpc/test_stats.py"
-        "::test_stats_shows_saturation_rather_than_leaving_it_to_guesswork",
-    ),
-    (
         "a pinned request id is ignored",
         "python/tinyray/_rpc.py",
-        "    fixed = _pinned.get()\n    return fixed if fixed is not None else ",
-        "    return ",
+        "    fixed = _pinned.get()\n    if fixed is not None and fixed[0] == _anonymous:\n        return fixed[1]\n",
+        "",
         "tests/membership/test_identity_and_fencing.py"
         "::test_a_caller_can_pin_one_name_across_retries",
     ),
@@ -959,50 +788,36 @@ MUTANTS = [
         "::test_a_launcher_variable_that_cannot_be_a_seat_says_which_one",
     ),
     (
-        "a pool name is accepted whatever is in it",
-        PY_INIT,
-        '    if not name.isascii() or any(c < " " or c == "\\x7f" for c in name):',
-        "    if False:",
-        "tests/membership/test_identity_and_fencing.py"
-        "::test_a_pool_name_that_cannot_be_a_header_is_refused",
-    ),
-    (
-        "pool() takes a name join() would have refused",
-        PY_INIT,
-        "    return Pool(_checked_pool_name(name), _require_client())",
-        "    return Pool(name, _require_client())",
-        "tests/membership/test_identity_and_fencing.py"
-        "::test_a_pool_name_that_cannot_be_a_header_is_refused",
-    ),
-    (
-        "a request id that cannot be a header is accepted",
-        PY_RPC,
-        '    if not value.isascii() or any(c < " " or c == "\\x7f" for c in value):',
-        "    if False:",
-        "tests/membership/test_identity_and_fencing.py"
-        "::test_a_request_id_that_cannot_be_a_header_is_refused_where_it_is_set",
-    ),
-    (
         "every call reuses one request id",
         PY_RPC,
-        'else _generated_request_id(_identity or "anon", next(_seq))',
-        'else _generated_request_id(_identity or "anon", 1)',
+        "return _generated_request_id(_caller[0] or _anonymous, next(_seq))",
+        "return _generated_request_id(_caller[0] or _anonymous, 1)",
         "tests/membership/test_identity_and_fencing.py"
         "::test_every_call_carries_a_request_id_that_names_that_attempt",
     ),
     (
         "a cancelled attempt is terminal even if the kill never landed",
         "examples/agent_pool/pool.py",
-        '        if record.state in ("completed", "cancelled"):\n            # A terminal state is terminal.',
-        "        if False:\n            # A terminal state is terminal.",
+        '            if record.state == "running":\n                record.state, record.result = "completed", result',
+        '            if True:\n                record.state, record.result = "completed", result',
         "tests/examples/test_agent_pool.py"
         "::test_a_cancelled_attempt_cannot_be_finished_by_a_survivor",
     ),
     (
+        "a reclaimed attempt accepts the previous dispatch from the same worker name",
+        "examples/agent_pool/pool.py",
+        "            if token != record.token:\n",
+        "            if False:\n",
+        "tests/examples/test_agent_pool.py"
+        "::test_reissue_to_same_worker_name_rejects_the_previous_dispatch",
+    ),
+    (
         "a watcher resuming from since= baselines its digest on today",
         PY_INIT,
-        "            self._digest = _NO_DIGEST",
-        "            self._digest = self._c.field_digest(pool._name, self._fields)",
+        "        self._seen = since\n",
+        "        self._seen = since\n"
+        "        if since is not None and self._fields is not None:\n"
+        "            self._digest = self._c.field_digest(pool._name, self._fields)\n",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_a_watch_on_fields_does_not_lose_what_happened_before_since",
     ),
@@ -1026,7 +841,7 @@ MUTANTS = [
     (
         "flush blames the registry for a seat that was taken",
         PY_INIT,
-        "        if not accepted:\n"
+        "        if status == _WAIT_FENCED:\n"
         '            raise SeatTaken(f"{self.pool} seat {self.slot} was taken while publishing")',
         '        if False:\n            raise SeatTaken("")',
         "tests/membership/test_seats.py"
@@ -1055,30 +870,23 @@ MUTANTS = [
     (
         "empty heartbeat acknowledgements broadcast cache changes",
         RS_MEMBERSHIP_HEARTBEAT,
-        "                    shared.note_beat();\n"
-        "                    if changed {\n"
-        "                        shared.ring();\n"
-        "                    }",
-        "                    shared.note_beat();\n"
-        "                    if true {\n"
-        "                        shared.ring();\n"
-        "                    }",
+        "if changed {",
+        "if true {",
         "tests/registry/test_long_poll.py"
         "::test_idle_heartbeats_do_not_broadcast_cache_changes",
     ),
     (
         "publication acknowledgements do not wake publication waiters",
         RS_MEMBERSHIP_HEARTBEAT,
-        "                    shared.acked.notify_one();\n"
-        "                    shared.note_beat();",
-        "                    shared.acked.notify_one();",
+        "    s.note_beat();\n    alive",
+        "    alive",
         "tests/membership/test_identity_and_fencing.py"
         "::test_flush_is_released_by_the_exact_publication_ack",
     ),
     (
         "Rust registration returns to 100ms sliced waits",
         RS_SDK_MEMBER,
-        "        if !shared.wait_registered(timeout) {",
+        "        if !shared.wait_registered(remaining()) {",
         "        if !shared.wait_registered(Duration::from_millis(100)) {",
         "tests/project/test_api.py"
         "::test_rust_member_registration_waits_on_one_event_deadline",
@@ -1115,11 +923,11 @@ MUTANTS = [
     (
         "wait() runs its own loop and cannot report a lost seat",
         PY_INIT,
-        "        result = _wait_native(waiter, deadline)\n"
+        "        result = _wait_native(self._c, waiter, deadline)\n"
         "        if result[0] == _WAIT_FENCED:\n"
         "            _fenced_wait(self._name)\n"
         "        if result[0] == _WAIT_READY and result[1] is not None:",
-        "        result = _wait_native(waiter, deadline)\n"
+        "        result = _wait_native(self._c, waiter, deadline)\n"
         "        if result[0] == _WAIT_READY and result[1] is not None:",
         "tests/membership/test_seats.py"
         "::test_every_wait_says_it_was_fenced_rather_than_blaming_the_pool",
@@ -1127,8 +935,8 @@ MUTANTS = [
     (
         "join's budget starts only after the first beat has spent its own",
         PY_INIT,
-        "    if not c.start(int(min(timeout, _FIRST_BEAT_S) * 1000)):",
-        "    if not c.start():",
+        "if not c.start(min(budget_ms, int(_FIRST_BEAT_S * 1000))):",
+        "if not c.start():",
         "tests/membership/test_join.py"
         "::test_the_budget_covers_reaching_the_registry_not_just_the_wait",
     ),
@@ -1165,14 +973,6 @@ MUTANTS = [
         "::test_the_budget_is_a_deadline_not_an_allowance_on_top",
     ),
     (
-        "a connection that says nothing keeps its thread for good",
-        "python/tinyray/_serve.py",
-        "        self.connection.settimeout(BODY_TIMEOUT)\n\n    def log_message",
-        "        pass\n\n    def log_message",
-        "tests/rpc/test_http.py"
-        "::test_a_connection_that_says_nothing_at_all_releases_its_thread",
-    ),
-    (
         "the client's own fingerprint is not the registry's hash",
         RS_MEMBERSHIP_CACHE,
         "let roster = members.iter().fold(0, |h, m| h ^ m.roster_hash());",
@@ -1183,8 +983,8 @@ MUTANTS = [
     (
         "the header names a different tenure than the member holds",
         PY_INIT,
-        "        _rpc.set_identity(member.identity)",
-        "        _rpc.set_identity(_identity(pool, slot, ident, incarnation - 1))",
+        "        _rpc.set_identity(member.identity, seated=slot is not None)",
+        "        _rpc.set_identity(_identity(pool, slot, ident, incarnation - 1), seated=slot is not None)",
         "tests/membership/test_identity_and_fencing.py"
         "::test_one_spelling_of_the_fencing_token",
     ),
@@ -1199,8 +999,8 @@ MUTANTS = [
     (
         "the first beat is handed the whole budget instead of a slice",
         PY_INIT,
-        "    if not c.start(int(min(timeout, _FIRST_BEAT_S) * 1000)):",
-        "    if not c.start(int(timeout * 1000)):",
+        "if not c.start(min(budget_ms, int(_FIRST_BEAT_S * 1000))):",
+        "if not c.start(budget_ms):",
         "tests/registry/test_network_faults.py"
         "::test_ctrl_c_during_join_is_not_swallowed_until_the_timeout",
     ),
@@ -1232,71 +1032,6 @@ MUTANTS = [
         "::test_a_class_on_the_served_object_is_not_a_method",
     ),
     (
-        "dataclass RPC values are rejected again",
-        PY_JSON,
-        "        if is_dataclass(value) and not isinstance(value, type):",
-        "        if False:",
-        "tests/rpc/test_codecs.py"
-        "::test_dataclasses_are_normalized_without_widening_unrelated_values",
-    ),
-    (
-        "typed calls stop using the raw result path",
-        PY_RPC,
-        "    path = \"/_batch\" if batching else f\"{RAW_RESULT_PATH if raw_result else '/call/'}{name}\"",
-        '    path = "/_batch" if batching else f"/call/{name}"',
-        "tests/rpc/test_models.py"
-        "::test_typed_calls_fall_back_to_a_legacy_result_envelope",
-    ),
-    (
-        "the server wraps a negotiated raw result again",
-        "python/tinyray/_serve.py",
-        '                if raw_result and code == 200 and not failed and set(body) == {"result"}:',
-        '                if False and code == 200 and not failed and set(body) == {"result"}:',
-        "tests/rpc/test_models.py"
-        "::test_raw_result_negotiation_returns_the_value_as_the_whole_body",
-    ),
-    (
-        "model arguments rebuild the whole generic request graph",
-        "python/tinyray/_serve.py",
-        "        if raw and _takes_model(fn):",
-        "        if False:",
-        "tests/rpc/test_models.py"
-        "::test_model_rpc_skips_both_generic_object_graphs",
-    ),
-    (
-        "plain dataclass JSON rebuilds a generic object graph",
-        PY_JSON,
-        "    return msgspec.json.decode(raw, type=want, strict=False)",
-        "    return convert(loads(bytes(raw)), want)",
-        "tests/rpc/test_models.py"
-        "::test_model_rpc_skips_both_generic_object_graphs",
-    ),
-    (
-        "direct dataclass JSON drops legacy NaN and surrogate support",
-        PY_JSON,
-        "    except msgspec.DecodeError as direct_error:",
-        "    except ():",
-        "tests/rpc/test_models.py"
-        "::test_direct_dataclass_json_keeps_legacy_nan_and_surrogate_semantics",
-    ),
-    (
-        "only the first of a *args run gets its annotation",
-        "python/tinyray/_serve.py",
-        "tuple(_coerce_value(v, want) for v in value)",
-        "tuple(_coerce_value(v, want) if i == 0 else v "
-        "for i, v in enumerate(value))",
-        "tests/rpc/test_validation.py"
-        "::test_the_annotation_covers_every_value_it_names",
-    ),
-    (
-        "an envelope that cannot be unpacked comes back as maybe-ran",
-        "python/tinyray/_serve.py",
-        "        if given_args is not None and not isinstance(given_args, list):",
-        "        if False:",
-        "tests/rpc/test_http.py"
-        "::test_a_malformed_envelope_is_the_callers_fault_not_a_maybe",
-    ),
-    (
         "the first beat ignores the loop's ack and waits out its own budget",
         RS_MEMBERSHIP_HEARTBEAT,
         "            _ = s.acked.notified(), if stop_when_registered => None,",
@@ -1315,26 +1050,16 @@ MUTANTS = [
     (
         "flush is satisfied by an ack for the state before the one it published",
         PY_INIT,
-        "        confirmed, accepted = self._c.wait_publication(mine, 0 if ms is None else ms)",
-        "        confirmed, accepted = self._c.wait_publication(mine - 1, 0 if ms is None else ms)",
+        "        status = self._c.wait_publication(mine, 0 if ms is None else ms)",
+        "        status = self._c.wait_publication(mine - 1, 0 if ms is None else ms)",
         "tests/membership/test_identity_and_fencing.py"
         "::test_flush_is_released_by_the_exact_publication_ack",
     ),
     (
-        "the beat connection leaves Nagle on, so a close-following beat stalls",
-        RS_BEAT,
-        "    c.set_nodelay(true);",
-        "    c.set_nodelay(false);",
-        "tests/registry/test_long_poll.py"
-        "::test_a_beat_that_follows_close_on_the_last_one_is_not_held_by_nagle",
-    ),
-    (
         "a refused beat counts as confirmation of the state it carried",
         RS_MEMBERSHIP_HEARTBEAT,
-        "                    if alive {\n"
-        "                        shared.confirmed.fetch_max(showing, Ordering::Relaxed);\n"
-        "                    }",
-        "                    shared.confirmed.fetch_max(showing, Ordering::Relaxed);",
+        "if alive && !beat.leaving {\n        s.confirmed.fetch_max(",
+        "if !beat.leaving {\n        s.confirmed.fetch_max(",
         "tests/membership/test_seats.py"
         "::test_a_refused_beat_confirms_nothing",
     ),
@@ -1378,7 +1103,7 @@ MUTANTS = [
     (
         "a fenced epoch trusts its unchanged cached fingerprint",
         PY_INIT,
-        "return self._c.epoch_valid(self.pool, self.roster)",
+        "return self._c is _client and self._c.epoch_valid(self.pool, self.roster)",
         "return True",
         "tests/collectives/test_epochs.py"
         "::test_fencing_invalidates_epochs_even_without_a_final_cache_refresh",
@@ -1402,16 +1127,16 @@ MUTANTS = [
     (
         "replacing a bell abandons its outstanding waiters",
         PY_INIT,
-        "            self._fire()\n            self._loop.remove_reader(self._r)",
-        "            self._loop.remove_reader(self._r)",
+        "            self._fire()\n            self._loop.remove_reader(self._reader.fileno())",
+        "            self._loop.remove_reader(self._reader.fileno())",
         "tests/discovery/test_async_watches.py"
         "::test_async_rejoin_replaces_the_bell_and_releases_old_waiters",
     ),
     (
         "nonfinite state reaches the native JSON parser",
         PY_INIT,
-        "raw = json.dumps(state, allow_nan=False)",
-        "raw = json.dumps(state)",
+        "json.dumps(state, allow_nan=False)",
+        "json.dumps(state)",
         "tests/membership/test_state.py"
         "::test_nonfinite_state_is_rejected_without_poisoning_the_member",
     ),
@@ -1464,15 +1189,6 @@ MUTANTS = [
         "::test_failed_join_releases_every_acquired_resource",
     ),
     (
-        "context binding permits a duplicate argument",
-        "python/tinyray/_serve.py",
-        "bound = public.bind(*args, **{k: v for k, v in kwargs.items() if k not in injected})",
-        "bound = public.bind(*args, **{k: v for k, v in kwargs.items() "
-        "if k not in injected and k not in list(public.parameters)[:len(args)]})",
-        "tests/rpc/test_validation.py"
-        "::test_context_injection_preserves_python_binding_and_conversion",
-    ),
-    (
         "retired clients may replace the active membership's bell",
         PY_INIT,
         "    if client is not _client:",
@@ -1483,8 +1199,8 @@ MUTANTS = [
     (
         "an async watch checks state before its first subscription",
         PY_INIT,
-        "            bell = _loop_bell(self._c)\n            snap, ms = self._step()",
-        "            snap, ms = self._step()\n            bell = _loop_bell(self._c)",
+        ASYNC_WATCH_REGISTER + "            snap, ms = self._step()\n",
+        "            snap, ms = self._step()\n" + ASYNC_WATCH_REGISTER,
         "tests/discovery/test_async_watches.py"
         "::test_first_async_subscription_cannot_miss_fencing",
     ),
@@ -1525,14 +1241,6 @@ MUTANTS = [
         "hold_ms + hold_ms / 2 + (hold_ms / 2).min(200)",
         "hold_ms + hold_ms / 2 + 200",
         "cargo:tinyray-membership",
-    ),
-    (
-        "reading the heartbeat body starts another full timeout",
-        RS_BEAT,
-        "tokio::time::timeout_at(deadline, resp.into_body().collect())",
-        "tokio::time::timeout(budget, resp.into_body().collect())",
-        "tests/registry/test_leases.py"
-        "::test_headers_and_body_share_one_heartbeat_deadline",
     ),
     (
         "mixed numeric filters round the integer to a float",
@@ -1579,20 +1287,6 @@ MUTANTS = [
         "cargo:tinyray-registry",
     ),
     (
-        "a batch does not recheck fencing between items",
-        "python/tinyray/_serve.py",
-        "            fenced = self._fenced()\n            name = item[\"method\"]",
-        "            fenced = None\n            name = item[\"method\"]",
-        "tests/rpc/test_batch.py::test_takeover_between_items_fences_the_remaining_prefix",
-    ),
-    (
-        "a batch continues after an item failed",
-        "python/tinyray/_serve.py",
-        "            if failed or encoding_failed:",
-        "            if False:",
-        "tests/rpc/test_batch.py::test_first_failure_stops_execution_with_completed_results",
-    ),
-    (
         "a missing performance metric is silently skipped",
         "bench.py",
         "        if key not in is_:\n            worse.append(f\"{key}: missing from current results\")",
@@ -1608,58 +1302,6 @@ MUTANTS = [
     ),
 ]
 
-# HTTP/JSON method RPC was removed in 0.18. Keep the historical entries above
-# readable, but replace their dead anchors with invariants of the native
-# framed transport. Filtering by label also makes duplicate old entries
-# impossible to leave active accidentally.
-_REPLACED_METHOD_RPC_MUTANTS = {
-    "a beat body is read whatever size it announces",
-    "the listen backlog goes back to socketserver's default of 5",
-    "positional arguments are left positional when a context is injected",
-    "a call is counted only after its answer is on the wire",
-    "closing leaves the handler threads parked",
-    "a closed server keeps its lookup table",
-    "missing required arguments pass through signature binding",
-    "a dispatch that came apart is never counted",
-    "any path at all reaches a method",
-    "a body that timed out leaves the connection open",
-    "an unreadable content-length leaves the connection open",
-    "a negative content-length leaves the connection open",
-    "a payload refused as too large is not the caller's fault",
-    "a status nobody agreed on is read as a good answer",
-    "typed RPC returns are handed back as raw JSON",
-    "legacy typed RPC returns stop coercing JSON values",
-    "a typed return mismatch omits which call and type were wrong",
-    "a handle with no address is posted to anyway",
-    "a method the far side does not have is called a maybe",
-    "a request the callee never read is called maybe-ran",
-    "a forked child keeps the parent's shared connection",
-    "a forked child keeps the parent's transports",
-    "the serving side stops counting refusals",
-    "a connection that says nothing keeps its thread for good",
-    "typed calls stop using the raw result path",
-    "the server wraps a negotiated raw result again",
-    "only the first of a *args run gets its annotation",
-    "the beat connection leaves Nagle on, so a close-following beat stalls",
-    "context binding permits a duplicate argument",
-    "reading the heartbeat body starts another full timeout",
-    "a batch does not recheck fencing between items",
-    "a batch continues after an item failed",
-    "a method name that cannot go in a URL is served anyway",
-    "a pool name is accepted whatever is in it",
-    "pool() takes a name join() would have refused",
-    "a request id that cannot be a header is accepted",
-    "dataclass RPC values are rejected again",
-    "plain dataclass JSON rebuilds a generic object graph",
-    "direct dataclass JSON drops legacy NaN and surrogate support",
-    "an envelope that cannot be unpacked comes back as maybe-ran",
-    "model arguments rebuild the whole generic request graph",
-}
-MUTANTS = [
-    m
-    for m in MUTANTS
-    if m[0] not in _REPLACED_METHOD_RPC_MUTANTS and m[1] != PY_JSON
-]
 MUTANTS.extend(
     [
         (
@@ -1683,7 +1325,7 @@ MUTANTS.extend(
         ),
         (
             "a reply with the wrong protocol version is accepted",
-            RS_SDK_TRANSPORT_CLIENT,
+            "crates/tinyray/src/transport/client/io.rs",
             "    if reply.protocol != RPC_PROTOCOL {",
             "    if false {",
             "tests/rpc/test_transport.py"
@@ -1692,7 +1334,7 @@ MUTANTS.extend(
         (
             "multiplexed replies are routed by arrival order instead of request id",
             RS_SDK_TRANSPORT_CLIENT,
-            "        if let Some(pending) = state.pending.remove(&reply.request_id) {",
+            "        if let Some(pending) = state.pending.remove(reply.request_id.as_str()) {",
             "        let arrived_first = state.pending.keys().min().cloned();\n"
             "        if let Some(pending) = arrived_first\n"
             "            .as_ref()\n"
@@ -1712,32 +1354,16 @@ MUTANTS.extend(
         (
             "a partial request write is called outcome-unknown",
             RS_SDK_TRANSPORT_CLIENT,
-            "                connection.poison(\n"
-            "                    CallError::NotDelivered(format!(\n"
-            '                        "the request was not completely written to {endpoint} before timeout"\n'
-            "                    )),\n"
-            "                    CallError::OutcomeUnknown(format!(\n"
-            '                        "{endpoint} failed after a complete request was written"\n'
-            "                    )),\n"
-            "                    false,\n"
-            "                );",
-            "                connection.poison(\n"
-            "                    CallError::NotDelivered(format!(\n"
-            '                        "the request was not completely written to {endpoint} before timeout"\n'
-            "                    )),\n"
-            "                    CallError::OutcomeUnknown(format!(\n"
-            '                        "{endpoint} failed after a complete request was written"\n'
-            "                    )),\n"
-            "                    true,\n"
-            "                );",
+            "fn incomplete_write_timeout(endpoint: &str) -> CallError {\n    CallError::NotDelivered(",
+            "fn incomplete_write_timeout(endpoint: &str) -> CallError {\n    CallError::OutcomeUnknown(",
             "tests/rpc/test_transport.py"
             "::test_timeout_during_a_partial_write_is_not_delivered",
         ),
         (
             "a timeout after the complete write is called not-delivered",
             RS_SDK_TRANSPORT_CLIENT,
-            "            CallError::OutcomeUnknown(format!(\"{endpoint} did not answer before the call timeout\"))",
-            "            CallError::NotDelivered(format!(\"{endpoint} did not answer before the call timeout\"))",
+            "WriteProgress::Written => AbandonedCall::Written,",
+            "WriteProgress::Written => AbandonedCall::Queued,",
             "tests/rpc/test_transport.py"
             "::test_timeout_after_complete_write_is_outcome_unknown",
         ),
@@ -1745,7 +1371,7 @@ MUTANTS.extend(
             "async cancellation retains its multiplexed waiter",
             RS_SDK_TRANSPORT_CLIENT,
             "            if let Some(connection) = target.connection.upgrade() {\n"
-            "                let _ = connection.abandon(&target.request_id);\n"
+            "                let _ = connection.abandon(&target.request_id, false);\n"
             "            }",
             "",
             "cargo:tinyray:external_client_cancellation_removes_the_waiter_synchronously",
@@ -1761,7 +1387,7 @@ MUTANTS.extend(
         (
             "served calls disappear from native statistics",
             RS_SDK_TRANSPORT_SERVER,
-            "        flight.answered(reply.status != RpcStatus::Success);",
+            "flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);",
             "",
             "tests/rpc/test_transport.py"
             "::test_answer_is_counted_before_the_client_can_observe_it",
@@ -1889,7 +1515,7 @@ MUTANTS.extend(
         (
             "dataclass arguments rebuild a generic MessagePack object graph",
             "python/tinyray/_serve.py",
-            "        if raw and _takes_model(fn):",
+            "        if raw and self._shape_for(name, fn).raw_inputs:",
             "        if False:",
             "tests/rpc/test_models.py"
             "::test_typed_dataclass_rpc_skips_generic_object_graphs",
@@ -2000,8 +1626,8 @@ MUTANTS.extend(
         (
             "a silent method socket gets a fresh first-frame deadline",
             RS_SDK_TRANSPORT_SERVER,
-            "    tokio::time::timeout_at(deadline, reader.readable()).await",
-            "    tokio::time::timeout_at(deadline + SERVER_FRAME_TIMEOUT, reader.readable()).await",
+            "Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,",
+            "Some(deadline) => tokio::time::timeout_at(deadline + SERVER_FRAME_TIMEOUT, reader.readable()).await,",
             "cargo:tinyray:transport::server::tests::silent_first_frame_readiness_uses_the_absolute_deadline",
         ),
         (
@@ -2095,12 +1721,12 @@ MUTANTS.extend(
         (
             "a malformed extension map key escapes as an internal listener failure",
             "python/tinyray/_serve.py",
-            "                except (BlobError, TypeError) as exc:\n"
-            "                    return _reply(\n"
-            "                        _native.RPC_STATUS_CALLER_FAULT,\n"
-            '                        error_type="TypeError",\n'
-            '                        message=f"{name}(): malformed MessagePack: {exc}",\n'
-            "                    )\n",
+            "            except (BlobError, TypeError) as exc:\n"
+            "                return _reply(\n"
+            "                    _native.RPC_STATUS_CALLER_FAULT,\n"
+            '                    error_type="TypeError",\n'
+            '                    message=f"{name}(): malformed MessagePack: {exc}",\n'
+            "                )\n",
             "",
             "tests/rpc/test_codecs.py"
             "::test_unhashable_extension_map_key_is_a_correlated_type_error",
@@ -2163,8 +1789,7 @@ MUTANTS.extend(
         (
             "registry beat sockets are absent from the fork descriptor tracker",
             RS_MEMBERSHIP_HEARTBEAT,
-            "            let fd = stream.as_raw_fd();\n"
-            "            shared.registry_fds.register(fd);",
+            "            _shared.registry_fds.register(fd);\n",
             "",
             "tests/membership/test_fork.py"
             "::test_a_forked_child_closes_inherited_registry_sockets_only",
@@ -2172,9 +1797,8 @@ MUTANTS.extend(
         (
             "a forked child forgets the heartbeat runtime before closing its sockets",
             RS_LIB,
-            "        self.shared.registry_fds.close_all();\n"
-            "        if let Some(rt) = self.rt.lock().unwrap().take() {",
-            "        if let Some(rt) = self.rt.lock().unwrap().take() {",
+            "        self.shared.registry_fds.close_all();\n",
+            "",
             "tests/membership/test_fork.py"
             "::test_a_forked_child_closes_inherited_registry_sockets_only",
         ),
@@ -2222,11 +1846,11 @@ MUTANTS.extend(
         (
             "native Handle state is never installed into its direct slot",
             PY_INIT,
-            "            state = self._native.materialize_state() or {}\n"
+            "            state = self._native.materialize_state()\n"
             "            self.state = state\n"
             "            self._state = state\n"
             "            return state",
-            "            state = self._native.materialize_state() or {}\n"
+            "            state = self._native.materialize_state()\n"
             "            self._state = state\n"
             "            return state",
             "tests/discovery/test_native_views.py"
@@ -2352,28 +1976,14 @@ MUTANTS.extend(
             "Rust service task completion cancels a partially read frame",
             RS_SDK_TRANSPORT_SERVER,
             "        let frame = tokio::select! {\n"
-            "            _ = state.shutdown.notified() => break,\n"
-            "            _ = connection.shutdown.notified() => break,\n"
-            "            frame = read_server_frame_after_first(\n"
-            "                &mut reader,\n"
-            "                first[0],\n"
-            "                &state.global_frames,\n"
-            "                &state.frames,\n"
-            "                deadline,\n"
-            "            ) => frame,\n"
-            "        };",
+            "            _ = server_shutdown => break,\n"
+            "            _ = peer_shutdown => break,\n"
+            "            frame = read_server_frame_after_first(",
             "        let frame = tokio::select! {\n"
-            "            _ = state.shutdown.notified() => break,\n"
-            "            _ = connection.shutdown.notified() => break,\n"
+            "            _ = server_shutdown => break,\n"
+            "            _ = peer_shutdown => break,\n"
             "            _ = requests.join_next(), if !requests.is_empty() => continue,\n"
-            "            frame = read_server_frame_after_first(\n"
-            "                &mut reader,\n"
-            "                first[0],\n"
-            "                &state.global_frames,\n"
-            "                &state.frames,\n"
-            "                deadline,\n"
-            "            ) => frame,\n"
-            "        };",
+            "            frame = read_server_frame_after_first(",
             "cargo:tinyray:blob_capable_rust_transport_preserves_128_concurrent_raw_calls",
         ),
         (
@@ -2386,24 +1996,15 @@ MUTANTS.extend(
         (
             "a delivered Rust call timeout is classified as not-delivered",
             RS_SDK_TRANSPORT_CLIENT,
-            "        AbandonedCall::Written | AbandonedCall::Completed => {\n"
-            "            CallError::OutcomeUnknown(format!(\"{endpoint} did not answer before the call timeout\"))\n"
-            "        }",
-            "        AbandonedCall::Written | AbandonedCall::Completed => {\n"
-            "            CallError::NotDelivered(format!(\"{endpoint} did not answer before the call timeout\"))\n"
-            "        }",
+            "WriteProgress::Written => AbandonedCall::Written,",
+            "WriteProgress::Written => AbandonedCall::Queued,",
             "cargo:tinyray",
         ),
         (
             "a reply that becomes ready after the absolute client deadline is accepted",
             RS_SDK_TRANSPORT_CLIENT,
-            "    let result = match tokio::time::timeout_at(deadline, &mut receive).await {",
-            "    let result = match tokio::time::timeout_at(\n"
-            "        deadline + Duration::from_secs(60),\n"
-            "        &mut receive,\n"
-            "    )\n"
-            "    .await\n"
-            "    {",
+            "match tokio::time::timeout_at(deadline, &mut receive).await {",
+            "match tokio::time::timeout_at(deadline + Duration::from_secs(60), &mut receive).await {",
             "cargo:tinyray:late_abandoned_blob_replies_are_acked_and_connection_stays_reusable",
         ),
         (
@@ -2539,9 +2140,9 @@ MUTANTS.extend(
         (
             "Python RPC abandons delivered BlobRef owners",
             RS_SDK_TRANSPORT_CLIENT,
-            "            state.abandoned.insert(request_id.to_owned(), blob_owners);",
+            "            state.abandoned.insert(request_id.to_string(), blob_owners);",
             "            state.abandoned.insert(\n"
-            "                request_id.to_owned(),\n"
+            "                request_id.to_string(),\n"
             "                RpcBlobOwners::track(Vec::new()).unwrap(),\n"
             "            );",
             "tests/rpc/test_blobref.py"
@@ -2550,9 +2151,9 @@ MUTANTS.extend(
         (
             "Rust RPC abandons delivered BlobRef owners",
             RS_SDK_TRANSPORT_CLIENT,
-            "            state.abandoned.insert(request_id.to_owned(), blob_owners);",
+            "            state.abandoned.insert(request_id.to_string(), blob_owners);",
             "            state.abandoned.insert(\n"
-            "                request_id.to_owned(),\n"
+            "                request_id.to_string(),\n"
             "                RpcBlobOwners::track(Vec::new()).unwrap(),\n"
             "            );",
             "cargo:tinyray",
@@ -2709,7 +2310,7 @@ MUTANTS.extend(
         (
             "BlobRef response acknowledgements do not release owners",
             RS_SDK_TRANSPORT_SERVER,
-            "        self.blob_responses.lock().unwrap().remove(request_id);",
+            "        self.requests.lock().unwrap().blobs.remove(request_id);",
             "        let _ = request_id;",
             "tests/rpc/test_blobref.py"
             "::test_blob_response_ack_releases_temporary_service_owners",
@@ -2719,8 +2320,8 @@ MUTANTS.extend(
             RS_SDK_TRANSPORT_CLIENT,
             "            if reply.blob_refs {\n"
             "                state.guarded_replies.insert(reply.request_id.clone());\n"
-            "            }",
-            "",
+            "            }\n            state.last_activity = TokioInstant::now();",
+            "            state.last_activity = TokioInstant::now();",
             "cargo:tinyray:raw_reply_guard_holds_blob_owner_until_decode_or_drop",
         ),
         (
@@ -2728,21 +2329,16 @@ MUTANTS.extend(
             RS_SDK_TRANSPORT_CLIENT,
             "            if reply.blob_refs {\n"
             "                state.guarded_replies.insert(reply.request_id.clone());\n"
-            "            }",
-            "",
+            "            }\n            state.last_activity = TokioInstant::now();",
+            "            state.last_activity = TokioInstant::now();",
             "tests/rpc/test_blobref.py"
             "::test_native_raw_reply_guard_survives_client_and_server_idle_deadlines",
         ),
         (
             "server idle expiry ignores unacknowledged BlobRef replies",
             RS_SDK_TRANSPORT_SERVER,
-            "        responses\n"
-            "            .values()\n"
-            "            .map(|lease| lease.expires_at)\n"
-            "            .min()\n"
-            "            .map(TokioInstant::from_std)\n"
-            "            .unwrap_or_else(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
-            "        TokioInstant::now() + SERVER_FRAME_TIMEOUT",
+            "let blob_deadline = connection.blob_deadline();",
+            "let blob_deadline = None::<TokioInstant>;",
             "cargo:tinyray",
         ),
         (
@@ -2782,7 +2378,7 @@ MUTANTS.extend(
             "Python late abandoned BlobRef replies omit their ACK",
             RS_SDK_TRANSPORT_CLIENT,
             "            if reply.blob_refs {\n"
-            "                self.queue_blob_ack(&reply.request_id);\n"
+            "                self.send_blob_ack(&reply.request_id);\n"
             "            }\n"
             "            if close {",
             "            if close {",
@@ -2793,7 +2389,7 @@ MUTANTS.extend(
             "Rust late abandoned BlobRef replies omit their ACK",
             RS_SDK_TRANSPORT_CLIENT,
             "            if reply.blob_refs {\n"
-            "                self.queue_blob_ack(&reply.request_id);\n"
+            "                self.send_blob_ack(&reply.request_id);\n"
             "            }\n"
             "            if close {",
             "            if close {",
@@ -2843,22 +2439,16 @@ MUTANTS.extend(
         (
             "Rust service readiness wait consumes the first frame byte",
             RS_SDK_TRANSPORT_SERVER,
-            "async fn wait_server_readable(\n"
-            "    reader: &mut OwnedReadHalf,\n"
-            "    deadline: TokioInstant,\n"
-            ") -> Result<std::io::Result<()>, tokio::time::error::Elapsed> {\n"
-            "    tokio::time::timeout_at(deadline, reader.readable()).await\n"
-            "}",
-            "async fn wait_server_readable(\n"
-            "    reader: &mut OwnedReadHalf,\n"
-            "    deadline: TokioInstant,\n"
-            ") -> Result<std::io::Result<()>, tokio::time::error::Elapsed> {\n"
-            "    tokio::time::timeout_at(deadline, async {\n"
+            "    match deadline {\n"
+            "        Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,\n"
+            "        None => Ok(reader.readable().await),",
+            "    let consume = async {\n"
             "        let mut consumed = [0u8; 1];\n"
             "        reader.read(&mut consumed).await.map(|_| ())\n"
-            "    })\n"
-            "    .await\n"
-            "}",
+            "    };\n"
+            "    match deadline {\n"
+            "        Some(deadline) => tokio::time::timeout_at(deadline, consume).await,\n"
+            "        None => Ok(consume.await),",
             "cargo:tinyray:ordinary_raw_128_way_multiplexing_keeps_frame_boundaries",
         ),
         (
@@ -2905,7 +2495,7 @@ MUTANTS.extend(
         (
             "Rust MemberBuilder creates a second client runtime",
             RS_SDK_MEMBER,
-            "        let client = rpc_runtime.client();",
+            "        let client = rpc_runtime.member_client(&identity, self.slot.is_some());",
             "        let client = Client::new(crate::ClientConfig {\n"
             "            worker_threads: self.rpc_worker_threads,\n"
             "        })?;",
@@ -2926,51 +2516,273 @@ MUTANTS.extend(
             "tests/project/test_api.py"
             "::test_rust_workspace_keeps_core_membership_and_sdk_layers_separate",
         ),
+        (
+            "collective seats can bypass the registry ownership key",
+            RS_STATE,
+            "tinyray_proto::collective_seat_error(&b.policy, b.id, b.slot)",
+            "None::<String>",
+            "cargo:tinyray-registry:collective_beats_cannot_fill_a_world_with_absent_or_duplicate_slots",
+        ),
+        (
+            "a matching fingerprint hides missing or duplicate collective ranks",
+            RS_MEMBERSHIP_SHARED,
+            "!view.members.valid_collective_seats(view.size)",
+            "false",
+            "cargo:tinyray-membership:tests::collective_epoch_validates_ranks_even_when_the_fingerprint_matches",
+        ),
+        (
+            "loadgen waits beyond the run deadline for a silent registry",
+            "crates/tinyray-registry/src/bin/loadgen.rs",
+            "                match timeout_at(\n                    deadline,",
+            "                match timeout_at(\n                    deadline + Duration::from_secs(30),",
+            "cargo:tinyray-registry:loadgen_counts_members_and_refusals_and_stops_with_a_beat_in_flight",
+        ),
+        (
+            "loadgen counts a refused registration as a successful beat",
+            "crates/tinyray-registry/src/bin/loadgen.rs",
+            "                        if ack.accepted {",
+            "                        if true {",
+            "cargo:tinyray-registry:loadgen_counts_members_and_refusals_and_stops_with_a_beat_in_flight",
+        ),
+        (
+            "Rust join retries start a second full registration budget",
+            RS_SDK_MEMBER,
+            "if !shared.wait_registered(remaining()) {",
+            "if !shared.wait_registered(timeout) {",
+            "cargo:tinyray:membership_registration_cannot_spend_its_join_budget_twice",
+        ),
+        (
+            "Rust admits an oversized publication before checking the registry limit",
+            RS_SDK_MEMBER,
+            "if serialized_len(&state, MAX_STATE).is_none() {",
+            "if false {",
+            "cargo:tinyray:membership_rejects_invalid_publications_without_losing_the_last_good_state",
+        ),
+        (
+            "a rejected watch batch still consumes the remaining subscription slots",
+            "crates/tinyray-membership/src/watch.rs",
+            "            return Err(watch_limit(excess));",
+            "            let error = watch_limit(excess);\n"
+            "            let remaining = MAX_WATCH - watched.len();\n"
+            "            watched.extend(additions.into_iter().take(remaining));\n"
+            "            return Err(error);",
+            "cargo:tinyray:membership_watch_batches_are_atomic_and_names_are_bounded_in_bytes",
+        ),
+        (
+            "a sync wait that loses the leave race registers with a closed client",
+            PY_INIT,
+            "        _check_wait_client(client)\n        _live_native_waits.add(waiter)",
+            "        _live_native_waits.add(waiter)",
+            "tests/discovery/test_watch_lifecycle.py::test_leave_cannot_miss_a_native_wait_entering_concurrently",
+        ),
+        (
+            "a member that lost its seat still executes the next batch item",
+            RS_SDK_SERVICE,
+            "            if let Err(error) = check() {\n"
+            "                return batch_error(error, completed, blob_owners, index);\n"
+            "            }\n",
+            "",
+            "cargo:tinyray:member_takeover_fences_remaining_batch_items_and_returns_completed_results",
+        ),
+        (
+            "duplicate route rejection installs the replacement anyway",
+            RS_SDK_SERVICE,
+            "            Entry::Occupied(entry) => {",
+            "            Entry::Occupied(mut entry) => {\n                entry.insert(handler);",
+            "cargo:tinyray:service::tests::rejected_duplicate_route_preserves_the_original_handler",
+        ),
+        (
+            "the idle socket timeout cuts off a live handler",
+            RS_SDK_TRANSPORT_SERVER,
+            "requests\n                .is_empty()\n                .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
+            "Some(TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
+            "cargo:tinyray:transport::server::lifecycle_tests::waiting_for_the_next_frame_does_not_time_out_an_active_call",
+        ),
+        (
+            "dropping a borrowed runtime server leaves the listener serving",
+            RS_SDK_TRANSPORT_SERVER,
+            "            // A borrowed runtime may be running on this very thread.\n            self.begin_close();",
+            "",
+            "cargo:tinyray:transport::server::lifecycle_tests::dropping_a_borrowed_runtime_server_releases_its_listener",
+        ),
+        (
+            "an idle socket gets a second frame budget after the first byte",
+            RS_SDK_TRANSPORT_SERVER,
+            "let deadline = deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));",
+            "let deadline = blob_deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));",
+            "cargo:tinyray:transport::server::lifecycle_tests::partial_frame_cannot_extend_the_idle_read_deadline",
+        ),
     ]
 )
 # fmt: on
 
 
-def build() -> bool:
-    if subprocess.run(["cargo", "build", "-q", "-p", "tinyray-client"], cwd=ROOT).returncode:
-        return False
-    return not subprocess.run(
-        [str(PY.parent / "maturin"), "develop", "-q", "--release"], cwd=ROOT
-    ).returncode
+class RunnerError(Exception):
+    """The runner did not establish whether the mutant was caught."""
 
 
-def check_anchors() -> list[str]:
+def run(
+    command: list[str], *, cwd: pathlib.Path, env: dict[str, str], timeout: int | None = None
+) -> subprocess.CompletedProcess:
+    # A cancelled pytest may have started registries or workers. Kill the group.
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def diagnostic(result: subprocess.CompletedProcess) -> str:
+    lines = (result.stdout + "\n" + result.stderr).strip().splitlines()
+    return f"{result.args} exited {result.returncode}:\n" + "\n".join(lines[-12:])
+
+
+def copy_worktree(source: pathlib.Path, dest: pathlib.Path, env: dict[str, str]) -> None:
+    # Ask Git which files belong in the snapshot, but copy their *current* bytes (including
+    # untracked sources, minus tracked deletions). Never borrow a writable inode.
+    git = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    if not (source / ".git").exists():
+        # A source export has no index. An empty one still honors its .gitignore.
+        index = dest.parent / "empty.git"
+        result = run([*git, "init", "-q", "--bare", str(index)], cwd=dest, env=env)
+        if result.returncode:
+            raise RunnerError(diagnostic(result))
+        git += [f"--git-dir={index}", f"--work-tree={source}"]
+    # Even small source exports without a .gitignore may contain build output.
+    generated = ("target/", "dist/", ".venv/", "__pycache__/", ".*_cache/", "*.pyc", "*.so")
+    result = subprocess.run(
+        [
+            *git,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            *(f"--exclude={pattern}" for pattern in generated),
+        ],
+        cwd=source,
+        env=env,
+        capture_output=True,
+    )
+    if result.returncode:
+        raise RunnerError(os.fsdecode(result.stderr))
+    for name in os.fsdecode(result.stdout).split("\0"):
+        if not name:
+            continue
+        src, dst = source / name, dest / name
+        if src.parent.resolve() != src.parent:
+            raise RunnerError(f"source directory is a symbolic link: {src.parent}")
+        if src.is_symlink():
+            target = src.resolve()
+            if not target.is_relative_to(source):
+                raise RunnerError(f"link points outside the worktree: {src}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.symlink_to(os.path.relpath(target, src.parent))
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            dst.chmod(dst.stat().st_mode | 0o200)
+
+
+@dataclass
+class Workspace:
+    root: pathlib.Path
+    py: pathlib.Path
+    env: dict[str, str]
+
+    def run(self, command: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
+        return run(command, cwd=self.root, env=self.env, timeout=timeout)
+
+
+class CompilerRejection(str):
+    """A rustc rejection, not a failing regression test."""
+
+
+def compiler_rejection(
+    root: pathlib.Path, result: subprocess.CompletedProcess, mutated: pathlib.Path | None
+) -> CompilerRejection | None:
+    # Cargo uses 101 for rustc type errors *and* missing toolchains, dependency
+    # resolution, linker failures, etc. Credit only rustc pointing to the mutant.
+    if result.returncode != 101 or mutated is None or mutated.suffix != ".rs":
+        return None
+    for line in result.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        record = json.loads(line)
+        if record.get("reason") == "build-finished":
+            break  # Any subsequent stdout belongs to a test binary, not rustc.
+        if record.get("reason") != "compiler-message":
+            continue
+        error = record["message"]
+        if error["level"] != "error":
+            continue
+        crate = pathlib.Path(record["manifest_path"]).parent
+        for span in error["spans"]:
+            file = pathlib.Path(span["file_name"])
+            if span["is_primary"] and mutated in (root / file, crate / file):
+                return CompilerRejection(f"rustc: {error['message']}")
+    return None
+
+
+def build(work: Workspace, mutated: pathlib.Path | None = None) -> str | None:
+    result = work.run(
+        ["cargo", "build", "--release", "-p", "tinyray-client", "--message-format=json"]
+    )
+    if result.returncode:
+        reason = compiler_rejection(work.root, result, mutated)
+        if reason:
+            return reason
+        raise RunnerError(diagnostic(result))
+    result = work.run(
+        [str(PY.parent / "maturin"), "develop", "-q", "--release"],
+    )
+    if result.returncode:
+        raise RunnerError(diagnostic(result))
+    return None
+
+
+def mutation_path(root: pathlib.Path, rel: str) -> pathlib.Path:
+    path = (root / rel).resolve()
+    if not path.is_relative_to(root):
+        raise RunnerError(f"mutation target outside worktree: {rel}")
+    return path
+
+
+def check_anchors(root: pathlib.Path = ROOT) -> list[str]:
     """An anchor that matches twice patches whichever came first, which may not
     be the code the label names -- and the run still says CAUGHT. Found exactly
     that once: `await bell.wait(...)` started matching `await_fenced` as well
     as the watch it was written for."""
     wrong = []
     for label, rel, find, _, _ in MUTANTS:
-        n = (ROOT / rel).read_text().count(find)
+        n = mutation_path(root, rel).read_text().count(find)
         if n != 1:
             wrong.append(f"{label}: anchor matches {n} times in {rel}")
     return wrong
 
 
-def check_selectors() -> list[str]:
-    """A named test that no longer exists reads as CAUGHT, for good.
-
-    `caught = returncode != 0`, and pytest answers 4 for a selector that picks
-    nothing -- the same 4 it gives a module the mutant broke on import, so the
-    exit code cannot tell those apart afterwards. Measured: a misspelt name,
-    a missing file, a syntax error and an import-time raise all come back 4,
-    while a test that genuinely fails comes back 1.
-
-    So the check has to happen here, before anything is mutated, where the
-    question is simply whether the name exists. One collect of the whole suite
-    answers it for every entry at once: 442 tests in 0.15s.
-    """
+def check_selectors(work: Workspace) -> list[str]:
+    """Quick, non-mutating check of names, independent of the clean test run."""
     named = {t for *_, t in MUTANTS if not t.startswith("cargo:")}
     if not named:
-        return []
-    out = subprocess.run(
+        return check_cargo_packages(work)
+    out = work.run(
         [
-            str(PY),
+            str(work.py),
             "-m",
             "pytest",
             "tests/",
@@ -2981,13 +2793,11 @@ def check_selectors() -> list[str]:
             "-o",
             "addopts=",
         ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
+        timeout=180,
     )
     ids = {line.strip() for line in out.stdout.splitlines() if "::" in line}
-    if not ids:
-        return ["could not collect the suite, so no selector could be checked"]
+    if out.returncode or not ids:
+        return [f"could not collect the suite: {diagnostic(out)}"]
     missing = []
     for label, *_, test in MUTANTS:
         if test.startswith("cargo:"):
@@ -3000,130 +2810,230 @@ def check_selectors() -> list[str]:
             or any(i.startswith(test + "::") for i in ids)
         ):
             missing.append(f"{label}: no test named {test}")
-    return missing + check_cargo_packages()
+    return missing + check_cargo_packages(work)
 
 
-def check_cargo_packages() -> list[str]:
-    """The same trap on the Rust side: `cargo test -p nosuch-package` exits
-    101, which the run reads as CAUGHT. Measured against the real one, which
-    exits 0 with five tests passing. Renaming a crate would leave every entry
-    aimed at it green for ever.
-
-    `cargo metadata --no-deps` answers in 0.021s, so this is free.
-    """
+def check_cargo_packages(work: Workspace) -> list[str]:
+    """Check the Rust crate names without compiling the workspace."""
     wanted = {t.split(":", 2)[1] for *_, t in MUTANTS if t.startswith("cargo:")}
     if not wanted:
         return []
-    out = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
+    out = work.run(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     if out.returncode:
-        return ["cargo metadata failed, so no crate name could be checked"]
+        return [f"could not check crate names: {diagnostic(out)}"]
     have = {p["name"] for p in json.loads(out.stdout)["packages"]}
     return [f"no crate named {w}" for w in sorted(wanted - have)]
+
+
+def test_result(work: Workspace, test: str, mutated: pathlib.Path | None = None) -> str | None:
+    """Return a confirmed failure, None for a pass; anything else is a runner error."""
+    if test.startswith("cargo:"):
+        _, crate, *name = test.split(":", 2)
+        command = ["cargo", "test", "-q", "-p", crate, "--message-format=json"]
+        if name:
+            command.extend([*name, "--", "--exact", "--test-threads=1"])
+        result = work.run(command, timeout=900)
+        reason = compiler_rejection(work.root, result, mutated)
+        if reason:
+            return reason
+        for status, passed, failed in re.findall(
+            r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;", result.stdout, re.MULTILINE
+        ):
+            if result.returncode == 101 and status == "FAILED" and int(failed):
+                return f"Rust test failed: {test}"
+            if result.returncode == 0 and status == "ok" and int(passed):
+                return None
+    else:
+        # Pytest exits 1 for fixture errors too. Its built-in JUnit report
+        # distinguishes these from test failures. No pytest-timeout plugin is needed.
+        with tempfile.TemporaryDirectory(dir=work.root.parent) as directory:
+            report = pathlib.Path(directory) / "report.xml"
+            result = work.run(
+                [
+                    str(work.py),
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-o",
+                    "addopts=",
+                    f"--junitxml={report}",
+                    test,
+                ],
+                timeout=180,
+            )
+            if result.returncode in (0, 1) and report.is_file():
+                cases = ET.parse(report).findall(".//testcase")
+                if cases and not any(case.find("error") is not None for case in cases):
+                    failures = [f for case in cases for f in case.findall("failure")]
+                    if result.returncode == 1 and failures:
+                        message = failures[0].get("message") or "test failed"
+                        return f"{test}: {message.splitlines()[0][:240]}"
+                    ran = any(case.find("skipped") is None for case in cases)
+                    if result.returncode == 0 and not failures and ran:
+                        return None
+    raise RunnerError(f"no valid test result for {test}: {diagnostic(result)}")
+
+
+def run_mutations() -> int:
+    if not MUTANTS:
+        raise RunnerError("no mutants selected")
+    protected = [ROOT]
+    if (PY.parent.parent / "pyvenv.cfg").is_file():
+        protected.append(PY.parent.parent)
+    scratch = pathlib.Path(
+        next((os.environ[k] for k in ("TMPDIR", "TEMP", "TMP") if os.environ.get(k)), None)
+        or tempfile.gettempdir()
+    ).resolve()
+    for name, location in (
+        ("TMPDIR", scratch),
+        ("CARGO_HOME", os.environ.get("CARGO_HOME") or pathlib.Path.home() / ".cargo"),
+        ("RUSTUP_HOME", os.environ.get("RUSTUP_HOME") or pathlib.Path.home() / ".rustup"),
+    ):
+        if any(pathlib.Path(location).resolve().is_relative_to(p) for p in protected):
+            raise RunnerError(f"{name} must be outside the checkout and development environment")
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="tinyray-mutations-") as directory:
+        base = pathlib.Path(directory)
+        root, venv = base / "source", base / "venv"
+        root.mkdir()
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "PYTHON", "PIP_", "UV_", "CONDA_", "VIRTUAL_ENV"))
+        }
+        env.update(
+            TMPDIR=str(base),
+            XDG_CACHE_HOME=str(base / "cache"),
+            PYTEST_DEBUG_TEMPROOT=str(base),
+            GIT_CEILING_DIRECTORIES=str(base),
+            CARGO_TARGET_DIR=str(root / "target"),
+            CARGO_BUILD_TARGET_DIR=str(root / "target"),
+            CARGO_BUILD_BUILD_DIR=str(root / "target"),
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONNOUSERSITE="1",
+        )
+        copy_worktree(ROOT, root, env)
+        work = Workspace(root, venv / "bin/python", env)
+        python_tests = any(not t.startswith("cargo:") for *_, t in MUTANTS)
+        native = python_tests and (
+            (root / "python/tinyray").is_dir()
+            or any(r.endswith(".rs") and not t.startswith("cargo:") for _, r, _, _, t in MUTANTS)
+        )
+        if python_tests:
+            if env.get("PYTEST_ADDOPTS"):
+                # Flags such as --basetemp can recursively delete an external
+                # directory. Never inherit extra output destinations.
+                raise RunnerError("unset PYTEST_ADDOPTS for the isolated mutation run")
+            # Use installed test dependencies without loading editable .pth
+            # files or installing anything into their interpreter. Put them
+            # after our installation (including its distribution metadata).
+            sites = work.run(
+                [
+                    str(PY),
+                    "-IB",
+                    "-c",
+                    "import sys; print('\\n'.join(p for p in sys.path if p.endswith("
+                    "('/site-packages', '/dist-packages'))))",
+                ]
+            )
+            if sites.returncode:
+                raise RunnerError(diagnostic(sites))
+            setup = work.run(
+                [str(PY), "-IB", "-m", "venv", *([] if native else ["--without-pip"]), str(venv)]
+            )
+            if setup.returncode:
+                raise RunnerError(diagnostic(setup))
+            private_site = next(venv.glob("lib/*/site-packages"), None)
+            if private_site is None:
+                raise RunnerError("no site-packages directory in isolated environment")
+            (private_site / "mutation-dependencies.pth").write_text(sites.stdout)
+            env.update(
+                VIRTUAL_ENV=str(venv),
+                PATH=str(work.py.parent) + os.pathsep + env["PATH"],
+                PYO3_PYTHON=str(work.py),
+                PYTHONPATH=str(root / "python"),
+                PIP_NO_INDEX="1",
+                PIP_NO_DEPS="1",
+                PIP_CONFIG_FILE=os.devnull,
+            )
+        return exercise(work, native)
+
+
+def exercise(work: Workspace, needs_extension: bool) -> int:
+    broken = check_anchors(work.root)
+    if broken:
+        raise RunnerError("\n".join(broken))
+    if needs_extension:
+        build(work)
+    broken = check_selectors(work)
+    if broken:
+        raise RunnerError("\n".join(broken))
+    # Run the same command (flags, interpreter, selectors and all) on the
+    # original. In particular a misspelled exact Cargo filter passes *zero* tests.
+    selectors = dict.fromkeys(t for *_, t in MUTANTS)
+    print(f"Checking clean baseline for {len(selectors)} test selectors", flush=True)
+    for test in selectors:
+        failure = test_result(work, test)
+        if failure:
+            raise RunnerError(f"clean baseline failed: {failure}")
+
+    bad = []
+    rejected = 0
+    extension_dirty = False
+    for label, rel, find, repl, test in MUTANTS:
+        path = mutation_path(work.root, rel)
+        original = path.read_text()
+        native = rel.endswith(".rs") and not test.startswith("cargo:")
+        mutated = path if find != repl else None
+        if extension_dirty and not native and not test.startswith("cargo:"):
+            build(work)
+            extension_dirty = False
+        path.write_text(original.replace(find, repl, 1))
+        caught = build(work, mutated) if native else None
+        if native:
+            extension_dirty = mutated is not None
+        if not caught:
+            caught = test_result(work, test, mutated)
+        if caught and mutated is None:
+            raise RunnerError(f"no-op control failed: {caught}")
+        path.write_text(original)
+        if isinstance(caught, CompilerRejection):
+            rejected += 1
+            print(f"INVALID {label}  (catalog error: {caught}; no behavior test ran)", flush=True)
+        elif caught:
+            print(f"CAUGHT  {label}  ({caught})")
+        else:
+            print(f"MISSED  {label}: {test} passed")
+            bad.append(label)
+    for label in bad:
+        print(f"  MISSED  {label}")
+    print(
+        f"\n{len(MUTANTS) - len(bad) - rejected} of {len(MUTANTS)} caught by tests; "
+        f"{rejected} compiler rejections"
+    )
+    return 1 if bad or rejected else 0
 
 
 def main() -> int:
     if "--count" in sys.argv:
         print(len(MUTANTS))
         return 0
-    ambiguous = check_anchors() + check_selectors()
-    for line in ambiguous:
-        print(f"BROKEN  {line}")
-    if ambiguous:
+    try:
+        return run_mutations()
+    except (
+        RunnerError,
+        OSError,
+        subprocess.TimeoutExpired,
+        ET.ParseError,
+        json.JSONDecodeError,
+    ) as exc:
+        print(f"BROKEN  {exc}")
         return 1
-    bad = []
-    for label, rel, find, repl, test in MUTANTS:
-        path = ROOT / rel
-        original = path.read_text()
-        # No "anchor not found" branch here: check_anchors() flags anything
-        # other than exactly one match, zero included, and main() has already
-        # returned by then. Restores are exact -- the finally below writes back
-        # the text read at the top of this iteration -- so no earlier entry can
-        # take an anchor away from a later one. The branch that used to stand
-        # here could not fire.
-        path.write_text(original.replace(find, repl, 1))
-        # Two mutants that shorten the same file by the same number of bytes,
-        # written inside one second, are indistinguishable to the bytecode
-        # cache: it keys on (mtime seconds, size), so the second one runs the
-        # first one's code. Measured -- with the mutant on disk, a plain
-        # `import tinyray` still handed back the unmutated class, and the run
-        # said MISSED for a test that fails in 0.2s on its own. The reverse is
-        # the dangerous one: a mutant called CAUGHT because some *other*
-        # mutant's bytecode broke the test would leave a toothless test looking
-        # covered. Not worth reasoning about the invalidation rules; just make
-        # sure there is nothing to load.
-        #
-        # It cleared only python/tinyray, while the list also mutates
-        # examples/agent_pool/pool.py and several files under tests/, each with
-        # a __pycache__ of its own. Measured on pool.py: write one mutant, run
-        # it, then inside the same second write a second mutant of exactly the
-        # same length -- Python ran the *first* one's bytecode, and the run
-        # would have reported on a mutant that was not on disk. Clearing next
-        # to whatever is being mutated costs nothing and needs no case analysis
-        # about which files import which.
-        for stale in (path.parent / "__pycache__").glob("*.pyc"):
-            stale.unlink()
-        try:
-            if rel.endswith(".rs") and not build():
-                # A mutant that will not compile is caught too: the compiler
-                # is the thing that noticed.
-                print(f"CAUGHT  {label}  (did not compile)")
-                continue
-            if test.startswith("cargo:"):
-                # Some things are only visible from the Rust side. A beat's
-                # deadline is one: every registry the Python suite talks to is
-                # on loopback, so a deadline that stopped following the
-                # interval would cost nothing there and everything on a real
-                # link.
-                cargo_target = test.split(":", 2)
-                command = ["cargo", "test", "-q", "-p", cargo_target[1]]
-                if len(cargo_target) == 3:
-                    command.extend([cargo_target[2], "--", "--exact", "--test-threads=1"])
-                r = subprocess.run(
-                    command,
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-            else:
-                r = subprocess.run(
-                    [str(PY), "-m", "pytest", test, "-q", "--timeout=180"],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-            caught = r.returncode != 0
-            print(f"{'CAUGHT' if caught else 'MISSED'}  {label}")
-            if not caught:
-                # A MISSED that does not say why is a dead end. Usually it is
-                # the test having no teeth, but it has also been the mutant
-                # never reaching the interpreter, and those need opposite
-                # reactions.
-                tail = (r.stdout or r.stderr or "").strip().splitlines()[-4:]
-                for line in tail:
-                    print(f"        | {line}")
-                now = path.read_text()
-                applied = find not in now and (not repl or repl in now)
-                print(f"        | mutant was in the file when the test ran: {applied}")
-                bad.append(label)
-        finally:
-            path.write_text(original)
-            if rel.endswith(".rs"):
-                build()
-    # Named at the end, not only where they happened. A run is long enough that
-    # it gets watched through `| tail`, and a count on its own is a dead end:
-    # 117 of 118 once, 118 of 118 on the next run, and no way back to which one
-    # flaked. A flaky entry is as useless as a toothless one, so it has to be
-    # possible to say which.
-    for label in bad:
-        print(f"  MISSED  {label}")
-    print(f"\n{len(MUTANTS) - len(bad)} of {len(MUTANTS)} caught")
-    return 1 if bad else 0
 
 
 if __name__ == "__main__":
+
+    def terminate(signum, _frame):
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

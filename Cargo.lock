@@ -386,7 +386,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "tinyray"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "tinyray-client"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -424,26 +424,28 @@ dependencies = [
 
 [[package]]
 name = "tinyray-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tinyray-membership"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "fastrand",
+ "mio",
  "rmp-serde",
  "serde_json",
  "tinyray-core",
  "tinyray-proto",
+ "tinyray-registry",
  "tokio",
 ]
 
 [[package]]
 name = "tinyray-proto"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "rmp-serde",
  "serde",
@@ -455,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "tinyray-registry"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "rmp-serde",
  "serde",

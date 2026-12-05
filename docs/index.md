@@ -31,7 +31,7 @@ tinyray --listen 127.0.0.1:8760
 - **还活着吗** —— 任期号与围栏。座位换了人，拿着旧地址的调用会被明确拒绝，
   而不是打到错的进程上。
 - **我该找谁** —— 按名字、座位或 state 过滤找人，然后直接调它的方法。
-- **一起点名** —— 冻住一轮名单，让每个 rank 拿到的必然相同。
+- **一起点名** —— 冻住本地名单，提供指纹让各 rank 在建组前核对。
 
 从 0.18 起，方法调用和注册中心都使用原生 TCP 长度前缀 MessagePack。方法端点是
 裸 `host:port`，连接会复用，两条传输都不提供 HTTP/JSON 兼容 listener。
@@ -47,8 +47,8 @@ job 是什么、结果能有多大、能不能重跑。
 
 ## 状态
 
-**0.18.0 已发布**（[PyPI](https://pypi.org/project/tinyray/)）。原生传输
-保留标准 dataclass 与类型化容器 RPC，刻意移除 Pydantic 集成。
+**0.19.0 已发布**（[PyPI](https://pypi.org/project/tinyray/)）。新增大名单分页同步，
+加固跨重启 watch、RPC 交付判定、并发退出与 fork 资源隔离。
 提供 py3.10–3.13 的 Linux x86_64 / aarch64 与 macOS universal2 wheel。
 
 多机与规模均已实测：三个容器跨网络命名空间互相发现并调用，指纹一致；10 万成员

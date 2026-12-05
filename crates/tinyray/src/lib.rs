@@ -5,6 +5,7 @@
 
 mod blob;
 mod discovery;
+mod fork;
 mod member;
 mod service;
 mod transport;

@@ -28,6 +28,7 @@ struct Job {
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct ContextSeen {
     caller: String,
+    caller_seated: Option<bool>,
     request_id: String,
 }
 
@@ -39,6 +40,7 @@ fn router() -> Router {
         .typed_no_args("context", |context| async move {
             Ok(ContextSeen {
                 caller: context.caller.to_string(),
+                caller_seated: context.caller_seated,
                 request_id: context.request_id.to_string(),
             })
         })
@@ -79,6 +81,120 @@ async fn registry() -> (String, tokio::task::JoinHandle<()>) {
     let registry = Arc::new(Registry::new(Duration::from_secs(10)));
     let task = tokio::spawn(tinyray_registry::server::serve(listener, registry));
     (endpoint, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn membership_rejects_invalid_publications_without_losing_the_last_good_state() {
+    use tinyray_proto::{limits::MAX_STATE, MAX_VALUE_DEPTH};
+
+    let (registry, task) = registry().await;
+    let timeout = Duration::from_secs(3);
+    let member = MemberBuilder::new(registry, "valid-publication")
+        .join_async(timeout)
+        .await
+        .unwrap();
+    // Escaping doubles each quote, with two more bytes for the delimiters.
+    let good = "\"".repeat((MAX_STATE - 2) / 2);
+    assert!(member.ready(&good).unwrap());
+    member.flush_async(timeout).await.unwrap();
+    let version = member.stats().published_version;
+    let nested = (0..=MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    });
+    for (invalid, reason) in [
+        (serde_json::Value::String(format!("{good}x")), "byte"),
+        (nested, "depth"),
+    ] {
+        assert!(matches!(
+            member.publish(&invalid, Some(false)),
+            Err(tinyray::MemberError::Invalid(message)) if message.contains(reason)
+        ));
+        assert_eq!(member.stats().published_version, version);
+        assert!(!member.ready(&good).unwrap());
+        assert_eq!(member.members("valid-publication", true)[0].state, good);
+    }
+    assert!(member.ready(&"new").unwrap());
+    member.flush_async(timeout).await.unwrap();
+    assert_eq!(member.members("valid-publication", true)[0].state, "new");
+    member.leave_async().await.unwrap();
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn membership_watch_batches_are_atomic_and_names_are_bounded_in_bytes() {
+    use tinyray_proto::{limits::MAX_NAME, MAX_WATCH};
+
+    let (registry, task) = registry().await;
+    let timeout = Duration::from_secs(3);
+    let member = MemberBuilder::new(registry, "watcher")
+        .join_async(timeout)
+        .await
+        .unwrap();
+    let boundary = "é".repeat(MAX_NAME / 2);
+    member.pool(boundary.clone()).unwrap();
+    assert!(matches!(
+        member.pool("a".repeat(MAX_NAME + 1)),
+        Err(tinyray::MemberError::Invalid(_))
+    ));
+    assert!(matches!(
+        member.watch(["unwanted".into(), format!("{boundary}é")]),
+        Err(tinyray::MemberError::Invalid(_))
+    ));
+    assert!(matches!(
+        member.watch((0..MAX_WATCH - 1).map(|id| format!("rejected-{id}"))),
+        Err(tinyray::MemberError::Invalid(_))
+    ));
+    // All remaining slots are still available, and repeats use no slots.
+    member
+        .watch((0..MAX_WATCH - 2).flat_map(|id| [format!("kept-{id}"), format!("kept-{id}")]))
+        .unwrap();
+    member.watch([boundary, "watcher".into()]).unwrap();
+    assert!(member.pool("one-too-many").is_err());
+    member.ready(&"healthy").unwrap();
+    member.flush_async(timeout).await.unwrap();
+    assert_eq!(member.members("watcher", true)[0].state, "healthy");
+    member.leave_async().await.unwrap();
+    task.abort();
+}
+
+#[test]
+fn membership_registration_cannot_spend_its_join_budget_twice() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // The TCP handshake succeeds, but nothing replies on these connections.
+    let builder = MemberBuilder::new(listener.local_addr().unwrap().to_string(), "silent");
+    let started = Instant::now();
+    let budget = Duration::from_secs(1);
+    assert!(matches!(
+        builder.join(budget),
+        Err(tinyray::MemberError::Timeout(_))
+    ));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= budget && elapsed < budget + Duration::from_millis(700),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn membership_registration_retries_with_the_remaining_join_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        // The one-shot beat and the loop's first beat both connect but fail.
+        let first = listener.accept().await.unwrap();
+        let second = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop((first, second));
+        tinyray_registry::server::serve(listener, Arc::new(Registry::new(Duration::from_secs(4))))
+            .await;
+    });
+    let member = MemberBuilder::new(endpoint, "retry")
+        .join_async(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(member.stats().accepted);
+    member.leave_async().await.unwrap();
+    task.abort();
 }
 
 #[derive(Deserialize)]
@@ -146,6 +262,35 @@ async fn raw_rpc(stream: &mut tokio::net::TcpStream, request: RpcRequest) -> Rpc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_calls_distinguish_seat_zero_from_member_id_zero() {
+    let (registry, task) = registry().await;
+    for seated in [false, true] {
+        let builder = MemberBuilder::new(&registry, "jobs/blue")
+            .id(0)
+            .router(router());
+        let builder = if seated { builder.slot(0) } else { builder };
+        let member = builder.join_async(Duration::from_secs(5)).await.unwrap();
+        let target = member
+            .rpc()
+            .target(member.endpoint().unwrap(), member.identity());
+        let who: ContextSeen = target
+            .caller(member.identity())
+            .call_no_args("context", "same-attempt", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            who,
+            ContextSeen {
+                caller: member.identity().into(),
+                caller_seated: Some(seated),
+                request_id: "same-attempt".into(),
+            }
+        );
+        member.leave_async().await.unwrap();
+    }
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_member_serves_typed_raw_context_errors_and_batches() {
     let (registry, registry_task) = registry().await;
     let member = tokio::task::spawn_blocking(move || {
@@ -208,6 +353,7 @@ async fn rust_member_serves_typed_raw_context_errors_and_batches() {
         context,
         ContextSeen {
             caller: "caller/3#9".into(),
+            caller_seated: None,
             request_id: "context-1".into(),
         }
     );
@@ -469,6 +615,43 @@ async fn rust_client_multiplexes_out_of_order_and_refuses_overload() {
     assert!(cancelled.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(client.stats().in_flight, 0);
+    server.close();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_a_connect_wakes_the_next_call_on_the_same_endpoint() {
+    let mut server = tinyray::Server::start(
+        tinyray::ServerConfig::new("127.0.0.1:0", "cancel/0#1"),
+        Arc::new(router()),
+    )
+    .unwrap();
+    let client = Client::from_current().unwrap();
+    let call = |id| {
+        client.call_no_args_async::<ContextSeen>(
+            server.endpoint(),
+            "cancel/0#1",
+            "context",
+            "caller",
+            id,
+            Duration::from_secs(2),
+        )
+    };
+    let mut owner = Box::pin(call("owner"));
+    let mut waiter = Box::pin(call("waiter"));
+    // Poll both calls before the single-threaded I/O driver can report connect readiness.
+    tokio::select! {
+        biased;
+        _ = &mut owner => panic!("the connecting call completed on its first poll"),
+        _ = &mut waiter => panic!("the waiting call completed on its first poll"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(client.stats().connections_opened, 0);
+    #[cfg(unix)]
+    assert_eq!(client.debug_fds().len(), 1);
+    drop(owner);
+
+    assert_eq!(waiter.await.unwrap().request_id, "waiter");
+    assert_eq!(call("next").await.unwrap().request_id, "next");
     server.close();
 }
 
@@ -1443,4 +1626,150 @@ async fn rust_service_shutdown_cancels_handlers_and_client_reconnects_after_rest
         }
     }
     replacement.close();
+}
+
+#[test]
+fn concurrent_member_leaves_wait_for_handler_cleanup() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (registry, task) = runtime.block_on(registry());
+    let budget = Duration::from_secs(3);
+    for handler_initiates in [false, true] {
+        let owner = Arc::new(std::sync::Mutex::new(
+            std::sync::Weak::<tinyray::Member>::new(),
+        ));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (left_tx, left_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let mut router = Router::new();
+        router
+            .raw("hold", {
+                let owner = owner.clone();
+                let release = release.clone();
+                let finished = finished.clone();
+                move |context, _| {
+                    let owner = owner.clone();
+                    let release = release.clone();
+                    let finished = finished.clone();
+                    let entered = entered_tx.clone();
+                    let left = left_tx.clone();
+                    let cancelled = cancelled_tx.clone();
+                    async move {
+                        entered.send(()).unwrap();
+                        if !handler_initiates {
+                            context.cancellation.cancelled().await;
+                        }
+                        let member = owner.lock().unwrap().upgrade().unwrap();
+                        member.leave();
+                        left.send(()).unwrap();
+                        context.cancellation.cancelled().await;
+                        cancelled.send(()).unwrap();
+                        release.notified().await;
+                        finished.store(true, Ordering::Release);
+                        Ok(vec![])
+                    }
+                }
+            })
+            .unwrap();
+        let member = Arc::new(
+            MemberBuilder::new(&registry, "concurrent-leave")
+                .router(router)
+                .join(budget)
+                .unwrap(),
+        );
+        *owner.lock().unwrap() = Arc::downgrade(&member);
+        let call = std::thread::spawn({
+            let member = member.clone();
+            move || {
+                Client::default().call_raw(
+                    member.endpoint().unwrap(),
+                    member.identity(),
+                    "hold",
+                    "caller",
+                    "held",
+                    vec![],
+                    budget,
+                )
+            }
+        });
+        entered_rx.recv_timeout(budget).unwrap();
+        if handler_initiates {
+            left_rx.recv_timeout(budget).unwrap();
+        }
+        let leave = |member: Arc<tinyray::Member>| {
+            let (done, returned) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                member.leave();
+                done.send(()).unwrap();
+            });
+            (thread, returned)
+        };
+        let (first, first_rx) = leave(member.clone());
+        if !handler_initiates {
+            left_rx.recv_timeout(budget).unwrap();
+        }
+        cancelled_rx.recv_timeout(budget).unwrap();
+        let (second, second_rx) = leave(member);
+        let first_returned = first_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        let second_returned = second_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release.notify_one();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(call.join().unwrap().is_err());
+        assert!(finished.load(Ordering::Acquire));
+        assert!(
+            !first_returned,
+            "first leave returned before handler cleanup"
+        );
+        assert!(
+            !second_returned,
+            "second leave returned before handler cleanup"
+        );
+    }
+    task.abort();
+}
+
+#[test]
+fn handler_can_initiate_its_own_server_shutdown() {
+    let owner = Arc::new(std::sync::Mutex::new(None::<tinyray::Server>));
+    let (returned, result) = std::sync::mpsc::channel();
+    let mut router = Router::new();
+    router
+        .typed_no_args("stop", {
+            let owner = Arc::downgrade(&owner);
+            move |_| {
+                let owner = owner.upgrade().unwrap();
+                let returned = returned.clone();
+                async move {
+                    owner.lock().unwrap().as_mut().unwrap().close();
+                    returned.send(()).unwrap();
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let server = tinyray::Server::start(
+        tinyray::ServerConfig::new("127.0.0.1:0", "self-shutdown"),
+        Arc::new(router),
+    )
+    .unwrap();
+    let endpoint = server.endpoint().to_string();
+    *owner.lock().unwrap() = Some(server);
+    let client = Client::new(Default::default()).unwrap();
+    let _ = client.call_no_args::<()>(
+        &endpoint,
+        "self-shutdown",
+        "stop",
+        "test",
+        "stop-1",
+        Duration::from_secs(2),
+    );
+    result.recv_timeout(Duration::from_secs(2)).unwrap();
+    owner.lock().unwrap().take().unwrap().close();
+    std::net::TcpListener::bind(endpoint).unwrap();
 }

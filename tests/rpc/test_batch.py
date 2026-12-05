@@ -97,7 +97,7 @@ def served(monkeypatch):
         },
         server.methods,
     )
-    monkeypatch.setattr(_rpc, "_identity", "caller/7#42")
+    monkeypatch.setattr(_rpc, "_caller", ("caller/7#42", None))
     try:
         yield service, server, handle
     finally:
@@ -367,6 +367,40 @@ def test_async_cancellation_does_not_claim_remote_items_were_cancelled(served):
     assert _settled(server)["calls"] == 1
     assert service.events == [1, 2]
     assert handle.echo(3) == 3
+
+
+@pytest.mark.parametrize("on_loop", [False, True])
+def test_handler_cancellation_is_a_remote_failure_with_or_without_a_serving_loop(on_loop):
+    class Cancels:
+        def ok(self):
+            return 17
+
+        async def cancel(self):
+            raise asyncio.CancelledError("handler stopped")
+
+    async def run():
+        args = (Cancels(), "cancel/0#1", "127.0.0.1")
+        server = MethodServer(*args) if on_loop else await asyncio.to_thread(MethodServer, *args)
+        handle = tinyray.AsyncHandle(
+            "cancel",
+            {"id": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
+            server.methods,
+        )
+        try:
+            with pytest.raises(RemoteError) as single:
+                await handle.cancel()
+            with pytest.raises(BatchError) as partial:
+                await abatch(handle, [Call("ok"), Call("cancel"), Call("ok")])
+            assert partial.value.completed_results == [17]
+            assert partial.value.failed_index == 1
+            for error in (single.value, partial.value.cause):
+                assert isinstance(error, RemoteError)
+                assert (error.type, error.message) == ("CancelledError", "handler stopped")
+                assert "raise asyncio.CancelledError" in error.traceback
+        finally:
+            await asyncio.to_thread(server.close)
+
+    asyncio.run(run())
 
 
 def test_async_methods_stay_on_the_joining_loop():

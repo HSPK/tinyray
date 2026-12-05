@@ -15,7 +15,7 @@ pub mod beat {
     pub use tinyray_membership::*;
 }
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use std::collections::HashMap;
@@ -26,8 +26,9 @@ use std::time::Duration;
 use tinyray_membership::{
     beat_once, spawn, CacheWaiter, EpochWaitResult, FrozenPool, Shared, WaitResult, WaitStatus,
 };
+use tinyray_proto::limits::{serialized_len, MAX_NAME, MAX_STATE};
 use tinyray_proto::wire::decode_message;
-use tinyray_proto::{value_within_depth_limit, Member, MAX_WATCH};
+use tinyray_proto::{value_within_depth_limit, Member};
 
 fn decode_value(raw: &[u8], what: &str) -> PyResult<serde_json::Value> {
     let value = decode_message(raw)
@@ -45,6 +46,16 @@ fn decode_filter(raw: Option<&[u8]>) -> PyResult<serde_json::Value> {
         Some(raw) => decode_value(raw, "filter"),
         None => Ok(serde_json::Value::Object(Default::default())),
     }
+}
+
+fn decode_state(raw: &[u8]) -> PyResult<serde_json::Value> {
+    let value = decode_value(raw, "state")?;
+    if serialized_len(&value, MAX_STATE).is_none() {
+        return Err(PyValueError::new_err(format!(
+            "serialized state is over the {MAX_STATE} byte limit; publish a reference instead"
+        )));
+    }
+    Ok(value)
 }
 
 fn encode_bytes<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyBytes>> {
@@ -246,7 +257,7 @@ impl NativeSnapshot {
 
     #[getter]
     fn revision(&self) -> u64 {
-        self.frozen.version
+        self.frozen.revision
     }
 
     #[getter]
@@ -369,6 +380,7 @@ impl NativeSnapshot {
 }
 
 type PyWaitResult = (u8, Option<Py<NativeSnapshot>>, usize, usize, u64);
+type PyWatchResult = (u64, Option<u64>, Option<Py<NativeSnapshot>>);
 
 fn wait_result_to_py(py: Python<'_>, pool: &str, result: WaitResult) -> PyResult<PyWaitResult> {
     let view = result
@@ -516,34 +528,9 @@ impl Client {
     }
 
     fn watch(&self, pools: Vec<String>) -> PyResult<()> {
-        let mut added = false;
-        {
-            let mut w = self.shared.watch.lock().unwrap();
-            for p in pools {
-                if !w.contains(&p) {
-                    if w.len() >= MAX_WATCH {
-                        // Adding it anyway made the registry refuse the whole
-                        // beat, which stopped the loop: measured as a member
-                        // frozen at zero beats with accepted false, no error
-                        // recorded, and its own stale cache still showing it
-                        // present. Refusing here names the pool that did it.
-                        return Err(PyRuntimeError::new_err(format!(
-                            "cannot watch {p:?}: already subscribed to {} pools, \
-                             the limit is {MAX_WATCH} including your own. Look \
-                             up fewer pool names, or split the work across \
-                             processes.",
-                            w.len()
-                        )));
-                    }
-                    w.push(p);
-                    added = true;
-                }
-            }
-        }
-        if added {
-            self.shared.wake.notify_one();
-        }
-        Ok(())
+        self.shared
+            .watch_pools(pools)
+            .map_err(PyRuntimeError::new_err)
     }
 
     /// Returns false when the pair was already exactly this, in which case
@@ -551,7 +538,7 @@ impl Client {
     /// held beat and spend a request to tell the registry what it already had,
     /// and the registry would not even raise the pool's version for it.
     fn set_state(&self, state_msgpack: &[u8], ready: bool) -> PyResult<bool> {
-        let state = decode_value(state_msgpack, "state")?;
+        let state = decode_state(state_msgpack)?;
         {
             let mut cur = self.shared.published.lock().unwrap();
             if cur.state == state && cur.ready == ready {
@@ -572,7 +559,7 @@ impl Client {
     /// report had no way to avoid also declaring the member ready, so it would
     /// silently lift a pause somebody else had just applied.
     fn set_state_only(&self, state_msgpack: &[u8]) -> PyResult<bool> {
-        let state = decode_value(state_msgpack, "state")?;
+        let state = decode_state(state_msgpack)?;
         {
             let mut cur = self.shared.published.lock().unwrap();
             if cur.state == state {
@@ -633,37 +620,32 @@ impl Client {
 
     #[pyo3(signature = (url=None))]
     fn set_url(&self, url: Option<String>) {
-        {
-            let mut published = self.shared.published.lock().unwrap();
-            if published.url == url {
-                return;
-            }
-            published.url = url;
-            published.version += 1;
-        }
-        self.shared.wake.notify_one();
+        self.shared.set_url(url);
     }
 
     /// An immutable Arc-backed view of one cached roster.
-    #[pyo3(signature = (pool, filter_msgpack=None, require_ready=false))]
+    #[pyo3(signature = (pool, filter_msgpack=None, require_ready=false, empty_if_missing=false))]
     fn snapshot_view(
         &self,
         py: Python<'_>,
         pool: &str,
         filter_msgpack: Option<&[u8]>,
         require_ready: bool,
+        empty_if_missing: bool,
     ) -> PyResult<Option<Py<NativeSnapshot>>> {
         let filter = decode_filter(filter_msgpack)?;
         let cache = self.shared.cache.read().unwrap();
-        cache
-            .get(pool)
-            .map(|cached| {
-                Py::new(
-                    py,
-                    NativeSnapshot::new(pool.to_owned(), cached.filtered(&filter, require_ready)),
-                )
-            })
-            .transpose()
+        let view = match cache.get(pool) {
+            Some(cached) => cached.filtered(&filter, require_ready),
+            None if empty_if_missing => {
+                beat::CachedPool::at_revision(self.shared.unseen_revision()).frozen(require_ready)
+            }
+            None => return Ok(None),
+        };
+        Ok(Some(Py::new(
+            py,
+            NativeSnapshot::new(pool.to_owned(), view),
+        )?))
     }
 
     #[pyo3(signature = (pool, filter_msgpack=None, require_ready=true))]
@@ -732,7 +714,8 @@ impl Client {
                     slot,
                     previous,
                     capture,
-                ),
+                )
+                .map_err(PyValueError::new_err)?,
                 pool,
             },
         )
@@ -855,7 +838,7 @@ impl Client {
 
     /// The members of `pool` matching `require_ready`, the fingerprint they
     /// add up to, the fingerprint the registry holds for the whole pool, and
-    /// the pool's version -- all read under one lock.
+    /// the observer's pool revision -- all read under one lock.
     ///
     /// epoch() has to compare the last two, and taking them through separate
     /// calls let the beat loop land in between, so the list could come from
@@ -876,7 +859,7 @@ impl Client {
             PyBytes::new_bound(py, &raw).unbind(),
             mine,
             c.roster,
-            c.version,
+            c.revision,
         ))
     }
 
@@ -904,12 +887,38 @@ impl Client {
         Some(c.field_digest(&fields))
     }
 
-    /// Version and roster fingerprint of a cached pool, or None if unseen.
+    /// Keep a watch's next cursor, field baseline and yielded roster together.
+    #[pyo3(signature = (pool, fields, previous, *, baseline=false))]
+    fn watch_view(
+        &self,
+        py: Python<'_>,
+        pool: &str,
+        fields: Option<Vec<String>>,
+        previous: Option<u64>,
+        baseline: bool,
+    ) -> PyResult<Option<PyWatchResult>> {
+        let cache = self.shared.cache.read().unwrap();
+        let Some(cached) = cache.get(pool) else {
+            return Ok(baseline.then(|| (self.shared.unseen_revision(), None, None)));
+        };
+        let digest = fields.as_ref().map(|keys| cached.field_digest(keys));
+        let view = if !baseline && (fields.is_none() || digest != previous) {
+            Some(Py::new(
+                py,
+                NativeSnapshot::new(pool.to_owned(), cached.frozen(false)),
+            )?)
+        } else {
+            None
+        };
+        Ok(Some((cached.revision, digest, view)))
+    }
+
+    /// Observer revision and roster fingerprint of a cached pool, or None if unseen.
     fn pool_info(&self, pool: &str) -> Option<(u64, u64, Option<u64>, Vec<String>)> {
         let cache = self.shared.cache.read().unwrap();
         cache
             .get(pool)
-            .map(|c| (c.version, c.roster, c.size, c.methods.to_vec()))
+            .map(|c| (c.revision, c.roster, c.size, c.methods.to_vec()))
     }
 
     /// The local cache/lifecycle revision. Empty heartbeat acknowledgements do
@@ -950,15 +959,10 @@ impl Client {
         })
     }
 
-    fn wait_publication(&self, py: Python<'_>, wanted: u64, timeout_ms: u64) -> (u64, bool) {
+    fn wait_publication(&self, py: Python<'_>, wanted: u64, timeout_ms: u64) -> u8 {
         let shared = self.shared.clone();
-        py.allow_threads(move || {
-            shared.wait_publication(wanted, std::time::Duration::from_millis(timeout_ms));
-            (
-                shared.confirmed.load(Ordering::Relaxed),
-                shared.accepted.load(Ordering::Relaxed),
-            )
-        })
+        py.allow_threads(move || shared.wait_publication(wanted, Duration::from_millis(timeout_ms)))
+            as u8
     }
 
     fn debug_beat_revision(&self) -> u64 {
@@ -973,7 +977,7 @@ impl Client {
     }
 
     fn leave(&self, py: Python<'_>) {
-        self.shared.leaving.store(true, Ordering::Relaxed);
+        self.shared.begin_leave();
         let rt = self.rt.lock().unwrap().take();
         if let Some(rt) = rt {
             let s = self.shared.clone();
@@ -1002,7 +1006,12 @@ impl Client {
     /// about to be discarded, and there is nothing left alive to shut down.
     fn abandon(&self) {
         self.shared.registry_fds.close_all();
-        if let Some(rt) = self.rt.lock().unwrap().take() {
+        if let Some(rt) = self
+            .rt
+            .try_lock()
+            .expect("GIL protects runtime slot")
+            .take()
+        {
             std::mem::forget(rt);
         }
     }
@@ -1146,8 +1155,22 @@ impl Client {
 #[pyfunction]
 #[pyo3(signature = (listen, ttl_ms))]
 fn serve_registry(py: Python<'_>, listen: &str, ttl_ms: u64) -> PyResult<()> {
-    py.allow_threads(|| tinyray_registry::run(listen, ttl_ms, |addr| println!("{addr}")))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    let mut signal_error = None;
+    py.allow_threads(|| {
+        tinyray_registry::run_until(listen, ttl_ms, |addr| println!("{addr}"), async {
+            // CPython dispatches signals on its main thread; block_on polls this
+            // future on the caller, not on a Tokio worker.
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Err(error) = Python::with_gil(|py| py.check_signals()) {
+                    signal_error = Some(error);
+                    break;
+                }
+            }
+        })
+    })
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    signal_error.map_or(Ok(()), Err)
 }
 
 #[pymodule]
@@ -1155,6 +1178,8 @@ fn _tinyray(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Lets a wheel say which core it was built against, so a stale extension
     // beside fresh Python code is visible instead of merely strange.
     m.add("version", env!("CARGO_PKG_VERSION"))?;
+    m.add("MAX_NAME", MAX_NAME)?;
+    m.add("MAX_STATE", MAX_STATE)?;
     m.add_class::<Client>()?;
     m.add_class::<NativeMember>()?;
     m.add_class::<NativeSnapshot>()?;

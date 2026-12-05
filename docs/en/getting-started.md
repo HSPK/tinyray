@@ -183,7 +183,8 @@ except tinyray.NotDelivered:
     # Retry against someone else; no request id needed.
     ...
 except tinyray.OutcomeUnknown:
-    # It may have run. To retry, carry the same request id, or be idempotent.
+    # It may have run. Reconcile first unless the operation is idempotent
+    # or the application deduplicates attempts using the same request ID.
     ...
 except tinyray.Fenced:
     # That seat changed hands. Look the address up again.
@@ -199,7 +200,7 @@ The first two are subclasses of `Unreachable`, so existing
 | Exception | Did it arrive? | What to do |
 |---|---|---|
 | `NotDelivered` | **Definitely not** | Retry directly |
-| `OutcomeUnknown` | **Unknown** | Retry with a request id, or be idempotent |
+| `OutcomeUnknown` | **Unknown** | Check the outcome before replaying a non-idempotent operation |
 | `Fenced` | Yes | Look the address up again |
 | `RemoteError` | Yes | Your own problem to decide |
 
@@ -283,12 +284,18 @@ me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
 me.ready()
 
 ep = tinyray.pool("trainer").epoch()  # wait for everyone, then freeze
-build_process_group(ep.members)  # every rank is handed the same list
+# Pseudocode: the launcher's independent rendezvous gathers one value per
+# distinct rank for this attempt; every rank gets the same result or times out.
+votes = rendezvous.all_gather(round_id, RANK, ep.roster, timeout=30)
+if len(votes) != WORLD_SIZE or len(set(votes)) != 1:
+    raise RuntimeError("ranks did not agree on the training roster")
+build_process_group(ep.members)
 ```
 
 A frozen round carries a fingerprint, and matching fingerprints across ranks
 mean matching lists -- because a round is only handed out when the fingerprint
-is the one computed from that very list.
+is the one computed from that very list. `epoch()` freezes the local view; it
+does not run this rendezvous. A takeover between two freezes can change the list.
 
 ```python
 def watchdog():  # checking inside the training loop is useless: a stuck rank

@@ -242,14 +242,18 @@ impl PyBlobRef {
 
 #[pyfunction]
 fn blob_close_after_fork() {
-    let mut states = blob_states().lock().unwrap();
+    let mut states = blob_states().try_lock().expect("GIL protects blob list");
     states.retain(|state| {
         let Some(state) = state.upgrade() else {
             return false;
         };
         state.forked.store(true, Ordering::Release);
         if state.exports.load(Ordering::Acquire) == 0 {
-            state.inner.lock().unwrap().take();
+            state
+                .inner
+                .try_lock()
+                .expect("GIL protects Python blob")
+                .take();
         }
         true
     });

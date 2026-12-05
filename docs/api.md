@@ -43,7 +43,8 @@ tinyray.join(
 池子形状对不上抛 `PolicyError`。**一个进程只能加入一个 pool。**
 
 加入失败会先关闭已创建的心跳和方法服务器，再抛出错误；同一进程可重试，不会留下
-未注册但仍能接收调用的服务。
+未注册但仍能接收调用的服务。另一个线程正在加入或离开时，`join()` 会抛
+`RuntimeError`，不会再启动一个成员。`timeout` 以秒计，必须是非负有限数。
 
 ### policy
 
@@ -52,15 +53,22 @@ tinyray.join(
 | `churn` | 否 | 可互换的一群，随时进出 |
 | `serving` | 否 | 可互换，但对外提供服务 |
 | `stateful` | **是** | 分片持有者，座位不可互换 |
-| `collective` | **是** | 要一起点名的一组（`size=` 必填） |
+| `collective` | **是** | 要一起点名的一组（默认 `epoch()` 需要池声明 `size`） |
 
 有座位的策略下 `slot=` 必填，或者从 `TINYRAY_SLOT` / `RANK` / `SLURM_PROCID` /
 `OMPI_COMM_WORLD_RANK` 里读；`size=` 同理，来自 `TINYRAY_SIZE` / `WORLD_SIZE` 等。
+已有成员的池声明了 `size` 后，后来者可以省略它，但座位号仍须小于该值。
+池子空了，下一个作业可以重新声明大小。
+
+无席位、未声明 `size` 的池连续一个租约没有成员也没有订阅者后，注册中心可以回收
+池名及其方法列表。同名池以后可以重新建立。已声明的大小和席位任期水位不按此规则回收；
+后者用于拒绝迟到的旧成员。
 
 ### 其余参数
 
 - **`serves=`** —— 交一个对象，它的公开方法（不以 `_` 开头）成为接口，
-  类型标注即校验表。地址自动登记。
+  类型标注即校验表。地址自动登记。服务发现公布的是整个池的方法列表，
+  不是每个成员各自的列表（见 [`Handle`](#handle)）。
 - **`exclusive=True`** —— 座位有人就拒绝，抛 `SeatTaken`。选主要的是这个；
   默认相反，因为重启的 rank 必须能在旧租约还没过期时拿回座位。
 - **`max_concurrency=`** —— 同时执行的调用数上限。超了返回 `NotDelivered`
@@ -180,11 +188,12 @@ me.flush(timeout=10.0) -> Member     # 阻塞到注册中心确实收下
 
 `flush()` 等待的是最新本地发布的确认，而不只是又一拍。联系不上会抛 `TimeoutError`，
 座位被抢会抛 `SeatTaken`。防止确认后的回滚需要
-`me.registry.supports("publication_ordering")`；老注册中心不能执行序号检查，
-客户端会发出 `OldRegistryWarning`。
+`me.registry.supports("publication_ordering")`；注册中心能用当前传输协议应答、
+但不支持发布排序时，客户端会发出 `OldRegistryWarning`。
 
 !!! note "state 是硬上限"
-    16 KB，超了直接报错。它和 RPC 的体积限制不一样：state 会复制给**每一个
+    按注册中心的紧凑 UTF-8 JSON 编码计，最多 16 KiB（`tinyray.MAX_STATE` 字节），
+    超了直接报错。它和 RPC 的体积限制不一样：state 会复制给**每一个
     订阅者**，实测 6 MB 到 20 个订阅者变成 120 MB。这条限制保护的是别人。
 
 state 必须是有效 JSON：`NaN` 和无穷值抛 `ValueError`。发布被拒时，之前的状态和
@@ -198,6 +207,7 @@ await me.await_fenced(timeout=None) -> bool
 ```
 
 阻塞到有更晚的任期拿走这个座位，返回 `True`；超时返回 `False`。事件驱动，不轮询。
+本地 `leave()` 不是被顶替：它会唤醒等待者，同步和异步等待都会抛 `RuntimeError`。
 
 **需要联系得上注册中心。** 网络分区时它会一直等 —— 联系不上就无从得知自己被
 换了。所以它防的是"被替换"，不是"脑裂"。
@@ -210,6 +220,12 @@ with tinyray.join(...) as me: ...   # 等价
 ```
 
 正常退出会自动调用。座位立刻空出来，不必等租约。
+`leave()` 会等待在途 RPC 处理函数结束。从该成员自己的处理函数（包括异步方法）调用它，
+会立即抛出 `RuntimeError`，成员状态不变。请通知外部所有者执行退出，然后从处理函数返回，
+不要在回调内等待退出完成。
+如果外部所有者也运行在服务的 asyncio 事件循环上，请用
+`await asyncio.to_thread(me.leave)`。有处理函数正在执行时，从该循环同步调用
+`leave()` 会抛 `RuntimeError`，避免阻塞处理函数完成所需的事件循环。
 
 ---
 
@@ -269,6 +285,8 @@ apool.achanges(since=None, timeout=None) -> AsyncWatch # 异步迭代
 
 `changes()` 阻塞在事件上，**不轮询**。池子不动就不返回。
 超时限制整个流的生命周期，即使变化持续到来也会按时结束。
+在同一客户端上观察同一池子时，可以用 `since=snapshot.revision` 接着读，注册表重启后也可以。
+这个游标属于本地观察者，不是注册表的版本号，不能传给另一个观察者或池子。
 
 流有三种结束方式，**其中一种会抛**：
 
@@ -395,7 +413,8 @@ await apool.await_replacement(slot=None, identity=None, timeout=None)
 ```
 
 阻塞到这个座位由**另一个任期**接管，返回接任者的 `Handle`；超时返回 `None`。
-`slot=` 和 `identity=` 二选一。
+`slot=` 和 `identity=` 二选一。传身份时，用本池前任的完整 `identity`；
+传入其他池的身份会抛 `ValueError`。
 
 `Member.wait_fenced()` 是同一个问题的自视角，给必须放手的那个进程用；这个是
 旁观视角，给正在跟它说话的人用。座位空着、座位换人、成员只是不再 ready 是三件
@@ -409,7 +428,12 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 
 等到人齐（默认按池子的 `size`，或 `min=`）然后冻住。**只有当指纹恰好是它自己
 那份名单算出来的时候，这一轮才会被交出去** —— 所以各 rank 指纹相同就意味着名单
-相同。联系不上注册中心会抛 `Stale`，宁可不开也不开一轮不可信的。
+相同。`epoch()` 不替各 rank 比对指纹，建组前要由自己的 rendezvous 完成核对。
+距上次联系超过注册中心租约才拒绝开启新轮并抛 `Stale`；失联本身不会让旧轮次失效。
+
+`collective` 的成员 ID 必须等于其 slot。默认 `epoch()` 必须看到从 0 到
+`size-1` 的每个 rank 各一人；显式 `min=` 允许部分席位，不要求连续，但也不允许
+缺失 slot、重复 rank 或 rank 越界。
 
 确认自己被顶替后，已有 `Epoch.valid` 变为 `False`，再调用 `epoch()` 抛 `Fenced`。
 仅仅失联不会中断已经运行的一轮。
@@ -422,7 +446,7 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 
 | 成员 | 说明 |
 |---|---|
-| `revision` | 单调递增。传给 `changes(since=)` 可以接着往下看 |
+| `revision` | 同一观察者所见的同一池子的游标，注册表重启后仍单调递增。传回该池的 `changes(since=)` 可以接着往下看 |
 | `members` | 全部占位者 |
 | `ready()` | 其中 ready 的那些 |
 | `slot(k)` | 座位 k 的占用者，空座返回 `None` |
@@ -440,7 +464,21 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 
 ## `Handle`
 
-一个成员的引用。属性访问代理到对面的方法。
+`h["ready"]()` 调用服务公布的同名方法；`h.ready` 始终读取就绪字段。
+`pool`、`id`、`slot` 和 `incarnation` 不可改写，句柄可安全用作字典键。
+
+一个成员的引用。RPC 属性按池公布的方法名创建代理。
+
+!!! warning "方法发现以池为单位"
+    只要池里一直有成员，注册中心就保留最先公布的非空方法列表。后来加入的成员
+    可以提供不同的方法，也可以不提供服务；加入不会替换或合并这份列表。
+    `hasattr(h, "assign")` 查的是共享列表，不会探测目标成员：即使它不能处理
+    `assign` 也可能返回 `True`；只有新成员实现的方法则可能查不到。
+
+    滚动升级时，应让提供服务的新旧成员兼容已公布的接口。如果只需区分同一方法
+    背后的能力，可以用 `me.ready(api_version=2)` 在成员状态中公布版本，
+    再用 `pool.pick(api_version=2)` 筛选。这不会给句柄增加方法名；
+    接口不兼容时，请使用按版本分开的池。
 
 | 属性 | 说明 |
 |---|---|
@@ -450,8 +488,9 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 
 从 Pool/Snapshot/Epoch 返回的 Handle 内部持有 `Arc<Member>` 的原生引用。构造几千个
 Handle 时不会复制 state；`pool`、身份、座位、任期、URL、ready、identity、label
-和方法代理都直接读原生引用。第一次访问 `state` 才创建一份独立 Python dict，并
-安装到真实 slot；同一名单中的 Handle 共享一次批量 decode，后续读取不再经过
+和方法代理都直接读原生引用。第一次访问 `state` 才解码发布的值。Python 成员发布
+对象；Rust 成员发布的 `false`、`0`、空数组、`null` 等也保留原类型。
+同一名单中的 Handle 共享一次批量 decode，后续读取不再经过
 property 或 native 调用。修改它不会污染其他 Handle、缓存或冻结快照。手工
 `Handle(pool, raw, methods)` 的兼容构造方式和字段可写语义不变。
 
@@ -567,8 +606,6 @@ h.pull_job.returns(AgentJob).timeout(5)()
 `AsyncHandle` 是它的异步孪生：由 `apool()` 产出，方法返回 awaitable，其余完全
 一样。
 
-`hasattr(h, "assign")` 是**准的** —— handle 只代理这个池子真的提供的方法名。
-
 ---
 
 ## `Epoch`
@@ -614,7 +651,7 @@ me.registry.supports("native_registry") -> bool
 ```text
 request  = {request_id: 7, operation: "health", payload: nil}
 response = {request_id: 7, operation: "health_ack",
-            payload: {status: "ok", version: "0.18.0", protocol: 3}}
+            payload: {status: "ok", version: "0.19.0", protocol: 4}}
 ```
 
 这不是 HTTP 端点，也没有 curl 兼容层。
@@ -625,18 +662,18 @@ response = {request_id: 7, operation: "health_ack",
 | 1 | 认 `hold_ms`：没话说时挂起应答，被订阅的池子一动就立刻回 |
 | 2 | 认 `publication`：旧请求不能覆盖新的 state、就绪位和 URL |
 | 3 | 注册中心改用原生长度前缀 MessagePack 传输 |
+| 4 | 支持 `paged_rosters`：完整名单可以跨心跳分页同步 |
 
 0.18 对两条传输都是硬切换：注册中心和方法 RPC 都不再监听 HTTP/JSON，客户端
 也不会回退到旧 wire。
 
-!!! warning "缺失功能会影响性能或一致性"
-    老注册中心对长轮询请求的回答**又快又对**，只是不挂起 —— 所以"挂起了但什么
-    都没发生"和"根本不会挂起"从客户端看一模一样，靠探测属性是猜不出来的。
+!!! warning "先区分传输不兼容，再看功能是否齐全"
+    0.18 客户端无法加入只支持 HTTP 的注册中心（例如 0.6.1）。注册中心与客户端
+    要配套升级；关闭警告不会让两种传输协议互通。
 
-    实测对着 0.6.1 的注册中心：每秒 **14.5** 次请求，而当前版本 **0.12** 次；
-    发现延迟从一个往返退回一个心跳间隔。一切照常工作，没有任何东西会报错。
-
-    所以 `join()` 在这种情况下会发一条 `OldRegistryWarning`。照常关掉：
+    只有原生注册中心成功应答后，`join()` 才能针对缺失的能力发出 `OldRegistryWarning`。
+    缺少长轮询，发现变化要等下一拍；缺少发布排序，迟到的旧更新可能覆盖新状态。
+    若接受这些限制，可以关闭这条能力警告：
 
     ```python
     warnings.filterwarnings("ignore", category=tinyray.OldRegistryWarning)
@@ -657,6 +694,10 @@ def pull_job(self, ctx: tinyray.CallContext) -> dict:
     ctx.request_id    # 调用方给这一次尝试起的名字
 ```
 
+`ctx.pool` 保留完整池名（如 `jobs/blue`）。RPC 信封用可选的 `caller_seated`
+区分座位与成员 ID，不改身份字符串和请求 ID。旧发送端或只传字符串的调用方
+没有这个标记，两种数字无法区分，Python 为兼容仍解释为座位。旧接收端会忽略标记。
+
 Context 可以是普通参数、位置专用参数或关键字专用参数。其余参数保留 Python 的
 绑定规则，包括 `*args`、`**kwargs`、默认值和重复参数检查。
 
@@ -667,7 +708,7 @@ Context 可以是普通参数、位置专用参数或关键字专用参数。其
 identity 太长时会保留可读前缀、加入 identity 的 SHA-256 和精确序号，始终不超过
 200 字节；显式 `request_id()` 仍按原规则拒绝超长值。
 
-要让**重试共用一个名字**（幂等场景需要），把重试循环整个包起来：
+要让重试共用一个名字以便业务核对结果或去重，把重试循环整个包起来：
 
 ```python
 with tinyray.request_id(f"commit-{batch}"):
@@ -803,7 +844,7 @@ identity、seal、完整 MessagePack 消费、size、count 或 mapped-byte 准�
 TinyrayError
 ├── Unreachable          没拿到答复
 │   ├── NotDelivered     确实没送到 —— 方法一定没跑，直接重试
-│   └── OutcomeUnknown   可能跑了 —— 带 request id 重试，或保证幂等
+│   └── OutcomeUnknown   可能跑了 —— 重放前先核对
 ├── Fenced               送到了，但那个座位换人了
 ├── RemoteError          送到了，对方的方法抛了（.type/.message/.traceback）
 ├── BatchError           某项失败，携带下标、此前结果及原因
@@ -811,19 +852,19 @@ TinyrayError
 └── SeatTaken            座位被人占着（exclusive）或被更晚的任期拿走
 
 NotFound(LookupError)    没人匹配
-TypeError                参数装不进被调方法的签名 —— 方法没跑，是调用方写错了
+TypeError                执行前参数不匹配，或成功执行后 .returns(T) 转换失败
 PolicyError(ValueError)  策略、座位、size 组合不成立
 OversizeWarning(UserWarning)     超过 1 MB 提示线（只是提示，东西照送）
 OldRegistryWarning(UserWarning)  注册中心比本包旧，某个功能不可用
 ```
 
 **只有 `NotDelivered` 可以盲目重试。** `OutcomeUnknown` 意味着对面可能已经做过
-一遍 —— 这是唯一需要 request id 的情形。`RemoteError` tinyray 绝不替你重试，
+一遍。只有业务用稳定的 request id 核对结果或去重，它才有助于安全重试。
+`RemoteError` tinyray 绝不替你重试，
 能不能重做只有你知道。
 
-分到哪一类，看的是**被调方把这个请求读完了没有**，不是它回了什么状态码。它在读完
-之前放弃的每一条路 —— content-length 读不懂、body 发到一半停住、并发到顶 ——
-方法都还没被调用过，所以都是 `NotDelivered`。
+`NotDelivered` 需要有证据证明方法不可能已经运行，例如连接没建成、确认请求没写完整、
+或对面在分发前明确拒绝。单凭一次超时不能作这个判断。
 
 参数装不进签名（位置参数太多、少给必填、关键字名字不认识、同一个参数给两次、类型
 不匹配）也一样没跑过，但那是**调用方写错了**，所以走 `TypeError` 而不是
@@ -880,6 +921,10 @@ EOF、坏帧、错 request ID、注册中心重启或拒绝都会丢弃连接，
 
 请求上限 512 KiB，回复上限 64 MiB，长度在分配 body 之前检查。所有回复都回显
 `request_id`。health 还报告累计 accept、当前连接和已收 frame，供压测与排障。
+
+新版客户端和 registry 都支持分页时，完整名单可以跨同一条心跳连接分多次传输。
+每次传输固定一个名单版本；客户端收齐所有页才更新该池的可见名单，中途断线会丢弃未完成的快照。
+只升级一端时仍受单帧上限约束。分页限制的是帧大小，不是完整名单的内存占用。
 
 | operation | reply | 用途 |
 |---|---|---|

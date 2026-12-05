@@ -11,6 +11,7 @@ import tinyray
 from tinyray._tinyray import Client
 
 from tests.support.faulty_net import FaultyProxy
+from tests.support.registry_wire import beat
 
 
 class CountingHandle(tinyray.Handle):
@@ -26,6 +27,41 @@ class CountingHandle(tinyray.Handle):
         if name == "state":
             type(self).state_reads += 1
         return super().__getattr__(name)
+
+
+def test_snapshot_identity_is_exact_before_and_after_materialization(registry):
+    with tinyray.join("exact/identity", slot=0) as me:
+        me.ready().flush()
+        view = tinyray.pool(me.pool).snapshot()
+        aliases = [
+            f"{me.pool}/00#{me.incarnation}",
+            f"{me.pool}/0#0{me.incarnation}",
+            f"{me.pool}/+0#{me.incarnation}",
+        ]
+        assert view.get(me.identity).identity == me.identity
+        assert all(view.get(alias) is None for alias in aliases)
+        assert view.members == (view.get(me.identity),)
+        assert all(view.get(alias) is None for alias in aliases)
+
+
+def test_handles_preserve_falsy_wire_state_in_direct_and_batched_reads(registry):
+    states = [False, 0, "", [], None]
+    with tinyray.join("reader"):
+        pool = tinyray.pool("scalar")
+        for i, value in enumerate(states):
+            raw = dict(id=i, incarnation=1, ready=True)
+            assert tinyray.Handle("scalar", raw).state == {}
+            raw["state"] = value
+            direct = tinyray.Handle("scalar", raw)
+            assert direct.state == value and type(direct.state) is type(value)
+            assert beat(registry.endpoint, dict(pool="scalar", policy="churn", **raw))["accepted"]
+        pool.wait(count=len(states), timeout=3)
+        view = pool.snapshot()
+        picked = [view.get(f"scalar/{i}#1") for i in range(len(states))]
+        for handles in (picked, view.members):
+            for handle in handles:
+                expected = states[handle.id]
+                assert handle.state == expected and type(handle.state) is type(expected)
 
 
 def test_native_handles_keep_fields_and_state_lazy_while_proxying_methods(registry):
@@ -195,6 +231,82 @@ def test_native_views_remain_frozen_across_a_registry_restart(registry):
         assert before.slot(0).state == {"step": 1}
         assert before.members[0].state == {"step": 1}
         assert after.slot(0).state == {"step": 2}
+
+
+def test_a_cold_watch_does_not_report_the_first_empty_answer_as_a_change(registry, monkeypatch):
+    proxy = FaultyProxy(registry.endpoint)
+    try:
+        with tinyray.join("observer", registry_url=proxy.endpoint, coalesce_ms=0):
+            proxy.reset_rate = 1.0
+            monkeypatch.setattr(tinyray, "_FIRST_ANSWER_S", 0)
+            pool = tinyray.pool("never-joined")
+            with pool.changes(timeout=10) as watch:
+                assert pool._c.pool_info("never-joined") is None
+                proxy.reset_rate = 0.0
+                pool.wait(count=0, timeout=5)  # Wait for the authoritative empty roster.
+                snapshot, remaining = watch._step()
+                assert snapshot is None and remaining > 0
+    finally:
+        proxy.close()
+
+
+def test_watch_resumes_when_a_new_registry_reuses_a_wire_version(long_lease):
+    name = "reused-position"
+
+    def publish(tenure, step):
+        ack = beat(
+            long_lease.endpoint,
+            dict(
+                pool=name,
+                policy="stateful",
+                slot=0,
+                size=1,
+                id=0,
+                incarnation=tenure,
+                ready=True,
+                state={"step": step},
+                watch=[name],
+                seen={},
+            ),
+        )
+        return ack["pools"][name]["version"]
+
+    with tinyray.join("observer", coalesce_ms=0):
+        pool = tinyray.pool(name)
+        publish(1, 0)
+        old_wire = publish(1, 1)
+        pool.wait(timeout=5, step=1)
+        old = pool.snapshot()
+        epoch = pool.epoch(timeout=5)
+
+        with pool.changes(fields=["step"], timeout=15) as filtered:
+            long_lease.stop()
+            long_lease.start()
+            publish(2, 0)
+            assert publish(2, 1) == old_wire
+            assert pool.wait_replacement(identity=old.slot(0).identity, timeout=10)
+            pool.wait(timeout=5, step=1)
+            assert not epoch.valid
+
+            # Subscribe only after the new version is cached. No further beat
+            # changes the pool, so it is the old cursor alone that must wake us.
+            with pool.changes(since=old.revision, timeout=5) as watch:
+                new = next(watch)
+                assert new.slot(0).incarnation == 2
+                assert new.revision > old.revision
+                assert next(filtered).revision == new.revision
+                assert pool._c.frozen(name)[3] == pool._c.pool_info(name)[0] == new.revision
+
+                async def resume():
+                    async with tinyray.apool(name).achanges(since=old.revision, timeout=5) as aw:
+                        assert (await aw.__anext__()).revision == new.revision
+                        assert publish(2, 2) > old_wire
+                        return await aw.__anext__()
+
+                later = asyncio.run(resume())
+                assert later.slot(0).state == {"step": 2}
+                assert next(watch).revision == later.revision > new.revision
+                assert next(filtered).revision == later.revision
 
 
 def test_built_in_waits_bypass_python_predicate_and_roster_loops(registry, monkeypatch):

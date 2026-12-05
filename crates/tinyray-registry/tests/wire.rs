@@ -113,6 +113,86 @@ fn beat(id: u64, incarnation: u64) -> Beat {
 }
 
 #[tokio::test]
+async fn cancelling_embedded_server_retires_idle_and_parked_connections() {
+    let (endpoint, stats, server) = start_with_stats(Duration::from_secs(35)).await;
+    let mut idle = TcpStream::connect(&endpoint).await.unwrap();
+    let mut parked = TcpStream::connect(&endpoint).await.unwrap();
+    let mut member = beat(1, 1);
+    let old: BeatAck = request_on(&mut idle, 1, OP_BEAT, &member, OP_BEAT_ACK).await;
+    member.seen.insert("p".into(), old.pools["p"].version);
+    member.hold_ms = 5000;
+    write_frame(
+        &mut parked,
+        &RegistryEnvelope::new(2, OP_BEAT, &member),
+        MAX_REQUEST_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    while stats.frames_received() < 2 {
+        tokio::task::yield_now().await;
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    for mut stream in [idle, parked] {
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1),
+            read_frame(&mut stream, MAX_RESPONSE_FRAME_BYTES)
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    }
+    assert_eq!(stats.connections_active(), 0);
+    let listener = TcpListener::bind(&endpoint).await.unwrap();
+    let next = tokio::spawn(tinyray_registry::server::serve(
+        listener,
+        Arc::new(Registry::new(Duration::from_secs(10))),
+    ));
+    let new: BeatAck = request(&endpoint, 3, OP_BEAT, beat(2, 1), OP_BEAT_ACK).await;
+    assert_ne!(new.epoch, old.epoch);
+    assert_eq!(new.pools["p"].changed.len(), 1);
+    next.abort();
+}
+
+#[tokio::test]
+async fn held_beat_returns_unseen_empty_rosters_alongside_a_busy_pool_delta() {
+    let (endpoint, server) = start().await;
+    let mut stream = TcpStream::connect(&endpoint).await.unwrap();
+    let mut watcher = beat(1, 1);
+    watcher.watch.extend(["empty-a".into(), "empty-b".into()]);
+    let poll: BeatAck = request_on(&mut stream, 1, OP_BEAT, &watcher, OP_BEAT_ACK).await;
+    assert_eq!(poll.pools.len(), 1, "an unheld poll skips unknown names");
+    watcher.seen.insert("p".into(), poll.pools["p"].version);
+
+    watcher.hold_ms = 100;
+    watcher.publication = Some(1);
+    watcher.state = serde_json::json!({"step": 1});
+    let held: BeatAck = request_on(&mut stream, 2, OP_BEAT, &watcher, OP_BEAT_ACK).await;
+    let busy = &held.pools["p"];
+    assert!(!busy.full && busy.changed[0].state == watcher.state);
+    for name in ["empty-a", "empty-b"] {
+        let empty = &held.pools[name];
+        assert!(empty.full && empty.changed.is_empty() && empty.removed.is_empty());
+        watcher.seen.insert(name.into(), empty.version);
+    }
+    watcher.seen.insert("p".into(), busy.version);
+    let known: DebugPools = request(&endpoint, 3, OP_DEBUG_POOLS, (), OP_DEBUG_POOLS_ACK).await;
+    assert_eq!(known.pools.len(), 1, "subscriptions do not create pools");
+
+    let mut arrival = beat(2, 1);
+    arrival.pool = "empty-b".into();
+    let joined: BeatAck = request(&endpoint, 4, OP_BEAT, &arrival, OP_BEAT_ACK).await;
+    assert!(joined.accepted);
+    let next: BeatAck = request_on(&mut stream, 5, OP_BEAT, &watcher, OP_BEAT_ACK).await;
+    assert_eq!(next.pools.len(), 1, "already-seen empty rosters are quiet");
+    let populated = &next.pools["empty-b"];
+    assert!(populated.version > watcher.seen["empty-b"]);
+    assert_eq!(populated.changed[0].id, arrival.id);
+    server.abort();
+}
+
+#[tokio::test]
 async fn serial_beats_and_goodbye_share_one_connection() {
     let (endpoint, stats, server) = start_with_stats(Duration::from_secs(1)).await;
     let mut stream = TcpStream::connect(&endpoint).await.unwrap();

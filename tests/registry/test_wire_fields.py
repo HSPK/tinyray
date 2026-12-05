@@ -55,8 +55,8 @@ def test_incarnation_orders_occupants(registry):
 
 
 def test_policy_and_size_are_pool_wide(registry):
-    beat(registry.endpoint, pool="p", id=1, policy="collective", size=8, slot=0)
-    ack = beat(registry.endpoint, pool="p", id=2, slot=1, policy="collective", watch=["p"])
+    beat(registry.endpoint, pool="p", id=0, policy="collective", size=8, slot=0)
+    ack = beat(registry.endpoint, pool="p", id=1, slot=1, policy="collective", watch=["p"])
     assert ack["pools"]["p"]["policy"] == "collective"
     assert ack["pools"]["p"]["size"] == 8
 

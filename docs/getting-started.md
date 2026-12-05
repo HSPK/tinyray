@@ -163,7 +163,7 @@ except tinyray.NotDelivered:
     # 根本没到对面，方法一定没跑。换一个人重试就行，不需要 request id。
     ...
 except tinyray.OutcomeUnknown:
-    # 可能已经跑了。要重试就得带上同一个 request id，或者保证幂等。
+    # 可能已经跑了。除非操作幂等，或业务按同一 request id 去重，否则先核对结果。
     ...
 except tinyray.Fenced:
     # 那个座位换人了。重新查地址再说。
@@ -178,7 +178,7 @@ except tinyray.RemoteError as e:
 | 异常 | 送到了吗 | 你该干嘛 |
 |---|---|---|
 | `NotDelivered` | **确实没有** | 直接重试 |
-| `OutcomeUnknown` | **不知道** | 带 request id 重试，或保证幂等 |
+| `OutcomeUnknown` | **不知道** | 非幂等操作先核对结果；同一个 ID 本身不会去重 |
 | `Fenced` | 送到了 | 重新查地址 |
 | `RemoteError` | 送到了 | 业务问题，你自己定 |
 
@@ -251,11 +251,17 @@ me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
 me.ready()
 
 ep = tinyray.pool("trainer").epoch()   # 等人齐，然后冻住
-build_process_group(ep.members)        # 每个 rank 拿到的必然一样
+# 伪代码：启动器的独立 rendezvous 按轮次向每个 rank 各收一票；
+# 所有人拿到同一份结果，否则超时，不建组。
+votes = rendezvous.all_gather(round_id, RANK, ep.roster, timeout=30)
+if len(votes) != WORLD_SIZE or len(set(votes)) != 1:
+    raise RuntimeError("各 rank 没有就训练名单达成一致")
+build_process_group(ep.members)
 ```
 
 冻结的一轮带着一个指纹，各 rank 的指纹相同就代表名单相同 —— 因为一轮只有在
-指纹恰好是它自己那份名单算出来的时候才会被交出去。
+指纹恰好是它自己那份名单算出来的时候才会被交出去。`epoch()` 只冻结本地视图，
+不做上述跨 rank 协商；两次冻结之间换人，得到的指纹就可能不同。
 
 ```python
 def watchdog():                        # 训练循环里查是没用的：卡住的 rank

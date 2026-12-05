@@ -36,23 +36,18 @@ def run_observer(argv: list[str]) -> None:
     with tinyray.join("observer", "churn") as me:
         me.ready()
         crowd = tinyray.pool("crowd")
-        crowd.wait(count=2, timeout=20)
-        print("MARK ready", flush=True)
-
+        owners = {h.state["name"]: h.identity for h in crowd.wait(count=2, timeout=20)}
         for label in ("leave", "kill"):
-            sys.stdin.readline()  # the driver tells the member to go
             t0 = time.monotonic()
-            deadline = t0 + lease * 4 + 5
-            before = len(crowd.all())
-            while len(crowd.all()) == before and time.monotonic() < deadline:
-                time.sleep(0.01)
+            print(f"MARK go-{label}", flush=True)
+            if not crowd.wait_departure(owners[label], timeout=lease * 4 + 5):
+                raise TimeoutError(f"{label} tenure {owners[label]} never left")
             took = time.monotonic() - t0
             print(f"[observer] {label}: noticed in {took * 1000:.0f} ms", flush=True)
             if label == "leave":
                 assert took < lease, f"a farewell should beat the {lease}s lease"
             else:
                 assert took > lease / 2, "a kill cannot be noticed before the lease"
-            print(f"MARK done-{label}", flush=True)
 
 
 def driver() -> int:
@@ -76,23 +71,16 @@ def driver() -> int:
         obs = subprocess.Popen(
             [sys.executable, __file__, "observer", str(lease_ms / 1000)],
             env=fleet.env,
-            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
         fleet.procs.append(("observer", obs))
         for line in obs.stdout:
             print(line.rstrip(), flush=True)
-            if line.startswith("MARK ready"):
-                members["leave"].stdin.write("\n")
-                members["leave"].stdin.flush()
-                obs.stdin.write("\n")
-                obs.stdin.flush()
-            elif line.startswith("MARK done-leave"):
-                members["kill"].stdin.write("\n")
-                members["kill"].stdin.flush()
-                obs.stdin.write("\n")
-                obs.stdin.flush()
+            if line.startswith("MARK go-"):
+                name = line.strip().removeprefix("MARK go-")
+                members[name].stdin.write("\n")
+                members[name].stdin.flush()
         return fleet.wait_all(timeout=60)
 
 

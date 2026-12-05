@@ -411,10 +411,11 @@ collective 要的不是「一份活人名单」，是**所有人手上是同一�
 me = tinyray.join("trainer", policy="collective", slot=RANK, size=WORLD_SIZE)
 
 ep = tinyray.pool("trainer").epoch()   # 等，直到人齐
-build_process_group(ep.members)        # 这时每个 rank 拿到的必然一样
+require_agreed_roster(round_id, RANK, ep.roster, WORLD_SIZE)  # 启动器的独立协商
+build_process_group(ep.members)
 ```
 
-注册中心只在 `size` 个座位坐满时才发名单，**指纹一样就是「大家看的是同一份」**。
+每个客户端独立冻结当前看到的完整名单；是否跨 rank 一致，要在建组前核对这一轮的指纹。
 这也就是 `collective` 那条「全员到齐」的意思 —— 不是「我活着」，是「人齐了」。
 
 ### 附带一个好处：有人没了你能知道。但用法极容易写错
@@ -533,8 +534,9 @@ me = tinyray.join("collector", policy="stateful", slot=k,
 
 有三处是故意这么做的，不是实现细节：
 
-- **有方法名单，所以 `hasattr(h, "assign")` 是准的。** 上一版的 handle
-  见什么都代理，`hasattr` 永远返回 `True`，方法名写错了要等到跑起来才炸。
+- **`hasattr(h, "assign")` 查池公布的方法名单，不探测单个成员。**
+  这样拼错未公布的方法名会在本地报错；滚动升级时，即使名字在名单里，
+  也不能据此断定选中的成员实现了它。
 - **1 MB 是「控制面不搬大数据」的提示线，不是闸门。** 光写在文档里没人看，
   所以超了要**出声**；但它不拦 —— 一次调用是点对点的，超了只是两端慢，
   不波及第三方。在阈值上硬失败，会把一个从 900 KB 长到 1.1 MB 的返回值
@@ -548,10 +550,10 @@ me = tinyray.join("collector", policy="stateful", slot=k,
 | 异常 | 送到了吗 | 你该干嘛 |
 |---|---|---|
 | `NotDelivered` | **确实没有** | 直接重试，不需要 request id |
-| `OutcomeUnknown` | **不知道** | 带同一个 request id 重试，或保证幂等 |
+| `OutcomeUnknown` | **不知道** | 先核对结果，除非操作幂等或业务按稳定 ID 去重 |
 | `Fenced` | 送到了，但那边换人了 | **重新查地址再试** |
 | `RemoteError` | 送到了，你的方法自己抛了 | **tinyray 绝不自动重试** |
-| `TypeError` | 送到了，但参数装不进签名 | 改你的调用，重试没有意义 |
+| `TypeError` | 参数拒绝时没跑；返回类型转换失败时已跑 | 区分输入和输出错误，不要据此重放副作用 |
 
 前两个都是 `Unreachable` 的子类，所以 `except Unreachable` 照旧能同时接住。
 

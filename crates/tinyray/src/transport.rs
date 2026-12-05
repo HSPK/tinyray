@@ -2,13 +2,14 @@ use crate::blob::{
     clear_inherited_rpc_blob_owners, decode, encode_with_blob_owners, BlobRef, RpcBlobOwners,
 };
 use crate::fds::{FdTable, RawFd};
+use crate::fork::{ProcessLocal, ProcessOwned};
 use crate::service::{CallContext, CancellationToken, Service, ServiceRequest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tinyray_proto::rpc::{
     RpcError, RpcOperation, RpcReply, RpcRequest, RpcRequestHeader, RpcStatus, MAX_RPC_BATCH,
@@ -34,6 +35,7 @@ mod server;
 use client::BlobReplyAck;
 pub use client::{Client, ClientRequestCancellation, ReceivedRawReply, ReceivedRpcReply, Target};
 pub use server::{Server, ServerConfig, ServerStats};
+pub(crate) use server::{ServerDrain, SERVING};
 
 const MAX_IDLE_CONNECTIONS: usize = 64;
 const MAX_ENDPOINT_POOLS: usize = 256;
@@ -66,9 +68,9 @@ const SERVER_SMALL_FRAME_BUDGET_BYTES: usize = 8 << 20;
 const GLOBAL_BULK_FRAME_BUDGET_BYTES: usize = 4 * MAX_RPC_FRAME_BYTES;
 const SERVER_BULK_FRAME_BUDGET_BYTES: usize = 2 * MAX_RPC_FRAME_BYTES;
 
-static SERVER_GLOBAL_CONNECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-static SERVER_GLOBAL_FRAMES: OnceLock<Arc<FrameBudgets>> = OnceLock::new();
-static SERVER_GLOBAL_BLOB_REPLIES: OnceLock<Arc<BlobReplyBudget>> = OnceLock::new();
+static SERVER_GLOBAL_CONNECTIONS: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
+static SERVER_GLOBAL_FRAMES: ProcessLocal<Arc<FrameBudgets>> = ProcessLocal::new();
+static SERVER_GLOBAL_BLOB_REPLIES: ProcessLocal<Arc<BlobReplyBudget>> = ProcessLocal::new();
 
 fn server_global_connections() -> Arc<Semaphore> {
     SERVER_GLOBAL_CONNECTIONS
@@ -100,9 +102,9 @@ fn server_global_blob_replies() -> Arc<BlobReplyBudget> {
 }
 
 pub fn reset_blob_reply_budgets_after_fork() {
-    if let Some(budget) = SERVER_GLOBAL_BLOB_REPLIES.get() {
-        *budget.state.lock().unwrap() = BlobReplyBudgetState::default();
-    }
+    // Install this process's fresh budget, without touching a mutex a
+    // vanished dispatch worker may have held.
+    server_global_blob_replies();
 }
 
 struct BlobReplyBudget {
@@ -175,12 +177,14 @@ struct BlobResponseLease {
 }
 
 struct RuntimeOwner {
+    pid: u32,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl RuntimeOwner {
     fn new(worker_threads: usize, name: &'static str) -> Result<Self, CallError> {
         Ok(Self {
+            pid: std::process::id(),
             runtime: Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(worker_threads.max(1))
@@ -206,6 +210,10 @@ impl Drop for RuntimeOwner {
         let Some(runtime) = self.runtime.take() else {
             return;
         };
+        if self.pid != std::process::id() {
+            std::mem::forget(runtime);
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             drop(std::thread::spawn(move || drop(runtime)));
         } else {
@@ -375,6 +383,8 @@ pub struct ClientStats {
     pub process_in_flight_limit: usize,
 }
 
+/// An owned RPC runtime. Create a fresh runtime in a fork child rather than
+/// using the parent's worker pool.
 #[derive(Clone)]
 pub struct RpcRuntime {
     owner: Arc<RuntimeOwner>,
@@ -388,7 +398,11 @@ impl RpcRuntime {
     }
 
     pub fn client(&self) -> Client {
-        Client::from_runtime(self.owner.clone())
+        Client::from_runtime(self.owner.clone(), None)
+    }
+
+    pub(crate) fn member_client(&self, identity: &str, seated: bool) -> Client {
+        Client::from_runtime(self.owner.clone(), Some((identity.to_owned(), seated)))
     }
 
     pub fn start_server(
@@ -396,6 +410,11 @@ impl RpcRuntime {
         config: ServerConfig,
         service: Arc<dyn Service>,
     ) -> Result<Server, CallError> {
+        if self.owner.pid != std::process::id() {
+            return Err(CallError::NotDelivered(
+                "the Rust RPC runtime was created before fork; create a new runtime".into(),
+            ));
+        }
         Server::start_inner(
             config,
             service,

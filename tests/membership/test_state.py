@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import msgspec
 import pytest
 import tinyray
 
@@ -64,10 +65,47 @@ def test_one_oversized_call_does_not_poison_the_member(registry):
         me.unready()
 
 
+@pytest.mark.parametrize("method", ["set_ready", "replace"])
+def test_state_budget_matches_the_registry_without_fencing_the_publisher(registry, method):
+    with tinyray.join("budget", "stateful", slot=0) as me:
+        # The registry counts compact UTF-8 bytes, not Python's ASCII escapes.
+        good = {"v": "é" * 8000}
+        me.replace(good).flush()
+        version = me._c.publish_versions()
+        # Python prints 1e-05, but serde_json prints 0.00001.
+        bad = {"v": [1e-5] * 2300}
+        with pytest.raises(ValueError, match="over the .* limit"):
+            getattr(me, method)(bad)
+        with pytest.raises(ValueError, match="over the .* limit"):
+            raw = msgspec.msgpack.encode(bad)
+            if method == "set_ready":
+                me._c.set_state(raw, True)
+            else:
+                me._c.set_state_only(raw)
+        me.flush()
+        assert me._c.publish_versions() == version
+        assert me.state == good and me.accepted and not me.is_ready
+        occupant = tinyray.pool(me.pool).slot(0)
+        assert occupant.identity == me.identity and occupant.state == good and not occupant.ready
+
+
 def _publish(member, method, state):
     if method in ("ready", "update"):
         return getattr(member, method)(**state)
     return getattr(member, method)(state)
+
+
+@pytest.mark.parametrize("method", ["ready", "update", "set_ready", "replace"])
+def test_published_state_does_not_share_nested_objects(registry, method):
+    with tinyray.join("private-state") as me:
+        original = {"config": {"rates": [1]}}
+        _publish(me, method, original).flush()
+        original["config"]["rates"].append(2)
+        me.state["config"]["rates"].append(3)
+        assert me.state == {"config": {"rates": [1]}}
+        me.update(tick=1).flush()
+        snap = tinyray.pool(me.pool).snapshot()
+        assert snap.get(me.identity).state == {"config": {"rates": [1]}, "tick": 1}
 
 
 @pytest.mark.parametrize("method", ["ready", "update", "set_ready", "replace"])

@@ -7,9 +7,12 @@ and had none. Repeating that would defeat the purpose.
 from __future__ import annotations
 
 import functools
+import gc
 import subprocess
 import sys
 import textwrap
+import weakref
+from dataclasses import dataclass
 
 import pytest
 import tinyray
@@ -91,6 +94,10 @@ def test_a_bad_payload_is_the_callers_fault_not_a_business_failure(typed):
 def test_checking_does_not_get_in_the_way_of_untyped_methods(typed):
     assert typed.untyped({"anything": [1, 2]}) == "{'anything': [1, 2]}"
     assert typed.add(2, 3) == 5
+
+
+def test_huge_finite_timeout_still_allows_delivery(typed):
+    assert typed.add.timeout(1e308)(2, 3) == 5
 
 
 def test_the_process_survives_a_rejected_call(typed):
@@ -411,3 +418,47 @@ def test_a_return_annotation_is_not_an_injected_parameter():
 
     args, kwargs = _serve._coerce(identity, {"args": ["7"]})
     assert identity(*args, **kwargs).identity == "p/7#1"
+
+
+def test_callable_handlers_follow_the_service_lifetime(registry):
+    @dataclass
+    class Increment:
+        offset: int
+
+        def __call__(self, value):
+            return self.offset + value
+
+    class Service:
+        def __init__(self):
+            self.step = Increment(1)
+            self.double = functools.partial(self._multiply, 2)
+
+        def _multiply(self, factor, value):
+            return factor * value
+
+    service = Service()
+    owner = weakref.ref(service)
+    with tinyray.join("callables", serves=service) as me:
+        me.ready().flush()
+        handle = tinyray.pool(me.pool).pick()
+        assert handle.step(2) == 3 and handle.double(3) == 6
+    del service
+    gc.collect()
+    assert owner() is None
+
+
+def test_handles_keep_identity_and_can_call_shadowed_methods(registry):
+    class Service:
+        def ready(self):
+            return "served"
+
+    with tinyray.join("shadow", serves=Service()) as me:
+        me.ready().flush()
+        handle = tinyray.pool(me.pool).pick()
+        keyed = {handle: "value"}
+        for field in ("pool", "id", "incarnation", "slot"):
+            with pytest.raises(AttributeError):
+                setattr(handle, field, None)
+        assert keyed[handle] == "value"
+        assert handle.ready is True
+        assert handle["ready"]() == "served"

@@ -15,7 +15,11 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{delta::SharedBeatAck, state::Registry};
+use crate::{
+    delta::SharedBeatAck,
+    state::{Registry, SyncState},
+};
+use tinyray_proto::sync::{SyncReply, SyncRequest};
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,12 +60,22 @@ impl Drop for ActiveConnection {
 /// The lease is renewed by `beat()` the moment the request lands -- only the
 /// reply waits. Holding the renewal too would let a member expire while it
 /// was parked, which is the opposite of the point.
-async fn hold(reg: &Registry, beat: &tinyray_proto::Beat) -> SharedBeatAck {
-    let mut ack = reg.beat_shared(beat);
+async fn hold(
+    reg: &Registry,
+    beat: &tinyray_proto::Beat,
+    mut sync: Option<&mut SyncState>,
+) -> SharedBeatAck {
+    let mut ack = reg.beat_sync(beat, std::time::Instant::now, sync.as_deref_mut());
     // Capped at half a lease: a member is renewed by the arrival of its beat,
     // so parking longer than that would starve its own lease.
     let budget = beat.hold_ms.min(reg.ttl.as_millis() as u64 / 2);
-    if budget == 0 || !ack.accepted || !ack.pools.is_empty() || beat.watch.is_empty() {
+    if budget == 0
+        || !ack.accepted
+        || beat.leaving
+        || !ack.pools.is_empty()
+        || beat.watch.is_empty()
+        || sync.as_ref().is_some_and(|s| s.page.is_some())
+    {
         return ack;
     }
     // Up to an eighth of the budget, keyed off the caller so it is stable for
@@ -74,8 +88,8 @@ async fn hold(reg: &Registry, beat: &tinyray_proto::Beat) -> SharedBeatAck {
         // between the look and the wait.
         reg.park(&beat.watch, &bell);
         let waiting = bell.notified();
-        let fresh = reg.deltas_shared_for(beat);
-        if !fresh.is_empty() {
+        let fresh = reg.deltas_sync(beat, sync.as_deref_mut());
+        if !fresh.is_empty() || sync.as_ref().is_some_and(|s| s.page.is_some()) {
             ack.pools = fresh;
             return ack;
         }
@@ -241,6 +255,7 @@ async fn serve_connection(
         .map_err(|e| format!("cannot enable TCP_NODELAY: {e}"))?;
     let (mut reader, mut writer) = stream.into_split();
     let mut first = true;
+    let mut sync = SyncState::default();
     loop {
         let Some(frame) = read_request_frame(&mut reader, &mut writer, first, idle_timeout).await?
         else {
@@ -272,14 +287,20 @@ async fn serve_connection(
 
         match header.operation.as_str() {
             OP_BEAT => {
-                let beat: tinyray_proto::Beat = match decode_request(&frame, &header) {
-                    Ok(beat) => beat,
+                let request: SyncRequest<tinyray_proto::Beat> = match decode_message(&frame) {
+                    Ok(request) => request,
                     Err(error) => {
-                        send_error(&mut writer, header.request_id, &error.code, error.message)
-                            .await?;
+                        send_error(
+                            &mut writer,
+                            header.request_id,
+                            "malformed_request",
+                            error.to_string(),
+                        )
+                        .await?;
                         return Ok(());
                     }
                 };
+                let beat = request.payload;
                 if !tinyray_proto::value_within_depth_limit(&beat.state) {
                     send_error(
                         &mut writer,
@@ -290,9 +311,23 @@ async fn serve_connection(
                     .await?;
                     return Ok(());
                 }
+                if !request.paged || beat.leaving {
+                    sync = SyncState::default();
+                }
                 let sent = tokio::select! {
-                    ack = hold(&reg, &beat) => {
-                        send(&mut writer, header.request_id, OP_BEAT_ACK, ack).await
+                    ack = hold(&reg, &beat, request.paged.then_some(&mut sync)) => {
+                        if request.paged {
+                            let reply = SyncReply {
+                                request_id: header.request_id, operation: OP_BEAT_ACK.into(),
+                                member_size: if ack.accepted { sync.member_size.take() } else { None },
+                                payload: ack, page: sync.page.take(),
+                            };
+                            tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write_frame(&mut writer, &reply, MAX_RESPONSE_FRAME_BYTES))
+                                .await.map_err(|_| "beat reply write deadline".to_string())?
+                                .map_err(|error| error.to_string())
+                        } else {
+                            send(&mut writer, header.request_id, OP_BEAT_ACK, ack).await
+                        }
                     }
                     event = peer_event(&mut reader) => {
                         match event.map_err(|e| format!("cannot monitor a parked peer: {e}"))? {
@@ -390,8 +425,13 @@ pub async fn serve_with_stats_and_idle(
     idle_timeout: Duration,
 ) {
     let admission = Arc::new(Semaphore::new(MAX_REGISTRY_CONNECTIONS));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let (stream, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            result = listener.accept() => result,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let (stream, _) = match accepted {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("tinyray registry accept failed: {error}");
@@ -407,8 +447,9 @@ pub async fn serve_with_stats_and_idle(
         stats.connections_active.fetch_add(1, Ordering::Relaxed);
         let reg = reg.clone();
         let stats = stats.clone();
-        tokio::spawn(async move {
-            let _active = ActiveConnection(stats.clone());
+        let active = ActiveConnection(stats.clone());
+        connections.spawn(async move {
+            let _active = active;
             if let Err(error) = serve_connection(stream, reg, stats, idle_timeout, permit).await {
                 eprintln!("tinyray registry connection failed: {error}");
             }
@@ -443,7 +484,10 @@ mod tests {
             })
             .collect();
         let mut context = Context::from_waker(Waker::noop());
-        let mut replies: Vec<_> = watchers.iter().map(|b| Box::pin(hold(&reg, b))).collect();
+        let mut replies: Vec<_> = watchers
+            .iter()
+            .map(|b| Box::pin(hold(&reg, b, None)))
+            .collect();
         for reply in &mut replies {
             assert!(matches!(reply.as_mut().poll(&mut context), Poll::Pending));
         }

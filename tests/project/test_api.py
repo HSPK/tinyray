@@ -64,7 +64,7 @@ def test_rust_workspace_keeps_core_membership_and_sdk_layers_separate():
 
 def test_rust_member_registration_waits_on_one_event_deadline():
     source = (ROOT / "crates/tinyray/src/member.rs").read_text()
-    assert "shared.wait_registered(timeout)" in source
+    assert "shared.wait_registered(remaining())" in source
     assert "left.min(Duration::from_millis(100))" not in source
 
 

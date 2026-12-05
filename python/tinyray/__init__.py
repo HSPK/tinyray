@@ -19,6 +19,8 @@ import time
 import warnings
 import weakref
 from contextlib import ExitStack as _ExitStack
+from contextlib import contextmanager as _contextmanager
+from copy import deepcopy as _deepcopy
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
@@ -50,6 +52,8 @@ from ._serve import MethodServer as _MethodServer
 from ._tinyray import BLOB_MAX_BYTES as MAX_BLOB_BYTES
 from ._tinyray import BLOB_MAX_MAPPED_BYTES_PER_MESSAGE as MAX_BLOB_MAPPED_BYTES_PER_MESSAGE
 from ._tinyray import BLOB_MAX_REFS_PER_MESSAGE as MAX_BLOB_REFS_PER_MESSAGE
+from ._tinyray import MAX_NAME as _MAX_NAME
+from ._tinyray import MAX_STATE
 from ._tinyray import WAIT_CLOSED as _WAIT_CLOSED
 from ._tinyray import WAIT_FENCED as _WAIT_FENCED
 from ._tinyray import WAIT_MISMATCH as _WAIT_MISMATCH
@@ -67,7 +71,7 @@ if _TYPE_CHECKING:
     # Only ever used in annotations, and `from __future__ import annotations`
     # keeps those as strings. Importing them for real would put `Callable` and
     # `Sequence` in `tinyray.*`, where they are not part of anything.
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 try:
     __version__ = _metadata.version("tinyray")
@@ -207,6 +211,8 @@ def _checked_pool_name(name: str) -> str:
             f"pool name {name!r} has to be printable ASCII: it is sent in every "
             f"native RPC envelope. Membership would work and calling would not."
         )
+    if len(name) > _MAX_NAME:
+        raise ValueError(f"pool name is {len(name)} bytes; the limit is {_MAX_NAME} bytes")
     return name
 
 
@@ -290,7 +296,7 @@ class Handle:
     def __init__(self, pool_name: str, raw: dict[str, Any], methods: tuple[str, ...] = ()):
         self._native: _NativeMember | None = None
         self._methods = methods
-        self.state: Any = raw.get("state") or {}
+        self.state: Any = raw.get("state", {})
         self._state = self.state
         self._overrides: dict[str, Any] | None = {
             "pool": pool_name,
@@ -330,33 +336,17 @@ class Handle:
     def pool(self) -> str:
         return self._read("pool")
 
-    @pool.setter
-    def pool(self, value: str) -> None:
-        self._write("pool", value)
-
     @property
     def id(self) -> int:
         return self._read("id")
-
-    @id.setter
-    def id(self, value: int) -> None:
-        self._write("id", value)
 
     @property
     def slot(self) -> int | None:
         return self._read("slot")
 
-    @slot.setter
-    def slot(self, value: int | None) -> None:
-        self._write("slot", value)
-
     @property
     def incarnation(self) -> int:
         return self._read("incarnation")
-
-    @incarnation.setter
-    def incarnation(self, value: int) -> None:
-        self._write("incarnation", value)
 
     @property
     def url(self) -> str | None:
@@ -383,18 +373,20 @@ class Handle:
     def __getattr__(self, name: str) -> Any:
         if name == "state":
             assert self._native is not None
-            state = self._native.materialize_state() or {}
+            state = self._native.materialize_state()
             self.state = state
             self._state = state
             return state
-        # Only names the pool actually serves. An earlier design proxied
-        # everything, which made hasattr() always true and turned a typo into a
-        # runtime failure much later.
         if name.startswith("_"):
             raise AttributeError(name)
+        return self[name]
+
+    def __getitem__(self, name: str) -> _rpc.BoundMethod:
+        """Look up an advertised RPC, including names shadowed by Handle fields."""
         if name not in self._methods:
             raise AttributeError(
-                f"{self.identity} serves {sorted(self._methods) or 'no methods'}, not {name!r}"
+                f"pool {self.pool!r} advertises {sorted(self._methods) or 'no methods'}, "
+                f"not {name!r}"
             )
         return _rpc.BoundMethod(self, name, _rpc.DEFAULT_TIMEOUT, self._send)
 
@@ -429,8 +421,8 @@ class Epoch:
     """A frozen roster.
 
     `all()` is live: two ranks calling it 50ms apart can get different lists,
-    build different process groups, and deadlock. A round needs everyone
-    holding the *same* list, which is what freezing gives.
+    build different process groups, and deadlock. Freezing pins this observer's
+    list. Ranks must agree on its fingerprint before building a group.
     """
 
     __slots__ = ("pool", "roster", "_c", "_view", "_materialized", "_handle_cls")
@@ -482,7 +474,7 @@ class Epoch:
         # Losing the registry does not invalidate a group that is still
         # running; it only costs fast detection. Killing the round here would
         # contradict "the registry can die without stopping training".
-        return self._c.epoch_valid(self.pool, self.roster)
+        return self._c is _client and self._c.epoch_valid(self.pool, self.roster)
 
     def __len__(self) -> int:
         return len(self._view) if self._view is not None else len(self.members)
@@ -510,6 +502,9 @@ class Epoch:
 
 class Snapshot:
     """One pool as it stood at a revision, unready members included.
+
+    Revisions are monotonic on this observer, even across registry restarts.
+    Pass one back to `changes(since=...)` on the same client and pool.
 
     `all()` answers "who can I use", so it leaves out anyone who has taken a
     seat and not yet said it is ready. That is the wrong question while a round
@@ -584,10 +579,10 @@ class Snapshot:
         incarnation still there" is a question about one moment, and asking the
         live pool twice can answer about two.
         """
-        if self._materialized is not None:
-            return next((h for h in self._materialized if h.identity == identity), None)
         if not isinstance(identity, str):
             return None
+        if self._materialized is not None:
+            return next((h for h in self._materialized if h.identity == identity), None)
         assert self._view is not None
         return self._view.get(identity, self._handle_cls._from_native)
 
@@ -606,26 +601,27 @@ class _LoopBell:
     the loop can select on costs no thread at all, and cancelling is free.
     """
 
-    __slots__ = ("_client", "_loop", "_r", "_w", "_waiters")
+    __slots__ = ("__weakref__", "_client", "_loop", "_reader", "_writer", "_waiters")
 
     def __init__(self, client: _Client, loop: asyncio.AbstractEventLoop):
         self._client = client
         self._loop = loop
-        self._r, self._w = os.pipe()
-        os.set_blocking(self._r, False)
+        r, w = os.pipe()
+        self._reader = os.fdopen(r, "rb", buffering=0)
+        self._writer = os.fdopen(w, "wb", buffering=0)
+        os.set_blocking(r, False)
         # Non-blocking on the write end too: the bell rings from the membership
         # thread, and a reader that has fallen behind must never stall it. A
         # byte already waiting says everything a second one would.
-        os.set_blocking(self._w, False)
+        os.set_blocking(w, False)
         self._waiters: list[asyncio.Future[None]] = []
-        client.add_wake_fd(self._w)
-        loop.add_reader(self._r, self._fire)
+        loop.add_reader(r, self._fire)
+        client.add_wake_fd(w)
+        _live_bells.add(self)
 
     def _fire(self) -> None:
-        try:
-            os.read(self._r, 4096)
-        except BlockingIOError:
-            pass
+        if not self._reader.closed:
+            self._reader.read(4096)
         waiters, self._waiters = self._waiters, []
         for f in waiters:
             if not f.done():
@@ -654,6 +650,8 @@ class _LoopBell:
         the task is suspended on, where nothing can turn it into an answer,
         and the timeout arrives as the ordinary answer it already was.
         """
+        if self._writer.closed:
+            return
         fut: asyncio.Future[None] = self._loop.create_future()
         self._waiters.append(fut)
         timer = self._loop.call_later(timeout, self._expire, fut)
@@ -672,40 +670,69 @@ class _LoopBell:
     def close(self) -> None:
         # Deregister before closing, or the bell would write a byte into
         # whatever the descriptor number gets reused for.
-        self._client.drop_wake_fd(self._w)
+        if self._writer.closed:
+            return
+        self._client.drop_wake_fd(self._writer.fileno())
+        self._writer.close()
+        if self._loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not self._loop:
+                try:
+                    self._loop.call_soon_threadsafe(self._finish_close)
+                    return
+                except RuntimeError:
+                    if not self._loop.is_closed():
+                        raise
+        self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._reader.closed:
+            return
         if not self._loop.is_closed():
-            # A rejoin can replace this bell before leave's wakeup is read.
             self._fire()
-            self._loop.remove_reader(self._r)
+            self._loop.remove_reader(self._reader.fileno())
         self._waiters.clear()
-        os.close(self._r)
-        os.close(self._w)
+        self._reader.close()
+
+    def abandon_after_fork(self) -> None:
+        # The child owns copies of the fds, but not the parent's selector or native locks.
+        self._reader.close()
+        self._writer.close()
 
 
 _bells: dict[int, tuple[weakref.ref[asyncio.AbstractEventLoop], _LoopBell]] = {}
+_live_bells: weakref.WeakSet[_LoopBell] = weakref.WeakSet()
 # Watchers that are still running, so leave() can end them rather than leave a
 # thread parked on a client that has gone.
 _live_watches: weakref.WeakSet[_Watching] = weakref.WeakSet()
 _live_native_waits: weakref.WeakSet[_NativeWait] = weakref.WeakSet()
 
 
-def _loop_bell(client: _Client) -> _LoopBell:
+def _check_wait_client(client: _Client) -> None:
     if client is not _client:
         raise RuntimeError(
             "cannot wait on a membership that has left; use the current Member or Pool"
         )
+
+
+def _loop_bell(client: _Client) -> _LoopBell:
     # Waiting for the weak reference to die never fired: a bell holds its own
     # loop, so the entry kept that loop alive. What actually happens is the
     # loop being closed, which asyncio.run() does every time. Left unclaimed,
     # every run that touched a watch kept its pipe: measured at 101 bells and
     # 210 descriptors after 101 of them, with the heartbeat writing into all
     # 101 dead pipes on every beat.
-    return _rpc.per_loop(
-        _bells,
-        lambda loop: _LoopBell(client, loop),
-        lambda bell: bell.close(),
-        reuse=lambda bell: bell._client is client,
-    )
+    with _membership_lock:
+        _check_wait_client(client)
+        return _rpc.per_loop(
+            _bells,
+            lambda loop: _LoopBell(client, loop),
+            lambda bell: bell.close(),
+            reuse=lambda bell: bell._client is client,
+        )
 
 
 def _left_ms(deadline: float | None) -> int | None:
@@ -755,7 +782,7 @@ class RegistryInfo:
     #: table rather than a per-feature flag: the registry says one number and
     #: the meaning of that number lives here, in the package that depends on
     #: it, so an old client never has to be taught about a future feature.
-    FEATURES = {"long_poll": 1, "publication_ordering": 2, "native_registry": 3}
+    FEATURES = {"long_poll": 1, "publication_ordering": 2, "native_registry": 3, "paged_rosters": 4}
 
     def __init__(self, protocol: int, version: str):
         self.protocol = protocol
@@ -775,11 +802,6 @@ class RegistryInfo:
         return f"<RegistryInfo {who} protocol={self.protocol}>"
 
 
-_NO_DIGEST = object()
-"""Stands for "we have no baseline", which `None` cannot: field_digest returns
-None for a pool the cache has never heard of, so None is an answer."""
-
-
 class _Watching:
     """The bookkeeping behind changes() and achanges().
 
@@ -794,15 +816,12 @@ class _Watching:
         "_seen",
         "_deadline",
         "_closed",
-        "_tick",
         "_fields",
         "_digest",
         "__weakref__",
     )
 
-    # `int | None` from field_digest, or `_NO_DIGEST` when there is no baseline
-    # to compare against; widened here so the sentinel is not a type error.
-    _digest: object
+    _digest: int | None
 
     def __init__(
         self,
@@ -815,26 +834,20 @@ class _Watching:
         self._c = pool._c
         self._deadline = None if timeout is None else time.monotonic() + timeout
         self._closed = False
-        self._tick = 0
         self._fields = None if fields is None else list(fields)
-        if self._fields is None:
-            self._digest = None
-        elif since is None:
-            # Read the digest before the revision, never after. Whichever way a
-            # change lands between the two reads, this order costs a duplicate
-            # snapshot instead of a lost one.
-            self._digest = self._c.field_digest(pool._name, self._fields)
-        else:
-            # `since` names a moment we have no digest for. Taking today's
-            # instead used to swallow every change in the gap -- measured: a
-            # field that moved between the caller's snapshot and this call
-            # yielded nothing for the full timeout, while the same watcher
-            # without fields= yielded it in 0ms. Not knowing has to mean
-            # yielding once, because a duplicate is recoverable and a miss is
-            # not.
-            self._digest = _NO_DIGEST
-        self._seen = pool.snapshot().revision if since is None else since
-        _live_watches.add(self)
+        # An explicit cursor has no historical digest: yield once if behind,
+        # then compare fields against the snapshot actually handed over.
+        self._digest = None
+        self._seen = since
+        if since is None:
+            _check_wait_client(self._c)
+            pool._settle()
+            initial = self._c.watch_view(pool._name, self._fields, None, baseline=True)
+            assert initial is not None
+            self._seen, self._digest, _ = initial
+        with _membership_lock:
+            _check_wait_client(self._c)
+            _live_watches.add(self)
 
     def close(self) -> None:
         """End the stream, including from another thread or task.
@@ -845,7 +858,9 @@ class _Watching:
         non-daemon thread iterating changes() kept the process alive for good,
         and leave() did not release it either.
         """
-        if not self._closed:
+        with _membership_lock:
+            if self._closed:
+                return
             self._closed = True
             _live_watches.discard(self)
             self._c.wake()
@@ -879,22 +894,16 @@ class _Watching:
         # Expiry also wins when the pool changes faster than it is consumed.
         if _left_ms(self._deadline) is None:
             return None, 0
-        self._tick = self._c.cache_revision()
         info = self._c.pool_info(self._pool._name)
         # The bell is semantic rather than per-heartbeat, but another watched
-        # pool or a lifecycle change can still ring it. The pool version is
+        # pool or a lifecycle change can still ring it. The local pool cursor is
         # therefore what decides whether this stream yields.
         if info is not None and info[0] != self._seen:
-            self._seen = info[0]
-            if self._fields is None:
-                return self._pool.snapshot(), 0
-            # Something moved, but maybe not anything this watcher named. Ask
-            # the cache directly: building the snapshot to find out would be
-            # the whole cost we are trying to avoid.
-            digest = self._c.field_digest(self._pool._name, self._fields)
-            if digest != self._digest:
-                self._digest = digest
-                return self._pool.snapshot(), 0
+            result = self._c.watch_view(self._pool._name, self._fields, self._digest)
+            if result is not None:
+                self._seen, self._digest, view = result
+                if view is not None:
+                    return Snapshot._from_native(self._pool._name, view, self._pool._handle_cls), 0
         ms = _left_ms(self._deadline)
         return (None, 0) if ms is None else (None, ms)
 
@@ -923,12 +932,15 @@ class Watch(_Watching):
 
     def __next__(self) -> Snapshot:
         while True:
+            if self._closed:
+                raise StopIteration
+            tick = self._c.cache_revision()
             snap, ms = self._step()
             if snap is not None:
                 return snap
             if ms == 0:
                 raise StopIteration
-            self._c.wait_revision(self._tick, ms)
+            self._c.wait_revision(tick, ms)
 
     def __enter__(self) -> Watch:
         return self
@@ -950,7 +962,12 @@ class AsyncWatch(_Watching):
             if self._closed:
                 raise StopAsyncIteration
             # Register before checking state: fencing can be the last wakeup.
-            bell = _loop_bell(self._c)
+            try:
+                bell = _loop_bell(self._c)
+            except RuntimeError:
+                if self._closed:
+                    raise StopAsyncIteration from None
+                raise
             snap, ms = self._step()
             if snap is not None:
                 return snap
@@ -978,11 +995,23 @@ def _timed_out(result: tuple[Any, ...]) -> tuple[Any, ...]:
     return (_WAIT_TIMEOUT, None, *result[2:])
 
 
-def _wait_native(
-    waiter: _NativeWait, deadline: float | None
-) -> tuple[int, _NativeSnapshot | None, int, int, int]:
-    _live_native_waits.add(waiter)
+@_contextmanager
+def _registered_native_wait(client: _Client, waiter: _NativeWait) -> Iterator[None]:
+    # leave() either snapshots this waiter or marks this client closed first.
+    with _membership_lock:
+        _check_wait_client(client)
+        _live_native_waits.add(waiter)
     try:
+        yield
+    finally:
+        with _membership_lock:
+            _live_native_waits.discard(waiter)
+
+
+def _wait_native(
+    client: _Client, waiter: _NativeWait, deadline: float | None
+) -> tuple[int, _NativeSnapshot | None, int, int, int]:
+    with _registered_native_wait(client, waiter):
         result = waiter.check(initial=True)
         if result[0] != _WAIT_PENDING:
             return result
@@ -990,16 +1019,13 @@ def _wait_native(
             return waiter.wait(None, initial=False)
         ms = _left_ms(deadline)
         return waiter.wait(0 if ms is None else ms, initial=False)
-    finally:
-        _live_native_waits.discard(waiter)
 
 
 async def _await_native(
     client: _Client, waiter: _NativeWait, deadline: float | None
 ) -> tuple[int, _NativeSnapshot | None, int, int, int]:
-    _live_native_waits.add(waiter)
-    initial = True
-    try:
+    with _registered_native_wait(client, waiter):
+        initial = True
         while True:
             # Register before checking: the cache can move, or fencing can be
             # the final wakeup, in the gap before the await.
@@ -1015,8 +1041,6 @@ async def _await_native(
                 return _timed_out(result)
             await bell.wait(ms / 1000)
             initial = False
-    finally:
-        _live_native_waits.discard(waiter)
 
 
 class Pool:
@@ -1043,6 +1067,7 @@ class Pool:
         """
         deadline = time.monotonic() + _FIRST_ANSWER_S
         while True:
+            _check_wait_client(self._c)
             rev = self._c.cache_revision()
             if self._c.pool_info(self._name) is not None:
                 return
@@ -1074,9 +1099,8 @@ class Pool:
         list and its fingerprint together.
         """
         self._settle()
-        view = self._c.snapshot_view(self._name, None, not include_unready)
-        if view is None:
-            return Snapshot(self._name, 0, [])
+        view = self._c.snapshot_view(self._name, None, not include_unready, empty_if_missing=True)
+        assert view is not None
         return Snapshot._from_native(self._name, view, self._handle_cls)
 
     def changes(
@@ -1125,13 +1149,13 @@ class Pool:
         quiet, a seat changing hands and a member merely dropping out of ready
         are three different things, and only the incarnation tells them apart.
 
-        None means the timeout ran out with the seat still held by the tenure
-        it started with, or still empty.
+        Pass a canonical identity from this pool or a slot number. None means
+        the timeout ran out with the original tenure still present or the seat empty.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         seat, was, capture = self._replacement_target(slot, identity, "wait_replacement")
         waiter = self._c.replacement_waiter(self._name, seat, was, capture)
-        result = _wait_native(waiter, deadline)
+        result = _wait_native(self._c, waiter, deadline)
         if result[0] == _WAIT_FENCED:
             _fenced_wait(self._name)
         if result[0] != _WAIT_READY or result[1] is None:
@@ -1224,6 +1248,7 @@ class Pool:
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         result = _wait_native(
+            self._c,
             self._c.departure_waiter(self._name, identity),
             deadline,
         )
@@ -1253,7 +1278,7 @@ class Pool:
             _native_threshold(count),
             None if not filt else _msgpack_encode(filt),
         )
-        result = _wait_native(waiter, deadline)
+        result = _wait_native(self._c, waiter, deadline)
         if result[0] == _WAIT_FENCED:
             _fenced_wait(self._name)
         if result[0] == _WAIT_READY and result[1] is not None:
@@ -1289,9 +1314,12 @@ class Pool:
         """
         deadline = time.monotonic() + timeout
         ms = _left_ms(deadline)
+        _check_wait_client(self._c)
         minimum = None if min is None else _native_threshold(min)
         result = self._c.wait_epoch(self._name, 0 if ms is None else ms, minimum)
         status, view, found, target, _mismatched, seen_pool, silence_ms = result
+        if status == _WAIT_CLOSED:
+            raise RuntimeError("cannot wait on a membership that has left")
         if status == _WAIT_FENCED:
             self._check_fenced()
         if status == _WAIT_STALE:
@@ -1311,10 +1339,9 @@ class Pool:
         if status == _WAIT_MISMATCH:
             raise TimeoutError(
                 f"waited {timeout}s to open a round of {self._name!r}: "
-                f"{found} member(s) ready, but the pool holds a seat whose "
-                f"occupant has not declared itself ready, so the fingerprint "
-                f"would not describe the list -- wait for it rather than "
-                f"freeze a round no other rank can be held to"
+                f"{found} member(s) ready, but the ready roster is not a valid round: "
+                f"an occupant has not declared itself ready, the fingerprint differs, "
+                f"or the collective does not have one occupant per rank"
             )
         raise TimeoutError(
             f"waited {timeout}s to open a round of {self._name!r}: {found} of {target} present"
@@ -1335,6 +1362,8 @@ class Pool:
         return self._c.count(self._name, None, True)
 
     def __repr__(self) -> str:
+        if self._c is not _client:
+            return f"<Pool {self._name} membership closed>"
         info = self._c.pool_info(self._name)
         return f"<Pool {self._name} members={len(self)} version={info[0] if info else None}>"
 
@@ -1381,11 +1410,24 @@ class Member:
         return _identity(self.pool, self.slot, self._ident, self.incarnation)
 
     def _mine(self) -> None:
+        self._check_process()
+        if self._left:
+            raise RuntimeError("cannot use a membership that has left; join again")
+
+    def _check_process(self) -> None:
         if os.getpid() != self._pid:
             raise RuntimeError(
                 "this Member belongs to another process; fork() left its "
                 "heartbeat behind. Call tinyray.join(...) again in the child."
             )
+
+    @_contextmanager
+    def _publishing(self) -> Iterator[None]:
+        self._check_process()
+        with self._lock:
+            if self._left:
+                raise RuntimeError("cannot publish on a membership that has left; join again")
+            yield
 
     def ready(self, **state: Any) -> Member:
         """Hang out a sign. Sends nothing now; the next heartbeat carries it.
@@ -1394,13 +1436,11 @@ class Member:
         whichever part of the process decides whether the member should be
         used. Anything that only reports progress wants `update()`.
         """
-        self._mine()
-        with self._lock:
+        with self._publishing():
             # Check before mutating: an over-budget call used to leave the blob
             # in place, so every later ready() failed too and one bad call
             # poisoned the member for good.
-            merged = {**self._state, **state}
-            raw = self._encode_state(merged)
+            raw, merged = self._encode_state({**self._state, **state})
             self._c.set_state(raw, True)
             self._state = merged
         return self
@@ -1414,10 +1454,8 @@ class Member:
         another component had just applied. Measured -- unready() then
         ready(step=1) put ready=True back in front of peers.
         """
-        self._mine()
-        with self._lock:
-            merged = {**self._state, **state}
-            raw = self._encode_state(merged)
+        with self._publishing():
+            raw, merged = self._encode_state({**self._state, **state})
             self._c.set_state_only(raw)
             self._state = merged
         return self
@@ -1425,29 +1463,17 @@ class Member:
     def replace(self, state: dict[str, Any] | None = None) -> Member:
         """`update()` but replacing the published state outright, so keys can
         be taken back. Readiness is left alone."""
-        self._mine()
-        with self._lock:
-            fresh = dict(state or {})
-            raw = self._encode_state(fresh)
+        with self._publishing():
+            raw, fresh = self._encode_state(dict(state or {}))
             self._c.set_state_only(raw)
             self._state = fresh
         return self
 
-    def _encode_state(self, state: dict[str, Any]) -> bytes:
-        raw = json.dumps(state, allow_nan=False)
-        # The registry would refuse this, but silently and in a background
-        # thread. Refusing here names the call that did it. The bound exists
-        # because state is copied to every subscriber: 6 MB became 120 MB
-        # across 20 of them.
-        if len(raw) > MAX_STATE:
-            raise ValueError(
-                f"state is {len(raw)} bytes, over the {MAX_STATE} limit; the "
-                f"registry copies it to every subscriber, so publish a "
-                f"reference and let peers fetch the payload themselves"
-            )
+    def _encode_state(self, state: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
         # Preserve the JSON-facing state semantics (string keys, tuples as
-        # arrays, finite numbers) while crossing the native boundary as bytes.
-        return _msgpack_encode(json.loads(raw))
+        # arrays, finite numbers); native code enforces the registry's budget.
+        snapshot = json.loads(json.dumps(state, allow_nan=False))
+        return _msgpack_encode(snapshot), snapshot
 
     def set_ready(self, state: dict[str, Any] | None = None) -> Member:
         """Replace the published state outright, rather than merging into it.
@@ -1457,10 +1483,8 @@ class Member:
         process. A weight switch wants the whole picture replaced at once, not
         layered over the last one.
         """
-        self._mine()
-        with self._lock:
-            fresh = dict(state or {})
-            raw = self._encode_state(fresh)
+        with self._publishing():
+            raw, fresh = self._encode_state(dict(state or {}))
             self._c.set_state(raw, True)
             self._state = fresh
         return self
@@ -1484,10 +1508,12 @@ class Member:
         mine, _ = self._c.publish_versions()
         deadline = time.monotonic() + timeout
         ms = _left_ms(deadline)
-        confirmed, accepted = self._c.wait_publication(mine, 0 if ms is None else ms)
-        if confirmed >= mine:
+        status = self._c.wait_publication(mine, 0 if ms is None else ms)
+        if status == _WAIT_READY:
             return self
-        if not accepted:
+        if status == _WAIT_CLOSED:
+            raise RuntimeError("membership has left before the registry confirmed the publication")
+        if status == _WAIT_FENCED:
             raise SeatTaken(f"{self.pool} seat {self.slot} was taken while publishing")
         raise TimeoutError(
             f"waited {timeout}s for the registry to take this state; "
@@ -1510,6 +1536,7 @@ class Member:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             rev = self._c.cache_revision()
+            _check_wait_client(self._c)
             if not self._c.accepted:
                 return True
             ms = _left_ms(deadline)
@@ -1538,9 +1565,8 @@ class Member:
     def unready(self) -> Member:
         """Withdraw the sign, keeping the published state. Pairs with ready()
         and set_ready(), and like them belongs to the readiness owner."""
-        self._mine()
-        with self._lock:
-            self._c.set_state(self._encode_state(self._state), False)
+        with self._publishing():
+            self._c.set_state(_msgpack_encode(self._state), False)
         return self
 
     @property
@@ -1561,7 +1587,7 @@ class Member:
 
     @property
     def state(self) -> dict[str, Any]:
-        return dict(self._state)
+        return _deepcopy(self._state)
 
     @property
     def accepted(self) -> bool:
@@ -1600,7 +1626,7 @@ class Member:
         | `in_flight` / `peak_in_flight` | concurrent calls now, and the most so far |
         | `busy_ms` | total time spent inside handlers |
         """
-        self._mine()
+        self._check_process()
         out = self._c.stats()
         if self._server is not None:
             out.update(self._server.counters.snapshot())
@@ -1635,12 +1661,40 @@ class Member:
         lines from four workers over five rounds, before the fix.
         """
         if os.getpid() == self._pid:
+            if self._server is not None:
+                self._server.prepare_exit()
             self.leave()
 
     def leave(self) -> None:
-        self._mine()
-        if not self._left:
+        global _client, _member, _left, _transitioning
+        self._check_process()
+        if self._server is not None:
+            self._server.check_can_close()
+        with self._lock, _membership_lock:
+            if self._left:
+                return
             self._left = True
+            owner = _client is self._c
+            if owner:
+                _transitioning = True
+                _rpc.clear_identity()
+                _client = None
+                _member = None
+                _left = True
+                native_waits = list(_live_native_waits)
+                for watch in list(_live_watches):
+                    watch._closed = True
+                _live_watches.clear()
+                bells = [bell for _, bell in _bells.values()]
+                _bells.clear()
+        with _ExitStack() as cleanup:
+            if owner:
+                cleanup.callback(_end_membership_transition)
+                cleanup.callback(_forget_fork_client)
+            if self._server is not None:
+                cleanup.callback(self._server.close)
+            cleanup.callback(self._c.leave)
+            self._c.wake()
             # join() handed this method to atexit, and atexit never forgets.
             # Left registered it pinned the member for the life of the
             # process, and through it the served object -- which is a model or
@@ -1650,21 +1704,11 @@ class Member:
             # A watcher blocked on a client that is about to go would wait out
             # its whole timeout, and a non-daemon thread iterating one kept the
             # process alive indefinitely.
-            for w in list(_live_watches):
-                w.close()
-            for native_wait in list(_live_native_waits):
-                native_wait.close()
-            global _client, _method_server, _left
-            if _client is self._c:
-                _client = None
-                _method_server = None
-                _left = True
-            try:
-                self._c.leave()
-                if self._server is not None:
-                    self._server.close()
-            except Exception:  # interpreter teardown: nothing useful left to do
-                pass
+            if owner:
+                for native_wait in native_waits:
+                    native_wait.close()
+                for bell in bells:
+                    bell.close()
 
     def __enter__(self) -> Member:
         return self
@@ -1686,10 +1730,6 @@ _FIRST_ANSWER_S = 2.0
 # the whole call -- this only decides how the budget is spent inside it.
 _FIRST_BEAT_S = 5.0
 
-# Matches MAX_STATE in the registry: a fact about where something is, not the
-# something. See tests/membership/test_state.py for the amplification measurement.
-MAX_STATE = 16 << 10
-
 # Default for join(timeout=): how long to keep trying to reach the registry.
 #
 # Ten seconds sat exactly on the coin flip. Measured against a 40% drop rate,
@@ -1704,9 +1744,41 @@ MAX_STATE = 16 << 10
 FIRST_BEAT_S = 30.0
 
 _client: _Client | None = None
-_method_server: _MethodServer | None = None
+# Unlike the public lookup client, keep this reachable from before the first
+# network operation through the last shutdown callback, including failed joins.
+_fork_client: _Client | None = None
+_member: Member | None = None
 _left = False
 _owner_pid = os.getpid()
+_membership_lock = threading.Lock()
+_transitioning = False
+
+
+def _forget_fork_client() -> None:
+    global _fork_client
+    _fork_client = None
+
+
+def _end_membership_transition() -> None:
+    global _transitioning
+    with _membership_lock:
+        _transitioning = False
+
+
+@_contextmanager
+def _joining() -> Iterator[None]:
+    global _transitioning
+    with _membership_lock:
+        if _client is not None or _transitioning:
+            raise RuntimeError(
+                "this process has already joined or is joining/leaving; one process is one member. "
+                "Call leave() first if you meant to re-join."
+            )
+        _transitioning = True
+    try:
+        yield
+    finally:
+        _end_membership_transition()
 
 
 def _after_fork() -> None:
@@ -1719,20 +1791,22 @@ def _after_fork() -> None:
     them: measured as a child that hangs forever at ordinary exit, in native
     code with no Python frame to show why, taking the parent's waitpid with it.
     """
-    global _client, _method_server, _left
+    global _client, _member, _left, _membership_lock, _transitioning
+    _membership_lock = threading.Lock()
+    _transitioning = False
     _close_blobs_after_fork()
-    if _client is not None:
-        _client.abandon()
-    if _method_server is not None:
-        _method_server.abandon()
+    if _fork_client is not None:
+        _fork_client.abandon()
+        _forget_fork_client()
     _client = None
-    _method_server = None
+    _member = None
     _left = False
-    # The inherited pipes belong to the parent's loops and its heartbeat is
-    # gone, so nothing will ever write to them again. Drop them without
-    # closing: the parent still owns the descriptors. reset_after_fork does
-    # the same for the transports, which had been left behind.
+    for bell in list(_live_bells):
+        bell.abandon_after_fork()
+    _live_bells.clear()
     _bells.clear()
+    for watch in list(_live_watches):
+        watch._closed = True
     _live_watches.clear()
     _live_native_waits.clear()
     _rpc.reset_after_fork()
@@ -1784,13 +1858,8 @@ def join(
     are batched between beats. Defaults to 50ms; zero opts out. The effective
     gap never exceeds a quarter of the lease, even for a larger requested gap.
     """
-    global _client, _method_server, _left, _owner_pid
-    _left = False
-    if _client is not None:
-        raise RuntimeError(
-            "this process has already joined; one process is one member. "
-            "Call leave() first if you meant to re-join."
-        )
+    global _client, _fork_client, _member, _left, _owner_pid
+    budget_ms = _rpc._timeout_ms(timeout, operation="join")
     if isinstance(coalesce_ms, bool) or not isinstance(coalesce_ms, int) or coalesce_ms < 0:
         raise ValueError("coalesce_ms must be a nonnegative integer")
     pool = _checked_pool_name(pool)
@@ -1832,7 +1901,7 @@ def join(
     endpoint = _endpoint(registry_url)
     # Transfer ownership only after every initialization step succeeds.
     # This also cleans up validation errors and warnings promoted to errors.
-    with _ExitStack() as cleanup:
+    with _joining(), _ExitStack() as cleanup:
         server = None
         methods: list[str] = []
         if serves is not None:
@@ -1859,23 +1928,25 @@ def join(
             exclusive=exclusive,
             coalesce_ms=min(coalesce_ms, (1 << 64) - 1),
         )
+        _fork_client = c
+        cleanup.callback(_forget_fork_client)
         cleanup.callback(c.leave)
         if server is not None:
             # A superseded process can keep listening; its heartbeat is what
             # tells the server it must stop answering as the old occupant.
-            server.still_ours = lambda: c.accepted
+            server.bind_membership(c)
         c.watch([pool])
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + budget_ms / 1000
         # Include the first exchange in the budget, but leave time to retry
         # a dropped request rather than spending the whole budget on it.
-        if not c.start(int(min(timeout, _FIRST_BEAT_S) * 1000)):
+        if not c.start(min(budget_ms, int(_FIRST_BEAT_S * 1000))):
             ms = _left_ms(deadline)
             if ms is not None:
-                c.wait_registered(ms)
+                c.wait_registered(min(ms, budget_ms))
             if not c.stats()["beats_ok"]:
                 raise Unreachable(
                     f"no answer from the registry at {endpoint} after "
-                    f"{timeout:g}s and {c.stats()['beats_failed']} attempts: "
+                    f"{budget_ms / 1000:g}s and {c.stats()['beats_failed']} attempts: "
                     f"{c.last_error()}. Pass join(timeout=) to wait longer."
                 )
         if not c.accepted:
@@ -1902,6 +1973,8 @@ def join(
                 )
             if "publication_ordering" in missing:
                 effects.append("delayed requests can roll back already-confirmed state")
+            if "paged_rosters" in missing:
+                effects.append("full roster synchronization is limited to one response frame")
             warnings.warn(
                 f"the registry at {endpoint} reports protocol {seen.protocol} "
                 f"({seen.version or 'version not reported'}) but tinyray "
@@ -1915,10 +1988,11 @@ def join(
         member = Member(c, pool, slot, incarnation, server, ident)
         # A normal exit releases the seat; SIGKILL still falls back to expiry.
         atexit.register(member._leave_at_exit)
-        _rpc.set_identity(member.identity)
-        _client = c
-        _method_server = server
+        _rpc.set_identity(member.identity, seated=slot is not None)
+        _member = member
         _owner_pid = os.getpid()
+        _left = False
+        _client = c
         cleanup.pop_all()
         return member
 
@@ -2059,7 +2133,7 @@ def _identity(pool: str, slot: int | None, ident: int, incarnation: int) -> str:
 
 def _seat_of(identity: str) -> int:
     """The seat number out of `pool/slot#tenure`."""
-    seat = identity.partition("/")[2].partition("#")[0]
+    _, seat, _ = _rpc._identity_parts(identity)
     if not seat.isdigit():
         raise ValueError(f"{identity!r} does not name a numbered seat")
     return int(seat)

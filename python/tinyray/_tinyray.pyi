@@ -3,6 +3,9 @@
 from collections.abc import Callable
 from typing import Any
 
+MAX_NAME: int
+MAX_STATE: int
+
 class NativeMember:
     @property
     def pool(self) -> str: ...
@@ -77,13 +80,13 @@ class Client:
         """Sends one beat and blocks on it. False means it did not land."""
 
     def watch(self, pools: list[str]) -> None:
-        """Raises once the subscription list is full."""
+        """Adds all subscriptions, or raises without changing the watch list."""
 
     def set_state(self, state_msgpack: bytes, ready: bool) -> bool:
-        """False when the pair was already exactly this, so nothing was nudged."""
+        """Validate the decoded state's compact JSON size; False if nothing changed."""
 
     def set_state_only(self, state_msgpack: bytes) -> bool:
-        """Publish state without touching readiness."""
+        """Validate the same state budget and publish without touching readiness."""
 
     def is_ready(self) -> bool: ...
     def field_digest(self, pool: str, fields: list[str]) -> int | None:
@@ -107,7 +110,11 @@ class Client:
 
     def set_url(self, url: str | None = ...) -> None: ...
     def snapshot_view(
-        self, pool: str, filter_msgpack: bytes | None = ..., require_ready: bool = ...
+        self,
+        pool: str,
+        filter_msgpack: bytes | None = ...,
+        require_ready: bool = ...,
+        empty_if_missing: bool = ...,
     ) -> NativeSnapshot | None:
         """An immutable Arc-backed view over the cached roster."""
 
@@ -151,10 +158,13 @@ class Client:
         """The occupant of a slot as a native member reference, or None."""
 
     def pool_info(self, pool: str) -> tuple[int, int, int | None, list[str]] | None:
-        """(version, roster, size, methods), or None if the pool is unseen."""
+        """(observer revision, roster, size, methods), or None if the pool is unseen."""
 
+    def watch_view(
+        self, pool: str, fields: list[str] | None, previous: int | None, *, baseline: bool = ...
+    ) -> tuple[int, int | None, NativeSnapshot | None] | None: ...
     def frozen(self, pool: str, require_ready: bool = ...) -> tuple[bytes, int, int, int] | None:
-        """(members MessagePack, their fingerprint, the pool's, the pool's version)."""
+        """(members MessagePack, their fingerprint, the pool's, the observer revision)."""
 
     def cache_revision(self) -> int:
         """Moves when cached membership or lifecycle state changes."""
@@ -163,7 +173,7 @@ class Client:
         """Block until the cache moves past `since`. No polling anywhere."""
 
     def wait_registered(self, timeout_ms: int) -> bool: ...
-    def wait_publication(self, wanted: int, timeout_ms: int) -> tuple[int, bool]: ...
+    def wait_publication(self, wanted: int, timeout_ms: int) -> int: ...
     def debug_beat_revision(self) -> int: ...
     def debug_wait_beat_revision(self, since: int, timeout_ms: int) -> int: ...
     def stats(self) -> dict[str, int]: ...
@@ -235,6 +245,7 @@ class RpcServer:
     def identity(self) -> str: ...
     def close(self) -> None: ...
     def abandon(self) -> None: ...
+    def withdraw_on_failure(self, member: Client) -> None: ...
     def stats(self) -> dict[str, int]: ...
 
 def rpc_call_sync(
@@ -247,6 +258,7 @@ def rpc_call_sync(
     method: str | None = None,
     batch_len: int | None = None,
     blob_owners: list[BlobRef] | tuple[BlobRef, ...] | None = None,
+    caller_seated: bool | None = None,
 ) -> RpcOutcome: ...
 def rpc_call_async(
     loop_: Any,
@@ -260,6 +272,7 @@ def rpc_call_async(
     method: str | None = None,
     batch_len: int | None = None,
     blob_owners: list[BlobRef] | tuple[BlobRef, ...] | None = None,
+    caller_seated: bool | None = None,
 ) -> RpcCallTicket: ...
 def rpc_reset_after_fork() -> None: ...
 def rpc_shutdown() -> None: ...

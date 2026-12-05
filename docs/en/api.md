@@ -47,7 +47,9 @@ be reached, `SeatTaken` if a later tenure holds the seat, and `PolicyError` if
 the pool's shape disagrees. **One process joins one pool.**
 
 If joining fails, its heartbeat and method server are closed before the error
-escapes, so the process can retry without leaving a service behind.
+escapes, so the process can retry without leaving a service behind. A `join()`
+while another thread is joining or leaving raises `RuntimeError` rather than
+starting a second member. `timeout` is in seconds and must be finite and nonnegative.
 
 ### policy
 
@@ -56,17 +58,25 @@ escapes, so the process can retry without leaving a service behind.
 | `churn` | No | Interchangeable workers coming and going |
 | `serving` | No | Interchangeable, but serving methods |
 | `stateful` | **Yes** | Shard holders; seats are not interchangeable |
-| `collective` | **Yes** | A group that has to be counted together (`size=` required) |
+| `collective` | **Yes** | A group that has to be counted together (declare a pool `size` for the default `epoch()`) |
 
 Seated policies need `slot=`, or read it from `TINYRAY_SLOT` / `RANK` /
 `SLURM_PROCID` / `OMPI_COMM_WORLD_RANK`; `size=` likewise comes from
 `TINYRAY_SIZE` / `WORLD_SIZE` and friends.
+Once a live pool declares a size, later members may omit it, but their slots
+must still be below that size. The next job can reshape an empty pool.
+
+After an unseated pool with no declared `size` has had neither members nor
+subscribers for one lease, the registry may forget its name and method list.
+The name can be reused. Declared sizes and the seat tenure records used to
+reject stale members are not discarded by this cleanup.
 
 ### The other parameters
 
 - **`serves=`** -- hand over an object; its public methods (not starting with
   `_`) become the interface, and their type hints are the schema. The address
-  is registered for you.
+  is registered for you. Discovery advertises one method list per pool, not
+  per member (see [`Handle`](#handle)).
 - **`exclusive=True`** -- refuse if the seat is taken, raising `SeatTaken`.
   This is what an election wants; the default is the opposite, because a
   restarting rank has to reclaim its seat while the dead one's lease still
@@ -207,11 +217,13 @@ spend a round trip calling them two changes. Readiness counts too, so a
 `flush()` waits for acknowledgment of the latest local publication, not just
 for another heartbeat. It raises `TimeoutError` if the registry cannot be
 reached, and `SeatTaken` if the seat was taken. Protection against later
-rollback requires `me.registry.supports("publication_ordering")`; older
-registries cannot enforce the sequence and produce an `OldRegistryWarning`.
+rollback requires `me.registry.supports("publication_ordering")`. A registry
+that speaks the current wire format but lacks this capability produces an
+`OldRegistryWarning`.
 
 !!! note "State has a hard cap"
-    16 KB, and over it is an error. It is not the same as the RPC size limit:
+    The registry's compact UTF-8 JSON encoding must fit in 16 KiB
+    (`tinyray.MAX_STATE` bytes). It is not the same as the RPC size limit:
     state is copied to **every subscriber**, measured at 6 MB reaching 20
     subscribers as 120 MB. This limit protects other people.
 
@@ -227,6 +239,7 @@ await me.await_fenced(timeout=None) -> bool
 
 Blocks until a later tenure takes the seat and returns `True`; returns `False`
 on timeout. Event-driven, never polling.
+Local `leave()` is not a takeover: it wakes waiters, and both forms raise `RuntimeError`.
 
 **It needs contact with the registry.** During a partition it waits forever --
 out of contact there is no way to know you were replaced. So it protects
@@ -240,7 +253,13 @@ with tinyray.join(...) as me: ...   # the same thing
 ```
 
 A normal exit calls it for you. The seat is freed at once, without waiting for
-the lease.
+the lease. `leave()` drains in-flight RPC handlers. Calling it from the
+member's own handler (including an async handler) raises `RuntimeError`
+without changing membership. Signal the owner to leave and return from the
+handler; do not wait there for shutdown to finish.
+When the owner runs on the service's asyncio loop, use
+`await asyncio.to_thread(me.leave)`. Synchronous `leave()` on that loop raises
+`RuntimeError` if a handler is active, so the loop remains free to finish it.
 
 ---
 
@@ -312,6 +331,9 @@ apool.achanges(since=None, timeout=None) -> AsyncWatch  # async iteration
 `changes()` blocks on an event and **never polls**. While the pool is still it
 does not return.
 Its timeout bounds the stream's lifetime, including while changes keep arriving.
+Use `since=snapshot.revision` to resume on the same client and pool, including
+after a registry restart. Revisions are local cursors, not registry versions;
+do not transfer one to another observer or pool.
 
 A stream ends in three ways, and **one of them raises**:
 
@@ -464,7 +486,8 @@ await apool.await_replacement(slot=None, identity=None, timeout=None)
 
 Blocks until the seat is taken over by **another tenure** and returns the
 successor's `Handle`; returns `None` on timeout. Pass exactly one of `slot=`
-or `identity=`.
+or `identity=`. Use the previous holder's exact identity from this pool;
+an identity from another pool raises `ValueError`.
 
 `Member.wait_fenced()` is the same question from the inside, for the process
 that has to let go; this is the outside view, for whoever was talking to it.
@@ -481,8 +504,14 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 Waits for everyone (the pool's `size` by default, or `min=`) and then freezes.
 **A round is handed out only when the fingerprint is the one computed from
 that very list** -- so matching fingerprints across ranks mean matching lists.
-It raises `Stale` if the registry cannot be reached: better no round than a
-round nobody can trust.
+It does not compare the ranks' fingerprints; your rendezvous must do that
+before group construction. It raises `Stale` once the last contact is older
+than the registry lease; an established round is not invalidated by that alone.
+
+A `collective` member's ID must equal its slot. The default `epoch()` needs
+exactly one occupant for every rank from 0 to `size-1`. An explicit `min=`
+allows a noncontiguous subset, but not missing slot fields, duplicate ranks,
+or ranks outside the declared world.
 
 Once this process is superseded, existing epochs report `valid=False` and
 opening another raises `Fenced`, even if the cached roster never changed.
@@ -496,7 +525,7 @@ One pool as it stood at a revision, **unready members included**.
 
 | Member | What it is |
 |---|---|
-| `revision` | Monotonic. Pass it to `changes(since=)` to carry on |
+| `revision` | Monotonic for this observer and pool across registry restarts. Pass it to that pool's `changes(since=)` to carry on |
 | `members` | Everyone holding a seat |
 | `ready()` | The ones that are ready |
 | `slot(k)` | Who holds seat k, or `None` |
@@ -517,7 +546,25 @@ twice may reach two.
 
 ## `Handle`
 
-A reference to one member. Attribute access proxies to its methods.
+Use `h["ready"]()` to call an advertised method shadowed by a field;
+`h.ready` still reads readiness. `pool`, `id`, `slot`, and `incarnation` are
+read-only, so a handle can safely be used as a dictionary key.
+
+A reference to one member. RPC attributes proxy names from the pool's advertised
+method list.
+
+!!! warning "Method discovery is pool-wide"
+    While the pool stays populated, the registry keeps the first nonempty method
+    list advertised. Later members may serve different methods or none at all;
+    joining neither replaces nor merges the list. `hasattr(h, "assign")` checks
+    that shared list, not the target: it can be true even if this member cannot
+    serve `assign`, or false for a method that only a newer member implements.
+
+    For a rolling upgrade, keep the advertised interface compatible across
+    serving members. To select a capability behind a shared method, publish it
+    in member state (e.g. `me.ready(api_version=2)`) and filter with
+    `pool.pick(api_version=2)`. This does not add method names to handles;
+    use separate versioned pools for incompatible interfaces.
 
 | Attribute | What it is |
 |---|---|
@@ -528,8 +575,9 @@ A reference to one member. Attribute access proxies to its methods.
 Handles returned by Pool/Snapshot/Epoch retain a native `Arc<Member>`
 reference. Constructing thousands of Handles does not copy state; pool,
 identity, slot, incarnation, URL, readiness, identity/label, and method
-proxying read the native reference directly. The first `state` access creates
-one isolated Python dictionary and installs it in a real slot. Handles from
+proxying read the native reference directly. The first `state` access decodes
+the published value. Python members publish objects, but values published by
+Rust, including `false`, `0`, empty arrays and `null`, retain their types. Handles from
 one roster share a single batch decode; later reads avoid both a property and
 a native call. Mutating the value cannot affect another Handle, the cache, or
 a frozen snapshot. The manual
@@ -669,9 +717,6 @@ parameter of the same name on the far side.
 `AsyncHandle` is its async twin: produced by `apool()`, its methods return
 awaitables, and it is otherwise identical.
 
-`hasattr(h, "assign")` is **accurate** -- a handle only proxies method names
-the pool really offers.
-
 ---
 
 ## `Epoch`
@@ -722,7 +767,7 @@ one MessagePack map:
 ```text
 request  = {request_id: 7, operation: "health", payload: nil}
 response = {request_id: 7, operation: "health_ack",
-            payload: {status: "ok", version: "0.18.0", protocol: 3}}
+            payload: {status: "ok", version: "0.19.0", protocol: 4}}
 ```
 
 This is not an HTTP endpoint and there is no curl compatibility listener.
@@ -733,26 +778,24 @@ This is not an HTTP endpoint and there is no curl compatibility listener.
 | 1 | Understands `hold_ms`: park the answer while there is nothing to say, and return the moment a watched pool moves |
 | 2 | Understands `publication`: older payloads cannot undo newer state, readiness or URL |
 | 3 | Uses the native length-prefixed MessagePack registry transport |
+| 4 | Supports `paged_rosters`: full rosters can be synchronized across multiple beats |
 
 0.18 is a hard cutover for both transports: neither the registry nor method
 RPC listens for HTTP/JSON, and clients do not fall back to the old wire.
 
-!!! warning "Missing features affect performance or consistency"
-    An old registry answers a long-poll request **quickly and correctly**, it
-    just does not park it -- so "parked and nothing happened" and "does not
-    park at all" look identical from the client, and no property can be probed
-    to tell them apart.
+!!! warning "Wire compatibility comes before capability checks"
+    A 0.18 client cannot join an HTTP-only registry such as 0.6.1. Upgrade
+    the registry and clients together; suppressing a warning does not make
+    their transports compatible.
 
-    Measured against a 0.6.1 registry: **14.5** requests a second against
-    **0.12** for the current one, and discovery latency falling back from one
-    round trip to one heartbeat interval. Everything goes on working and
-    nothing raises.
+    Only after a native registry answers can `join()` emit `OldRegistryWarning`
+    for missing capabilities. Without long polling, discovery updates wait
+    for the next heartbeat; without publication ordering, delayed updates can
+    overwrite newer state. To silence this capability warning:
 
-So `join()` emits an `OldRegistryWarning` in that case. Silence it as usual:
-
-```python
-warnings.filterwarnings("ignore", category=tinyray.OldRegistryWarning)
-```
+    ```python
+    warnings.filterwarnings("ignore", category=tinyray.OldRegistryWarning)
+    ```
 
 ---
 
@@ -770,6 +813,12 @@ def pull_job(self, ctx: tinyray.CallContext) -> dict:
     ctx.request_id  # what the caller named this attempt
 ```
 
+`ctx.pool` keeps the full name (e.g. `jobs/blue`). The RPC envelope's optional
+`caller_seated` flag distinguishes a seat from a member ID without changing
+the identity string or the request ID. With an older sender or a caller that
+sends only a string, those two numeric keys are indistinguishable: Python
+retains the old interpretation as a seat. Older receivers ignore the flag.
+
 Context can be a regular, positional-only or keyword-only parameter. The
 other parameters retain Python's binding rules, including `*args`, `**kwargs`,
 defaults and rejection of duplicate arguments.
@@ -783,8 +832,8 @@ the same attempt. If the caller identity is long, TinyRay keeps a readable
 prefix, adds the identity SHA-256 and exact sequence, and remains within 200
 bytes. Explicit `request_id()` values retain their existing length validation.
 
-To make **a retry share one name** (which idempotence needs), wrap the whole
-retry loop:
+To give retries one name for application-level reconciliation or deduplication,
+wrap the whole retry loop:
 
 ```python
 with tinyray.request_id(f"commit-{batch}"):
@@ -950,7 +999,7 @@ fallback. Ordinary `bytes` encoding and transport are unchanged.
 TinyrayError
 ├── Unreachable          no answer came back
 │   ├── NotDelivered     definitely not delivered -- it did not run, retry it
-│   └── OutcomeUnknown   it may have run -- retry with a request id, or be idempotent
+│   └── OutcomeUnknown   it may have run -- reconcile before replay
 ├── Fenced               delivered, but that seat changed hands
 ├── RemoteError          delivered, and the method raised (.type/.message/.traceback)
 ├── BatchError           an item failed; exposes its index, earlier results, and cause
@@ -958,22 +1007,21 @@ TinyrayError
 └── SeatTaken            the seat is held (exclusive) or was taken by a later tenure
 
 NotFound(LookupError)    nobody matched
-TypeError                the arguments do not fit the callee's signature -- it did not
-                         run, and the caller got it wrong
+TypeError                invalid arguments before execution, or a .returns(T) mismatch
+                         after successful execution
 PolicyError(ValueError)  the policy, seat and size do not add up
 OversizeWarning(UserWarning)     past the 1 MB advisory line (advisory only; it is sent)
 OldRegistryWarning(UserWarning)  the registry is older than this package
 ```
 
 **Only `NotDelivered` may be retried blindly.** `OutcomeUnknown` means the far
-side may already have done it -- the one case that needs a request id. tinyray
-never retries `RemoteError` for you; only you know whether it can be redone.
+side may already have done it. A stable request ID helps only if the application
+uses it to reconcile or deduplicate. tinyray never retries `RemoteError` for
+you; only you know whether it can be redone.
 
-Which class you get depends on **whether the callee read the request whole**,
-not on the status code it returned. Every path where it gives up before
-finishing the read -- an unparsable content-length, a body that stops halfway,
-the concurrency limit -- had not called the method yet, so all of them are
-`NotDelivered`.
+`NotDelivered` needs evidence that the method could not have run, such as a
+failed connect, a confirmed incomplete request write, or an explicit refusal
+before dispatch. A timeout alone does not provide that evidence.
 
 Arguments that do not fit the signature (too many positional, a required one
 missing, an unknown keyword, the same parameter twice, a type mismatch) did
@@ -1041,6 +1089,12 @@ Requests are capped at 512 KiB and replies at 64 MiB, with the declared length
 checked before allocating the body. Every reply echoes `request_id`. Health
 also reports cumulative accepts, active connections, and received frames for
 benchmarks and diagnosis.
+
+When both the client and the registry support paging, a full roster can span
+several beats on the same connection. The registry pins one roster version;
+the client exposes it only after the last page and discards a partial snapshot
+on disconnect. Upgrading only one peer leaves the single-frame limit in place.
+Paging bounds frame size, not the memory needed to store the complete roster.
 
 | operation | reply | What it is for |
 |---|---|---|

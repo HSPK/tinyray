@@ -186,7 +186,7 @@ fn replacement_waiters_capture_the_current_tenure_without_python_snapshotting() 
         .unwrap()
         .insert("workers".into(), cache);
 
-    let waiter = CacheWaiter::replacement(shared.clone(), "workers".into(), 0, None, true);
+    let waiter = CacheWaiter::replacement(shared.clone(), "workers".into(), 0, None, true).unwrap();
     assert_eq!(waiter.check(true).status, WaitStatus::Pending);
 
     let second = member(0, Some(0), 2, true, 1);

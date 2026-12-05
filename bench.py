@@ -28,7 +28,8 @@ import json
 import math
 import os
 import platform
-import socket
+import re
+import select
 import statistics
 import subprocess
 import sys
@@ -47,11 +48,13 @@ import msgspec
 import tinyray
 from tinyray import _msgpack
 
+from tests.support.registry import RegistryProc
 from tests.support.registry_wire import beat as registry_beat
 from tests.support.registry_wire import debug_pools as registry_debug_pools
 from tests.support.registry_wire import health as registry_health
 
 TTL_MS = 2000
+PEER_REPLY_TIMEOUT = 20.0
 FORMAT_VERSION = 2
 COALESCE_MS: int | None = None
 _registries: list[Registry] = []
@@ -64,53 +67,18 @@ class UnsupportedScenario(Exception):
 # --------------------------------------------------------------------------
 # harness
 # --------------------------------------------------------------------------
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def registry_binary() -> str:
-    """The `tinyray` next to the interpreter running this."""
-    return str(Path(sys.executable).parent / "tinyray")
-
-
-class Registry:
+class Registry(RegistryProc):
     def __init__(self, ttl_ms: int = TTL_MS) -> None:
-        self.port = free_port()
-        self.endpoint = f"127.0.0.1:{self.port}"
-        self.ttl_ms = ttl_ms
-        self.proc: subprocess.Popen | None = None
+        super().__init__(ttl_ms)
         self.members = ExitStack()
         self.previous_endpoint: str | None = None
 
     def __enter__(self) -> Registry:
-        self.proc = subprocess.Popen(
-            [registry_binary(), "--listen", self.endpoint, "--ttl-ms", str(self.ttl_ms)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            try:
-                if registry_health(self.endpoint, timeout=0.5)["status"] == "ok":
-                    self.previous_endpoint = os.environ.get("TINYRAY_REGISTRY")
-                    os.environ["TINYRAY_REGISTRY"] = self.endpoint
-                    _registries.append(self)
-                    return self
-            except (ConnectionError, EOFError, OSError, RuntimeError, TimeoutError):
-                time.sleep(0.02)
-        self.stop()
-        raise RuntimeError("registry did not come up")
-
-    def stop(self) -> None:
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
+        self.start()
+        self.previous_endpoint = os.environ.get("TINYRAY_REGISTRY")
+        os.environ["TINYRAY_REGISTRY"] = self.endpoint
+        _registries.append(self)
+        return self
 
     def __exit__(self, *exc: object) -> None:
         try:
@@ -160,6 +128,26 @@ def settle(member: Any) -> None:
         flush()
         return
     time.sleep(TTL_MS / 1000 / 2)
+
+
+def expect_peer_line(peer: subprocess.Popen, pattern: bytes) -> None:
+    if peer.stdout is None:
+        raise RuntimeError("benchmark peer output pipe is missing")
+    fd = peer.stdout.fileno()
+    deadline = time.monotonic() + PEER_REPLY_TIMEOUT
+    line = bytearray()
+    # Each request gets one line. A partial line must not turn select's
+    # readability notification into an unbounded readline().
+    while len(line) < 4096 and b"\n" not in line:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise TimeoutError(f"benchmark peer timed out waiting for {pattern!r}")
+        chunk = os.read(fd, 4096 - len(line))
+        if not chunk:
+            break
+        line.extend(chunk)
+    if not line.endswith(b"\n") or re.fullmatch(pattern, line[:-1]) is None:
+        raise RuntimeError(f"expected benchmark peer reply {pattern!r}, got {bytes(line[:256])!r}")
 
 
 def percentiles(samples: list[float]) -> dict[str, float]:
@@ -233,38 +221,32 @@ def bench_rpc_latency() -> dict[str, Any]:
     """One caller, one callee, a method that does nothing. The floor."""
     with Registry():
         me = serving_member()
-        try:
-            me.ready()
-            settle(me)
-            handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
-            for _ in range(200):  # warm the connection and the shape cache
-                handle.ping()
-            samples = []
-            for _ in range(2000):
-                t0 = time.perf_counter()
-                handle.ping()
-                samples.append(time.perf_counter() - t0)
-            return percentiles(samples) | {"calls": len(samples), "topology": "same_process"}
-        finally:
-            leave_members()
+        me.ready()
+        settle(me)
+        handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
+        for _ in range(200):  # warm the connection and the shape cache
+            handle.ping()
+        samples = []
+        for _ in range(2000):
+            t0 = time.perf_counter()
+            handle.ping()
+            samples.append(time.perf_counter() - t0)
+        return percentiles(samples) | {"calls": len(samples), "topology": "same_process"}
 
 
 def bench_rpc_throughput() -> dict[str, Any]:
     """Eight threads with caller and callee sharing the same interpreter."""
     with Registry():
         me = serving_member()
-        try:
-            me.ready()
-            settle(me)
-            handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
-            handle.ping()
-            return {
-                "threads": 8,
-                "calls_per_s": rpc_rate(handle),
-                "topology": "same_process",
-            }
-        finally:
-            leave_members()
+        me.ready()
+        settle(me)
+        handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
+        handle.ping()
+        return {
+            "threads": 8,
+            "calls_per_s": rpc_rate(handle),
+            "topology": "same_process",
+        }
 
 
 def rpc_rate(handle: Any, threads: int = 8, duration: float = 5.0) -> int:
@@ -334,21 +316,20 @@ def bench_rpc_payload() -> dict[str, Any]:
     """64 KiB out and 64 KiB back, to separate the framing from the copying."""
     with Registry():
         me = serving_member()
-        try:
-            me.ready()
-            settle(me)
-            handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
-            blob = "x" * (64 << 10)
-            for _ in range(20):
-                handle.echo(blob)
-            samples = []
-            for _ in range(300):
-                t0 = time.perf_counter()
-                handle.echo(blob)
-                samples.append(time.perf_counter() - t0)
-            return percentiles(samples) | {"bytes": len(blob), "topology": "same_process"}
-        finally:
-            leave_members()
+        me.ready()
+        settle(me)
+        handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
+        blob = "x" * (64 << 10)
+        for _ in range(20):
+            handle.echo(blob)
+        samples = []
+        for _ in range(300):
+            t0 = time.perf_counter()
+            reply = handle.echo(blob)
+            samples.append(time.perf_counter() - t0)
+            if reply != blob:
+                raise RuntimeError("64 KiB echo did not return the original payload")
+        return percentiles(samples) | {"bytes": len(blob), "topology": "same_process"}
 
 
 def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
@@ -376,8 +357,7 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
             )
             if peer.stdout is None or peer.stdin is None:
                 raise RuntimeError("benchmark peer pipes are missing")
-            if peer.stdout.readline().strip() != "UP":
-                raise RuntimeError("benchmark peer did not start")
+            expect_peer_line(peer, b"UP")
 
             me = joined("watch", "churn")
             me.ready()
@@ -390,7 +370,7 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
                 t0 = time.perf_counter()
                 peer.stdin.write("go\n")
                 peer.stdin.flush()
-                peer.stdout.readline()
+                expect_peer_line(peer, b"SENT")
                 deadline = time.monotonic() + 20
                 while time.monotonic() < deadline:
                     got = pool.all()
@@ -413,38 +393,34 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
                 except subprocess.TimeoutExpired:
                     peer.kill()
                     peer.wait(timeout=5)
-            leave_members()
 
 
 def bench_idle_beat_rate() -> dict[str, Any]:
     """Requests a quiet member costs the registry per second."""
     with Registry():
-        try:
-            me = joined("quiet", "churn")
-            me.ready()
-            tinyray.pool("quiet")
-            time.sleep(1.0)
-            before = me.stats()
-            before_transport = me._c.debug_registry_transport()
-            t0 = time.perf_counter()
-            time.sleep(6.0)
-            after = me.stats()
-            after_transport = me._c.debug_registry_transport()
-            elapsed = time.perf_counter() - t0
-            sent = (after.get("beats_ok", 0) - before.get("beats_ok", 0)) + (
-                after.get("beats_failed", 0) - before.get("beats_failed", 0)
-            )
-            return {
-                "beats_per_s": round(sent / elapsed, 2),
-                "interval_ms": before.get("interval_ms"),
-                "connections_opened": (
-                    after_transport["connections"] - before_transport["connections"]
-                ),
-                "connections_total": after_transport["connections"],
-                "reuses": after_transport["reuses"] - before_transport["reuses"],
-            }
-        finally:
-            leave_members()
+        me = joined("quiet", "churn")
+        me.ready()
+        tinyray.pool("quiet")
+        time.sleep(1.0)
+        before = me.stats()
+        before_transport = me._c.debug_registry_transport()
+        t0 = time.perf_counter()
+        time.sleep(6.0)
+        after = me.stats()
+        after_transport = me._c.debug_registry_transport()
+        elapsed = time.perf_counter() - t0
+        sent = (after.get("beats_ok", 0) - before.get("beats_ok", 0)) + (
+            after.get("beats_failed", 0) - before.get("beats_failed", 0)
+        )
+        return {
+            "beats_per_s": round(sent / elapsed, 2),
+            "interval_ms": before.get("interval_ms"),
+            "connections_opened": (
+                after_transport["connections"] - before_transport["connections"]
+            ),
+            "connections_total": after_transport["connections"],
+            "reuses": after_transport["reuses"] - before_transport["reuses"],
+        }
 
 
 def bench_idle_waiters() -> dict[str, Any]:
@@ -475,8 +451,17 @@ def bench_idle_waiters() -> dict[str, Any]:
             try:
                 tasks = [asyncio.create_task(anext(watch)) for watch in watches]
                 bell = tinyray._loop_bell(me._c)
+                deadline = time.monotonic() + 5
                 while len(bell._waiters) < count:
-                    await asyncio.sleep(0)
+                    for task in tasks:
+                        if task.done():
+                            task.result()
+                            raise RuntimeError("idle watch ended before registration")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"only {len(bell._waiters)}/{count} idle watches registered"
+                        )
+                    await asyncio.sleep(0.001)
                 calls = 0
                 before_wakeups = me.stats()["watch_wakeups"]
                 before_beats = me.stats()["beats_ok"]
@@ -505,14 +490,12 @@ def bench_idle_waiters() -> dict[str, Any]:
             finally:
                 for watch in watches:
                     watch.close()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 tinyray._Watching._step = original
 
-        try:
-            return asyncio.run(measure())
-        finally:
-            leave_members()
+        return asyncio.run(measure())
 
 
 def bench_join() -> dict[str, Any]:
@@ -731,7 +714,7 @@ def bench_lookup_scaling() -> dict[str, Any]:
     out: dict[str, Any] = {}
     for size in (100, 1000, 5000):
         with Registry() as reg, Crowd(reg.endpoint, size):
-            try:
+            with reg.members:
                 me = joined("watch", "churn")
                 me.ready()
                 pool = tinyray.pool("load")
@@ -792,9 +775,15 @@ def bench_lookup_scaling() -> dict[str, Any]:
                 else:
                     row["epoch_ms"] = None
                 out[str(size)] = row
-            finally:
-                leave_members()
     return out
+
+
+def filtered_wakeups(watch: Any, expected_role: str) -> int:
+    """Count unsolicited snapshots, stopping only on the publication we sent."""
+    for extra, snap in enumerate(watch):
+        if any(h.state.get("role") == expected_role for h in snap):
+            return extra
+    raise RuntimeError(f"filtered watch ended without reporting {expected_role!r}")
 
 
 def bench_watch_wakeup() -> dict[str, Any]:
@@ -814,12 +803,10 @@ def bench_watch_wakeup() -> dict[str, Any]:
                 f"m = tinyray.join('news', 'churn'{coalesce_source()})\n"
                 "m.ready(role='a', n=0)\n"
                 "print('UP', flush=True)\n"
-                "n = 0\n"
                 "for line in sys.stdin:\n"
-                "    key, _, _ = line.strip().partition(' ')\n"
-                "    n += 1\n"
+                "    key, value = line.split()\n"
                 "    upd = getattr(m, 'update', None) or m.ready\n"
-                "    upd(**({'role': f'r{n}'} if key == 'role' else {'n': n}))\n"
+                "    upd(**{key: int(value) if key == 'n' else value})\n"
                 "    print('SENT', flush=True)\n"
             )
             peer = subprocess.Popen(
@@ -830,8 +817,7 @@ def bench_watch_wakeup() -> dict[str, Any]:
             )
             if peer.stdout is None or peer.stdin is None:
                 raise RuntimeError("benchmark peer pipes are missing")
-            if peer.stdout.readline().strip() != "UP":
-                raise RuntimeError("benchmark peer did not start")
+            expect_peer_line(peer, b"UP")
 
             me = joined("watch", "churn")
             me.ready()
@@ -841,37 +827,40 @@ def bench_watch_wakeup() -> dict[str, Any]:
             out: dict[str, Any] = {}
             with watching(pool, timeout=20.0) as w:
                 samples = []
-                for _ in range(10):
+                for n in range(1, 11):
                     t0 = time.perf_counter()
-                    peer.stdin.write("n\n")
+                    peer.stdin.write(f"n {n}\n")
                     peer.stdin.flush()
-                    peer.stdout.readline()
-                    next(w)
-                    samples.append(time.perf_counter() - t0)
+                    expect_peer_line(peer, b"SENT")
+                    for snap in w:
+                        elapsed = time.perf_counter() - t0
+                        if any(h.state.get("n") == n for h in snap):
+                            break
+                    else:
+                        raise RuntimeError(f"watch ended before latency sample n={n}")
+                    samples.append(elapsed)
                 out["wakeup"] = percentiles(samples)
 
             try:
-                watch = watching(pool, timeout=3.0, fields=["role"])
+                watch = watching(pool, timeout=20.0, fields=["role"])
             except UnsupportedScenario:
                 out["fields_supported"] = False
                 return out
             out["fields_supported"] = True
-            with watch as w:
-                got = []
-                thread = threading.Thread(target=lambda: got.extend(iter(w)), daemon=True)
-                thread.start()
-                for _ in range(10):  # ten changes to a key nobody subscribed to
-                    peer.stdin.write("n\n")
+            with ThreadPoolExecutor(max_workers=1) as observer, watch as w:
+                # Seeing n in the cache proves each distinct publish reached
+                # the registry before we send another.
+                observed = observer.submit(filtered_wakeups, w, "watched")
+                for n in range(10):
+                    peer.stdin.write(f"n {n}\n")
                     peer.stdin.flush()
-                    peer.stdout.readline()
-                time.sleep(2.0)
-                out["wakeups_for_10_unwatched_changes"] = len(got)
-                before = len(got)
-                peer.stdin.write("role\n")
+                    expect_peer_line(peer, b"SENT")
+                    pool.wait(count=1, timeout=3, n=n)
+                peer.stdin.write("role watched\n")
                 peer.stdin.flush()
-                peer.stdout.readline()
-                time.sleep(2.0)
-                out["woken_by_the_watched_key"] = len(got) > before
+                expect_peer_line(peer, b"SENT")
+                out["wakeups_for_10_unwatched_changes"] = observed.result(timeout=5)
+                out["woken_by_the_watched_key"] = True
             return out
         finally:
             if peer is not None:
@@ -883,7 +872,6 @@ def bench_watch_wakeup() -> dict[str, Any]:
                 except subprocess.TimeoutExpired:
                     peer.kill()
                     peer.wait(timeout=5)
-            leave_members()
 
 
 def bench_async_call() -> dict[str, Any]:
@@ -898,29 +886,26 @@ def bench_async_call() -> dict[str, Any]:
         raise UnsupportedScenario("no apool in this build")
     with Registry():
         me = serving_member()
-        try:
-            me.ready()
-            settle(me)
-            tinyray.pool("b").wait(count=1, timeout=20)
+        me.ready()
+        settle(me)
+        tinyray.pool("b").wait(count=1, timeout=20)
 
-            async def body() -> list[float]:
-                handle = tinyray.apool("b").all()[0]
-                for _ in range(50):
-                    await handle.ping()
-                out = []
-                for _ in range(1000):
-                    t0 = time.perf_counter()
-                    await handle.ping()
-                    out.append(time.perf_counter() - t0)
-                return out
+        async def body() -> list[float]:
+            handle = tinyray.apool("b").all()[0]
+            for _ in range(50):
+                await handle.ping()
+            out = []
+            for _ in range(1000):
+                t0 = time.perf_counter()
+                await handle.ping()
+                out.append(time.perf_counter() - t0)
+            return out
 
-            return percentiles(asyncio.run(body())) | {
-                "calls": 1000,
-                "topology": "same_process",
-                "concurrency": 1,
-            }
-        finally:
-            leave_members()
+        return percentiles(asyncio.run(body())) | {
+            "calls": 1000,
+            "topology": "same_process",
+            "concurrency": 1,
+        }
 
 
 def bench_rpc_error() -> dict[str, Any]:
@@ -935,64 +920,58 @@ def bench_rpc_error() -> dict[str, Any]:
             raise ValueError("no")
 
     with Registry():
-        try:
-            me = joined("e", "stateful", slot=0, size=1, serves=Raiser())
-            me.ready()
-            settle(me)
-            handle = tinyray.pool("e").wait(count=1, timeout=20)[0]
+        me = joined("e", "stateful", slot=0, size=1, serves=Raiser())
+        me.ready()
+        settle(me)
+        handle = tinyray.pool("e").wait(count=1, timeout=20)[0]
 
-            def call_ok() -> Any:
-                return handle.ok()
+        def call_boom() -> None:
+            try:
+                handle.boom()
+            except tinyray.RemoteError as exc:
+                if (exc.type, exc.message) != ("ValueError", "no"):
+                    raise
+            else:
+                raise RuntimeError("RPC error benchmark expected boom() to raise")
 
-            def call_boom() -> Any:
-                try:
-                    handle.boom()
-                except tinyray.RemoteError:
-                    pass
-
-            return {
-                "ok_p50_ms": timed(call_ok, rounds=500),
-                "raising_p50_ms": timed(call_boom, rounds=500),
-            }
-        finally:
-            leave_members()
+        return {
+            "ok_p50_ms": timed(lambda: handle.ok(), rounds=500),
+            "raising_p50_ms": timed(call_boom, rounds=500),
+        }
 
 
 def bench_publish() -> dict[str, Any]:
     """ready/update local cost, the dedup that makes republishing free, and
     what flush() pays to know the registry has it."""
     with Registry():
-        try:
-            me = joined("p", "churn")
-            me.ready(step=0)
-            settle(me)
-            n = [0]
+        me = joined("p", "churn")
+        me.ready(step=0)
+        settle(me)
+        n = [0]
 
-            def changing() -> None:
-                n[0] += 1
-                publish(me, step=n[0])
+        def changing() -> None:
+            n[0] += 1
+            publish(me, step=n[0])
 
-            def unchanged() -> None:
-                publish(me, step=n[0])
+        def unchanged() -> None:
+            publish(me, step=n[0])
 
-            out = {
-                "update_changed_us": round(timed(changing, rounds=500) * 1000, 1),
-                "update_same_us": round(timed(unchanged, rounds=500) * 1000, 1),
-            }
-            flush = getattr(me, "flush", None)
-            if callable(flush):
-                samples = []
-                for i in range(20):
-                    publish(me, step=1000 + i)
-                    t0 = time.perf_counter()
-                    flush()
-                    samples.append(time.perf_counter() - t0)
-                out["flush_p50_ms"] = round(statistics.median(samples) * 1000, 2)
-            else:
-                out["flush_p50_ms"] = None
-            return out
-        finally:
-            leave_members()
+        out = {
+            "update_changed_us": round(timed(changing, rounds=500) * 1000, 1),
+            "update_same_us": round(timed(unchanged, rounds=500) * 1000, 1),
+        }
+        flush = getattr(me, "flush", None)
+        if callable(flush):
+            samples = []
+            for i in range(20):
+                publish(me, step=1000 + i)
+                t0 = time.perf_counter()
+                flush()
+                samples.append(time.perf_counter() - t0)
+            out["flush_p50_ms"] = round(statistics.median(samples) * 1000, 2)
+        else:
+            out["flush_p50_ms"] = None
+        return out
 
 
 class RemoteService:
@@ -1018,10 +997,7 @@ class RemoteService:
                 text=True,
             )
             cleanup.callback(self.stop)
-            if self.proc.stdout is None:
-                raise RuntimeError("RPC benchmark peer output pipe is missing")
-            if self.proc.stdout.readline().strip() != "READY":
-                raise RuntimeError("RPC benchmark callee did not start")
+            expect_peer_line(self.proc, b"READY")
             me = joined("caller")
             me.ready()
             settle(me)
@@ -1106,13 +1082,10 @@ class RustRemoteService:
                 [binary, self.endpoint, "rust-remote", "0", "1"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
                 text=True,
             )
             cleanup.callback(self.stop)
-            if self.proc.stdout is None or not self.proc.stdout.readline().startswith("READY "):
-                error = self.proc.stderr.read()[-500:] if self.proc.stderr else ""
-                raise RuntimeError(f"Rust SDK benchmark callee did not start: {error}")
+            expect_peer_line(self.proc, rb"READY .+")
             me = joined("rust-bench-caller")
             me.ready()
             settle(me)
@@ -1130,47 +1103,6 @@ class RustRemoteService:
 
     def __exit__(self, *exc: object) -> None:
         self.stop()
-
-
-def _handler_metrics(handle: Any) -> dict[str, Any]:
-    for _ in range(100):
-        handle.ping()
-    no_op = []
-    for _ in range(1000):
-        started = time.perf_counter()
-        if handle.ping() != "pong":
-            raise RuntimeError("handler benchmark returned an unexpected ping")
-        no_op.append(time.perf_counter() - started)
-
-    blob = "x" * (64 << 10)
-    payload = []
-    for _ in range(200):
-        started = time.perf_counter()
-        if handle.echo(blob) != blob:
-            raise RuntimeError("handler benchmark returned an unexpected payload")
-        payload.append(time.perf_counter() - started)
-
-    job = {"task_id": "rollout", "step": 7, "scores": [0.25, 0.5, 0.75]}
-    typed = []
-    for _ in range(500):
-        started = time.perf_counter()
-        if handle.job(job) != job:
-            raise RuntimeError("handler benchmark returned an unexpected typed payload")
-        typed.append(time.perf_counter() - started)
-
-    calls = [tinyray.Call("ping") for _ in range(32)]
-    batch_ms = timed(lambda: tinyray.batch(handle, calls), rounds=40)
-    concurrency = {
-        str(callers): rpc_concurrent_measure(handle, callers, duration=2)
-        for callers in (1, 8, 32, 128)
-    }
-    return {
-        "no_op": percentiles(no_op),
-        "payload_64k": percentiles(payload),
-        "typed": percentiles(typed),
-        "batch_32_ms": batch_ms,
-        "concurrency": concurrency,
-    }
 
 
 def _rust_client_handler_metrics(handle: Any) -> dict[str, Any]:
@@ -1197,28 +1129,25 @@ def _rust_client_handler_metrics(handle: Any) -> dict[str, Any]:
 def bench_rust_service() -> dict[str, Any]:
     """Same native transport with Python/GIL and direct Rust handlers."""
     with Registry() as registry:
-        try:
-            with RemoteService() as python_handle:
-                tinyray._tinyray.rpc_debug_clear_pools()
-                python = _rust_client_handler_metrics(python_handle)
-            leave_members()
-            with RustRemoteService(registry.endpoint) as rust_handle:
-                tinyray._tinyray.rpc_debug_clear_pools()
-                rust = _rust_client_handler_metrics(rust_handle)
-            return {
-                "python": python,
-                "rust": rust,
-                "no_op_speedup": round(
-                    python["no_op"]["p50_ms"] / max(rust["no_op"]["p50_ms"], 1e-9), 6
-                ),
-                "throughput_8_speedup": round(
-                    rust["concurrency"]["8"]["calls_per_s"]
-                    / max(python["concurrency"]["8"]["calls_per_s"], 1),
-                    6,
-                ),
-            }
-        finally:
-            leave_members()
+        with RemoteService() as python_handle:
+            tinyray._tinyray.rpc_debug_clear_pools()
+            python = _rust_client_handler_metrics(python_handle)
+        leave_members()
+        with RustRemoteService(registry.endpoint) as rust_handle:
+            tinyray._tinyray.rpc_debug_clear_pools()
+            rust = _rust_client_handler_metrics(rust_handle)
+        return {
+            "python": python,
+            "rust": rust,
+            "no_op_speedup": round(
+                python["no_op"]["p50_ms"] / max(rust["no_op"]["p50_ms"], 1e-9), 6
+            ),
+            "throughput_8_speedup": round(
+                rust["concurrency"]["8"]["calls_per_s"]
+                / max(python["concurrency"]["8"]["calls_per_s"], 1),
+                6,
+            ),
+        }
 
 
 def _python_blob_metrics(handle: Any) -> dict[str, Any]:
@@ -1271,40 +1200,35 @@ def bench_blobref() -> dict[str, Any]:
             "--example rust_blob_bench"
         )
     with Registry() as registry:
-        try:
-            local = serving_member("blob-local")
-            local.ready()
-            settle(local)
-            python_same = _python_blob_metrics(
-                tinyray.pool("blob-local").wait(count=1, timeout=20)[0]
-            )
-            leave_members()
+        local = serving_member("blob-local")
+        local.ready()
+        settle(local)
+        python_same = _python_blob_metrics(tinyray.pool("blob-local").wait(count=1, timeout=20)[0])
+        leave_members()
 
-            with RemoteService() as python_handle:
-                python_separate = _python_blob_metrics(python_handle)
-            leave_members()
+        with RemoteService() as python_handle:
+            python_separate = _python_blob_metrics(python_handle)
+        leave_members()
 
-            with RustRemoteService(registry.endpoint) as rust_handle:
-                rust_separate = _python_blob_metrics(rust_handle)
-            leave_members()
+        with RustRemoteService(registry.endpoint) as rust_handle:
+            rust_separate = _python_blob_metrics(rust_handle)
+        leave_members()
 
-            completed = subprocess.run(
-                [rust_bench],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if completed.returncode:
-                raise RuntimeError(completed.stderr[-800:])
-            rust_same = json.loads(completed.stdout)
-            return {
-                "python_same": python_same,
-                "python_separate": python_separate,
-                "rust_separate": rust_separate,
-                "rust_same": rust_same,
-            }
-        finally:
-            leave_members()
+        completed = subprocess.run(
+            [rust_bench],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if completed.returncode:
+            raise RuntimeError(completed.stderr[-800:])
+        rust_same = json.loads(completed.stdout)
+        return {
+            "python_same": python_same,
+            "python_separate": python_separate,
+            "rust_separate": rust_separate,
+            "rust_same": rust_same,
+        }
 
 
 def bench_rpc_separate() -> dict[str, Any]:
@@ -2047,6 +1971,8 @@ def main(argv: list[str] | None = None) -> int:
         path = Path(args.check)
         if not path.is_file():
             ap.error(f"no baseline at {path}; write one with --json {path}")
+        if args.json and Path(args.json).exists() and path.samefile(args.json):
+            ap.error("--json output must not overwrite the --check baseline")
         try:
             baseline = json.loads(path.read_text())
         except json.JSONDecodeError as exc:

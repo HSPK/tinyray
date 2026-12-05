@@ -73,6 +73,10 @@ pub struct RpcRequest {
     pub request_id: String,
     #[serde(rename = "from")]
     pub caller: String,
+    /// The numeric key in `caller` is a slot when true and a member id when
+    /// false. Legacy and string-only callers do not declare which it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_seated: Option<bool>,
     #[serde(rename = "to")]
     pub target: String,
     #[serde(rename = "op")]
@@ -97,6 +101,7 @@ impl RpcRequest {
             protocol: RPC_PROTOCOL,
             request_id: request_id.into(),
             caller: caller.into(),
+            caller_seated: None,
             target: target.into(),
             operation: RpcOperation::Call,
             method: Some(method.into()),
@@ -116,6 +121,7 @@ impl RpcRequest {
             protocol: RPC_PROTOCOL,
             request_id: request_id.into(),
             caller: caller.into(),
+            caller_seated: None,
             target: target.into(),
             operation: RpcOperation::Batch,
             method: None,
@@ -129,6 +135,7 @@ impl RpcRequest {
             protocol: RPC_PROTOCOL,
             request_id: request_id.into(),
             caller: String::new(),
+            caller_seated: None,
             target: String::new(),
             operation: RpcOperation::BlobAck,
             method: None,

@@ -32,9 +32,9 @@ class OutcomeUnknown(Unreachable):
     """It may have run. Nobody on this side can tell.
 
     A read that timed out, a connection that broke mid-exchange, a callee that
-    died partway through. Retrying means possibly doing it twice, so carry the
-    same request id or make the operation idempotent. This is the only case
-    that needs one.
+    died partway through. Reconcile before retrying unless the operation is
+    idempotent or the application deduplicates a stable request ID. Tinyray
+    does not deduplicate calls.
     """
 
 

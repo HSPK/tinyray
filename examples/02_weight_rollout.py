@@ -1,8 +1,8 @@
 """Rolling a new model version through a pool of engines.
 
 An engine loading weights is present but must not take work. Readiness here is
-a claim about state, not a pulse, so `pick(model_version=N)` routes only to
-engines that actually hold N.
+a routing hint, not a fence: a cached handle can still call the engine while
+it is loading. The handler itself checks the installed weights before use.
 
     python examples/02_weight_rollout.py
 """
@@ -21,20 +21,24 @@ VERSIONS = 3
 ENGINES = 3
 
 
+class Engine:
+    version: int | None = None
+
+    def generate(self, prompt: str, min_version: int) -> dict | None:
+        # Capture one immutable weights snapshot for both the check and the answer.
+        version = self.version
+        if version is None or version < min_version:
+            return None
+        return {"text": f"answer({prompt})", "version": version}
+
+
 def run_engine(argv: list[str]) -> None:
     index, stagger = int(argv[0]), float(argv[1])
-
-    class Engine:
-        version = -1
-
-        def generate(self, prompt: str) -> dict:
-            return {"text": f"answer({prompt})", "version": self.version}
-
     svc = Engine()
     with tinyray.join("engine", "serving", serves=svc) as me:
         for v in range(VERSIONS):
             time.sleep(stagger)  # engines never finish loading at the same moment
-            # Present but not eligible. pick() must not route here.
+            svc.version = None
             me.unready()
             time.sleep(0.25)
             svc.version = v
@@ -59,8 +63,11 @@ def run_client(_: list[str]) -> None:
                 time.sleep(0.02)
                 continue
             try:
-                out = engines.pick(model_version=newest).generate("q")
+                out = engines.pick(model_version=newest).generate("q", min_version=newest)
             except (tinyray.NotFound, tinyray.Unreachable, tinyray.Fenced):
+                time.sleep(0.02)
+                continue
+            if out is None:  # discovery raced with a reload
                 time.sleep(0.02)
                 continue
             seen[out["version"]] = seen.get(out["version"], 0) + 1
@@ -69,7 +76,10 @@ def run_client(_: list[str]) -> None:
             time.sleep(0.01)
         print(f"[client] answers per version {dict(sorted(seen.items()))}", flush=True)
         print(f"[client] answers from an engine older than requested: {stale}", flush=True)
-        assert stale == 0, "readiness gating failed: a loading engine took work"
+        if not seen:
+            raise RuntimeError("no engine served a request")
+        if stale:
+            raise RuntimeError("an engine used older weights than the request allowed")
 
 
 def driver() -> int:

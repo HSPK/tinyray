@@ -18,7 +18,7 @@ use tinyray_core::FdTable;
 use tinyray_proto::wire::{
     decode_message, read_frame_body, read_frame_length, write_frame, FrameError, RegistryEnvelope,
     RegistryEnvelopeHeader, RegistryProtocolError, MAX_REQUEST_FRAME_BYTES,
-    MAX_RESPONSE_FRAME_BYTES, OP_BEAT, OP_BEAT_ACK, OP_ERROR,
+    MAX_RESPONSE_FRAME_BYTES, OP_BEAT_ACK, OP_ERROR,
 };
 use tinyray_proto::{Beat, BeatAck, Member, PoolDelta};
 use tokio::io::AsyncRead;
@@ -32,6 +32,7 @@ mod cache;
 mod heartbeat;
 mod shared;
 mod wait;
+mod watch;
 
 pub use cache::{CachedPool, FrozenMembers, FrozenPool};
 pub use heartbeat::{beat_once, coalesce_gap, spawn};

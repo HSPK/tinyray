@@ -3,7 +3,7 @@ use rmpv::Value as MsgpackValue;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,10 +32,11 @@ impl CancellationToken {
     }
 
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
+        // notify_waiters remembers broadcasts made after this future is created.
+        let notified = self.inner.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
         }
-        self.inner.notify.notified().await;
     }
 
     pub(crate) fn cancel(&self) {
@@ -48,6 +49,9 @@ impl CancellationToken {
 #[derive(Clone)]
 pub struct CallContext {
     pub caller: Arc<str>,
+    /// Whether the caller's numeric identity key denotes a slot. None for
+    /// string-only callers that did not declare this on the wire.
+    pub caller_seated: Option<bool>,
     pub request_id: Arc<str>,
     pub target: Arc<str>,
     pub cancellation: CancellationToken,
@@ -130,6 +134,14 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
+    pub(crate) fn check_ownership(owned: &AtomicBool) -> Result<(), Self> {
+        if owned.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(Self::Fenced("the member is held by a later tenure".into()))
+        }
+    }
+
     pub fn remote(type_name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Remote {
             type_name: type_name.into(),
@@ -188,6 +200,18 @@ impl std::error::Error for ServiceError {}
 pub trait Service: Send + Sync + 'static {
     fn methods(&self) -> &[String];
     async fn dispatch(&self, request: ServiceRequest) -> ServiceResponse;
+
+    /// Multi-item services should repeat `check` before starting each item.
+    async fn dispatch_checked(
+        &self,
+        request: ServiceRequest,
+        check: &(dyn Fn() -> Result<(), ServiceError> + Sync),
+    ) -> ServiceResponse {
+        match check() {
+            Ok(()) => self.dispatch(request).await,
+            Err(error) => ServiceResponse::error(error),
+        }
+    }
 }
 
 #[async_trait]
@@ -357,11 +381,15 @@ impl Router {
                 "method {name:?} is not a public ASCII identifier"
             )));
         }
-        if self.handlers.insert(name.clone(), handler).is_some() {
-            return Err(ServiceError::CallerFault(format!(
-                "method {name:?} was registered twice"
-            )));
-        }
+        match self.handlers.entry(name) {
+            Entry::Occupied(entry) => {
+                return Err(ServiceError::CallerFault(format!(
+                    "method {:?} was registered twice",
+                    entry.key()
+                )))
+            }
+            Entry::Vacant(entry) => entry.insert(handler),
+        };
         self.methods = self.handlers.keys().cloned().collect();
         Ok(())
     }
@@ -380,7 +408,11 @@ impl Router {
         handler.call(context, payload, session.clone()).await
     }
 
-    async fn batch(&self, request: ServiceRequest) -> ServiceResponse {
+    async fn batch(
+        &self,
+        request: ServiceRequest,
+        check: &(dyn Fn() -> Result<(), ServiceError> + Sync),
+    ) -> ServiceResponse {
         let expected = request.batch_len.unwrap_or_default() as usize;
         let session = blob_decode_session();
         let envelope: BatchEnvelope = match decode_with_blob_session(&request.payload, &session) {
@@ -399,6 +431,9 @@ impl Router {
         for (index, item) in envelope.calls.into_iter().enumerate() {
             if request.context.is_cancelled() {
                 return batch_error(ServiceError::Cancelled, completed, blob_owners, index);
+            }
+            if let Err(error) = check() {
+                return batch_error(error, completed, blob_owners, index);
             }
             if !public_method(&item.method) {
                 return batch_error(
@@ -443,6 +478,17 @@ impl Service for Router {
     }
 
     async fn dispatch(&self, request: ServiceRequest) -> ServiceResponse {
+        self.dispatch_checked(request, &|| Ok(())).await
+    }
+
+    async fn dispatch_checked(
+        &self,
+        request: ServiceRequest,
+        check: &(dyn Fn() -> Result<(), ServiceError> + Sync),
+    ) -> ServiceResponse {
+        if let Err(error) = check() {
+            return ServiceResponse::error(error);
+        }
         match request.operation {
             RpcOperation::Call => {
                 let Some(method) = request.method.as_deref() else {
@@ -462,7 +508,7 @@ impl Service for Router {
                     Err(error) => ServiceResponse::error(error),
                 }
             }
-            RpcOperation::Batch => self.batch(request).await,
+            RpcOperation::Batch => self.batch(request, check).await,
             RpcOperation::BlobAck => ServiceResponse::error(ServiceError::CallerFault(
                 "blob acknowledgements are transport control frames".into(),
             )),
@@ -541,4 +587,53 @@ struct BatchCall {
 struct BatchCallPayload {
     args: MsgpackValue,
     kwargs: MsgpackValue,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejected_duplicate_route_preserves_the_original_handler() {
+        let mut router = Router::new();
+        router.raw("echo", |_, _| async { Ok(vec![1]) }).unwrap();
+        assert!(router.raw("echo", |_, _| async { Ok(vec![2]) }).is_err());
+        let response = router
+            .dispatch(ServiceRequest {
+                context: CallContext {
+                    caller: Arc::from("caller"),
+                    caller_seated: None,
+                    request_id: Arc::from("one"),
+                    target: Arc::from("worker"),
+                    cancellation: CancellationToken::default(),
+                },
+                operation: RpcOperation::Call,
+                method: Some("echo".into()),
+                batch_len: None,
+                payload: Arc::from([]),
+            })
+            .await;
+        assert_eq!(response.status, RpcStatus::Success);
+        assert_eq!(response.payload, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaches_all_waiters_and_stays_set() {
+        let token = CancellationToken::default();
+        let first = token.cancelled();
+        let second = token.cancelled();
+        tokio::pin!(first, second);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("not cancelled"),
+            _ = &mut second => panic!("not cancelled"),
+            () = std::future::ready(()) => {}
+        }
+        token.cancel();
+        tokio::select! {
+            biased;
+            _ = async { tokio::join!(first, second, token.cancelled()) } => {}
+            () = std::future::ready(()) => panic!("cancelled waiters must not park"),
+        }
+    }
 }

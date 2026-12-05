@@ -5,6 +5,7 @@ mod delta;
 pub mod server;
 pub mod state;
 
+use std::future::{pending, Future};
 use std::sync::Arc;
 use std::time::Duration;
 use tinyray_proto::wire::bind_tcp_listener;
@@ -18,6 +19,16 @@ pub const MIN_TTL_MS: u64 = 200;
 /// Bind and serve until the process ends. Returns the bound address through
 /// `on_ready` first, so callers that asked for port 0 can learn it.
 pub fn run(listen: &str, ttl_ms: u64, on_ready: impl FnOnce(String)) -> std::io::Result<()> {
+    run_until(listen, ttl_ms, on_ready, pending())
+}
+
+/// Run the registry until the owner requests shutdown.
+pub fn run_until(
+    listen: &str,
+    ttl_ms: u64,
+    on_ready: impl FnOnce(String),
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     if ttl_ms < MIN_TTL_MS {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -48,7 +59,10 @@ pub fn run(listen: &str, ttl_ms: u64, on_ready: impl FnOnce(String)) -> std::io:
 
         let listener = tokio::net::TcpListener::from_std(bind_tcp_listener(listen)?)?;
         on_ready(listener.local_addr()?.to_string());
-        server::serve(listener, reg).await;
+        tokio::select! {
+            () = server::serve(listener, reg) => (),
+            () = shutdown => (),
+        }
         Ok(())
     })
 }

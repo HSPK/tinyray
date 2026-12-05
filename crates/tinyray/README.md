@@ -47,7 +47,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `Router::raw` receives the opaque application MessagePack bytes as
 `Arc<[u8]>`. `typed`, `typed_arg`, and `typed_no_args` opt into serde decoding.
 Requests are never retried automatically; callers own request IDs and retry
-policy.
+policy. A member-backed router checks ownership before each batch item; a
+takeover stops the batch and returns `Fenced` with the already completed prefix.
+
+`Server::start_on` borrows the runtime, not the listener. Dropping that server
+initiates shutdown without blocking the runtime thread. To wait for active
+handlers to drain, explicitly call `close()` on a blocking thread while the
+runtime is still running.
+
+When using `member.rpc()`, pass `member.identity()` as the caller to also send
+whether its numeric key is a seat. `CallContext.caller_seated` is `Some(true)`
+for a seat (including zero), `Some(false)` for an unseated member, and `None`
+for a legacy or string-only caller. Neither the caller string nor the request
+ID is rewritten.
 
 Linux applications can opt into same-host shared-memory payloads:
 

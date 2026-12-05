@@ -2,10 +2,14 @@ use super::*;
 
 #[derive(Default)]
 pub struct CachedPool {
+    /// Registry position, echoed back in `Beat.seen` only within its epoch.
     pub version: u64,
+    /// Observer-local cursor handed to discovery callers.
+    pub revision: u64,
     pub roster: u64,
     pub methods: Arc<[String]>,
     pub size: Option<u64>,
+    pub(super) collective: bool,
     pub members: HashMap<u64, Arc<Member>>,
     pub(super) slots: HashMap<u64, BTreeSet<u64>>,
     pub(super) ids: OnceLock<Vec<u64>>,
@@ -28,6 +32,7 @@ pub struct FrozenMembers {
     slots: HashMap<u64, Box<[usize]>>,
     roster: u64,
     states: OnceLock<Arc<[u8]>>,
+    canonical_seats: bool,
 }
 
 impl FrozenMembers {
@@ -36,8 +41,10 @@ impl FrozenMembers {
         let mut ids = HashMap::with_capacity(members.len());
         let mut slots: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut roster = 0;
+        let mut canonical_seats = true;
         for (index, member) in members.iter().enumerate() {
             ids.insert(member.id, index);
+            canonical_seats &= member.slot == Some(member.id);
             if let Some(slot) = member.slot {
                 slots.entry(slot).or_default().push(index);
             }
@@ -51,6 +58,7 @@ impl FrozenMembers {
                 .map(|(slot, indices)| (slot, indices.into_boxed_slice()))
                 .collect(),
             roster,
+            canonical_seats,
             states: OnceLock::new(),
         }
     }
@@ -65,6 +73,17 @@ impl FrozenMembers {
 
     pub fn roster(&self) -> u64 {
         self.roster
+    }
+
+    pub(super) fn valid_collective_seats(&self, size: Option<u64>) -> bool {
+        // Sorted unique IDs are ranks when every slot is canonical. With a
+        // full world count and no rank outside it, no rank can be missing.
+        self.canonical_seats
+            && self
+                .members
+                .last()
+                .zip(size)
+                .is_none_or(|(last, size)| last.id < size)
     }
 
     pub fn members(&self) -> &[Arc<Member>] {
@@ -122,14 +141,21 @@ pub struct FrozenPool {
     pub members: Arc<FrozenMembers>,
     pub roster: u64,
     pub version: u64,
+    pub revision: u64,
     pub size: Option<u64>,
     pub methods: Arc<[String]>,
 }
 
-fn identity_parts(identity: &str) -> Option<(&str, u64, u64)> {
+pub(super) fn identity_parts(identity: &str) -> Option<(&str, u64, u64)> {
+    fn decimal(part: &str) -> Option<u64> {
+        if part.starts_with('+') || (part.starts_with('0') && part.len() > 1) {
+            return None;
+        }
+        part.parse().ok()
+    }
     let (head, incarnation) = identity.rsplit_once('#')?;
     let (pool, key) = head.rsplit_once('/')?;
-    Some((pool, key.parse().ok()?, incarnation.parse().ok()?))
+    Some((pool, decimal(key)?, decimal(incarnation)?))
 }
 
 pub(super) fn identity_matches(pool: &str, member: &Member, identity: &str) -> bool {
@@ -347,6 +373,13 @@ impl FilterIndexCache {
 }
 
 impl CachedPool {
+    pub fn at_revision(revision: u64) -> Self {
+        Self {
+            revision,
+            ..Self::default()
+        }
+    }
+
     fn unindex(&mut self, slot: u64, id: u64) {
         if let Some(ids) = self.slots.get_mut(&slot) {
             ids.remove(&id);
@@ -402,12 +435,23 @@ impl CachedPool {
         if membership_changed || readiness_changed {
             self.ready_ids.take();
         }
+        let methods_changed = self.methods.as_ref() != d.methods.as_slice();
+        let collective = d.policy == "collective";
+        if self.version != d.version
+            || self.roster != d.roster
+            || self.size != d.size
+            || self.collective != collective
+            || methods_changed
+        {
+            self.revision += 1;
+        }
         self.version = d.version;
         self.roster = d.roster;
-        if self.methods.as_ref() != d.methods.as_slice() {
+        if methods_changed {
             self.methods = Arc::from(d.methods.clone());
         }
         self.size = d.size;
+        self.collective = collective;
     }
 
     pub fn ids(&self, require_ready: bool) -> &[u64] {
@@ -589,6 +633,7 @@ impl CachedPool {
             members: self.native(require_ready),
             roster: self.roster,
             version: self.version,
+            revision: self.revision,
             size: self.size,
             methods: self.methods.clone(),
         }
@@ -603,6 +648,7 @@ impl CachedPool {
                 members: self.make_native(ids.iter().map(|id| self.members[id].clone())),
                 roster: self.roster,
                 version: self.version,
+                revision: self.revision,
                 size: self.size,
                 methods: self.methods.clone(),
             };
@@ -616,6 +662,7 @@ impl CachedPool {
             ),
             roster: self.roster,
             version: self.version,
+            revision: self.revision,
             size: self.size,
             methods: self.methods.clone(),
         }

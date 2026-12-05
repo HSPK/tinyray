@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any, Literal
+from uuid import uuid4
 
 import tinyray
 
@@ -22,6 +24,7 @@ class Attempt:
     state: State = "pending"
     worker: str | None = None
     result: dict[str, Any] | None = None
+    token: str | None = None
 
 
 @dataclass
@@ -40,10 +43,9 @@ class AgentPool:
     queue: list[str] = field(default_factory=list)
     attempts: dict[str, Attempt] = field(default_factory=dict)
     stopping: bool = False
-    # A worker we have never heard of is not a worker that died. Membership is
-    # eventually consistent, and a newcomer can pull work before the pool's own
-    # cache has caught up with its arrival.
+    # Both a pull and a live membership observation are evidence of life.
     last_seen: dict[str, float] = field(default_factory=dict)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     # ---- domain API, callable from any worker ----------------------------
     def announce(self, capability: str, fingerprint: str, num_tasks: int) -> dict:
@@ -56,52 +58,83 @@ class AgentPool:
         return {"num_tasks": c.num_tasks}
 
     def submit_attempt(self, attempt_id: str, payload: dict[str, Any]) -> dict:
-        if len(self.queue) >= self.capacity:
-            raise RuntimeError(f"queue is full at {self.capacity}")
-        self.attempts[attempt_id] = Attempt(attempt_id, payload)
-        self.queue.append(attempt_id)
-        return {"queued": len(self.queue)}
+        """IDs are single-use, even for an identical payload or a finished attempt."""
+        with self._lock:
+            if attempt_id in self.attempts:
+                raise ValueError(f"duplicate attempt_id: {attempt_id}")
+            if self.stopping:
+                raise RuntimeError("pool is stopping")
+            if len(self.queue) >= self.capacity:
+                raise RuntimeError(f"queue is full at {self.capacity}")
+            self.attempts[attempt_id] = Attempt(attempt_id, payload)
+            self.queue.append(attempt_id)
+            return {"queued": len(self.queue)}
 
     def pull_work(self, worker: str) -> dict | None:
-        if self.stopping or not self.queue:
-            return None
-        record = self.attempts[self.queue.pop(0)]
-        record.state, record.worker = "running", worker
-        return {"attempt_id": record.attempt_id, "payload": record.payload}
+        """Claim work with the caller's exact membership identity, not its name."""
+        with self._lock:
+            if self.stopping or not self.queue:
+                return None
+            record = self.attempts[self.queue.pop(0)]
+            self.last_seen[worker] = time.monotonic()
+            record.state, record.worker = "running", worker
+            record.token = uuid4().hex
+            return {
+                "attempt_id": record.attempt_id,
+                "payload": record.payload,
+                "token": record.token,
+            }
 
-    def submit_result(self, worker: str, attempt_id: str, result: dict[str, Any]) -> dict:
-        record = self.attempts[attempt_id]
-        if record.worker != worker:
-            raise ValueError(f"{attempt_id} belongs to {record.worker}, not {worker}")
-        if record.state in ("completed", "cancelled"):
-            # A terminal state is terminal. The worker's own "was I cancelled?"
-            # check only works if the kill arrived, and the kill is the one call
-            # here that may fail without saying whether it ran. So the record
-            # decides, not the survivor.
-            return {"state": record.state, "outstanding": self.outstanding()}
-        record.state, record.result = "completed", result
-        return {"state": record.state, "outstanding": self.outstanding()}
+    def submit_result(
+        self, worker: str, attempt_id: str, token: str, result: dict[str, Any]
+    ) -> dict:
+        with self._lock:
+            record = self.attempts[attempt_id]
+            if record.worker is None or record.worker != worker:
+                raise ValueError(f"{attempt_id} belongs to {record.worker}, not {worker}")
+            if token != record.token:
+                raise ValueError(f"stale dispatch for {attempt_id}")
+            # Even if kill never landed, the record decides, not the survivor.
+            if record.state == "running":
+                record.state, record.result = "completed", result
+            return {"state": record.state, "outstanding": self._outstanding()}
 
     def cancel(self, attempt_id: str, detail: str) -> dict:
-        record = self.attempts[attempt_id]
-        if record.state in ("completed", "cancelled"):
-            return {"state": record.state}
-        record.state = "cancelled"
-        record.result = {"status": "cancelled", "detail": detail}
+        with self._lock:
+            record = self.attempts[attempt_id]
+            if record.state in ("completed", "cancelled"):
+                return {"state": record.state}
+            if record.state == "pending":
+                self.queue.remove(attempt_id)
+            record.state = "cancelled"
+            record.result = {"status": "cancelled", "detail": detail}
+            worker = record.worker
         # Reaching the worker directly rather than waiting for it to poll: a
         # worker with every slot busy is not asking for anything. Fungible
-        # members have no seat, so they are addressed by published state.
-        if record.worker:
+        # members have no seat; target only the tenure that took this dispatch.
+        if worker is not None:
             try:
-                tinyray.pool("agent").pick(worker=record.worker).kill(attempt_id)
+                owner = tinyray.pool("agent").snapshot().get(worker)
+                if owner is not None:
+                    owner.kill(attempt_id)
             except tinyray.NotDelivered:
                 pass  # it never left, and the worker it was for is gone
             except (tinyray.NotFound, tinyray.OutcomeUnknown, tinyray.Fenced):
                 pass  # we do not know whether it landed; submit_result refuses
                 # the attempt either way, so a survivor cannot finish it
-        return {"state": record.state}
+        return {"state": "cancelled"}
 
     def outstanding(self) -> int:
+        with self._lock:
+            return self._outstanding()
+
+    def _stop_if_idle(self) -> bool:
+        with self._lock:
+            if not self._outstanding():
+                self.stopping = True
+            return self.stopping
+
+    def _outstanding(self) -> int:
         return sum(1 for a in self.attempts.values() if a.state in ("pending", "running"))
 
     # ---- the one thing tinyray cannot decide -----------------------------
@@ -109,26 +142,29 @@ class AgentPool:
         """A worker vanished. tinyray reports that; what happens to the work it
         held is domain knowledge, so it lives here.
 
-        Two guards, both learned the hard way: never reclaim from a worker we
-        have not seen yet, and wait out a grace period so a slow heartbeat is
-        not read as a death.
+        Start the grace period at dispatch, even if discovery has not yet
+        caught up, and extend it whenever we see the worker again.
         """
-        now = time.monotonic()
-        for worker in live:
-            if worker:
-                self.last_seen[worker] = now
-        lost = 0
-        for record in self.attempts.values():
-            if record.state != "running" or record.worker in live:
-                continue
-            seen = self.last_seen.get(record.worker)
-            if seen is None or now - seen < grace:
-                continue
-            record.state = "pending"
-            record.worker = None
-            self.queue.append(record.attempt_id)
-            lost += 1
-        return lost
+        with self._lock:
+            now = time.monotonic()
+            lost = 0
+            owners = set()
+            for record in self.attempts.values():
+                worker = record.worker
+                if record.state != "running" or worker is None:
+                    continue
+                if worker in live:
+                    self.last_seen[worker] = now
+                if worker in live or now - self.last_seen[worker] < grace:
+                    owners.add(worker)
+                    continue
+                record.state = "pending"
+                record.worker = None
+                record.token = None
+                self.queue.append(record.attempt_id)
+                lost += 1
+            self.last_seen = {owner: self.last_seen[owner] for owner in owners}
+            return lost
 
 
 def serve(capacity: int, catalog: Catalog, total: int) -> AgentPool:
@@ -140,10 +176,9 @@ def serve(capacity: int, catalog: Catalog, total: int) -> AgentPool:
         me.ready(capability=catalog.capability, num_tasks=catalog.num_tasks)
         agents = tinyray.pool("agent")
         grace = 2.0
-        while svc.outstanding():
-            svc.reclaim({h.state.get("worker") for h in agents.all()}, grace)
+        while not svc._stop_if_idle():
+            svc.reclaim({h.identity for h in agents.snapshot()}, grace)
             time.sleep(0.1)
-        svc.stopping = True
         me.ready(finished=True)
         time.sleep(0.5)
     return svc

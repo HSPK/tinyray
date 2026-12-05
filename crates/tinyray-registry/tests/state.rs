@@ -125,13 +125,50 @@ fn an_emptied_pool_takes_its_shape_from_whoever_arrives_next() {
     assert!(reg.beat(&leaving).accepted);
     assert_eq!(pool_of(&reg, "trainer").2, 0, "the pool is empty");
 
-    let mut relaunch = beat("trainer", 0);
-    relaunch.slot = Some(0);
+    let mut relaunch = beat("trainer", 8);
+    relaunch.slot = Some(8);
     relaunch.policy = "collective".into();
-    relaunch.size = Some(4);
+    relaunch.size = Some(9);
     relaunch.incarnation = 2;
     let ack = reg.beat(&relaunch);
     assert!(ack.accepted, "refused: {:?}", ack.refused);
+}
+
+#[test]
+fn an_out_of_range_first_beat_cannot_open_a_pool() {
+    let reg = registry();
+    let mut rank = beat("trainer", 7);
+    rank.slot = Some(7);
+    rank.size = Some(2);
+    let ack = reg.beat(&rank);
+    assert!(!ack.accepted);
+    assert!(ack.refused.unwrap().contains("outside a world of 2"));
+    assert!(!reg.snapshot().contains_key("trainer"));
+}
+
+#[test]
+fn collective_beats_cannot_fill_a_world_with_absent_or_duplicate_slots() {
+    let reg = registry();
+    let mut rank = beat("ranks", 0);
+    rank.policy = "collective".into();
+    rank.size = Some(2);
+    rank.slot = Some(0);
+    rank.ready = true;
+    rank.exclusive = true;
+    assert!(reg.beat(&rank).accepted);
+    let before = pool_of(&reg, "ranks");
+    let mut other = rank.clone();
+    other.id = 1;
+    other.incarnation = 2;
+    for slot in [None, Some(0)] {
+        other.slot = slot;
+        let ack = reg.beat(&other);
+        assert!(!ack.accepted && ack.refused.unwrap().contains("slot"));
+        assert_eq!(pool_of(&reg, "ranks"), before);
+    }
+    other.slot = Some(1);
+    assert!(reg.beat(&other).accepted);
+    assert_eq!(pool_of(&reg, "ranks").2, 2);
 }
 
 #[test]
@@ -141,6 +178,7 @@ fn a_member_that_disagrees_about_the_policy_is_told_what_it_disagreed_about() {
 
     let mut other = beat("engine", 2);
     other.policy = "collective".into();
+    other.slot = Some(other.id);
     let ack = reg.beat(&other);
 
     assert!(!ack.accepted);
@@ -205,8 +243,14 @@ fn differing_methods_are_not_a_disagreement_and_the_pool_learns_them() {
     let ack = reg.beat(&serving);
     assert!(ack.accepted, "refused: {:?}", ack.refused);
 
+    let mut upgraded = beat("collector", 3);
+    upgraded.methods = vec!["assign_v2".into()];
+    assert!(reg.beat(&upgraded).accepted);
+
     let seen = reg.beat(&watcher("collector", None));
-    assert_eq!(delta_for(&seen, "collector").methods, vec!["assign"]);
+    let pool = delta_for(&seen, "collector");
+    assert_eq!(pool.changed.len(), 3);
+    assert_eq!(pool.methods, ["assign"], "first nonempty list stays shared");
 }
 
 // --- admission --------------------------------------------------------------

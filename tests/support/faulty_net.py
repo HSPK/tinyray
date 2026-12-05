@@ -11,7 +11,6 @@ from __future__ import annotations
 import random
 import socket
 import threading
-import time
 
 
 class FaultyProxy:
@@ -44,6 +43,9 @@ class FaultyProxy:
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
         self._srv.listen(256)
+        self._srv.settimeout(0.2)
+        self._streams: set[socket.socket] = set()
+        self._workers: set[threading.Thread] = set()
         self.port = self._srv.getsockname()[1]
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -60,7 +62,6 @@ class FaultyProxy:
             return self._rng.random() < p
 
     def _accept_loop(self) -> None:
-        self._srv.settimeout(0.2)
         while not self._stop.is_set():
             try:
                 client, _ = self._srv.accept()
@@ -68,18 +69,41 @@ class FaultyProxy:
                 continue
             with self._lock:
                 self.opened += 1
-            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+                self._streams.add(client)
+                thread = threading.Thread(target=self._serve, args=(client,), daemon=True)
+                self._workers.add(thread)
+                thread.start()
 
     def _serve(self, client: socket.socket) -> None:
+        upstream = socket.socket()
         try:
-            upstream = socket.create_connection(self.target, timeout=5)
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._streams.add(upstream)
+            upstream.settimeout(5)
+            upstream.connect(self.target)
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            reverse = threading.Thread(target=self._pump, args=(upstream, client), daemon=True)
+            reverse.start()
+            self._pump(client, upstream)
+            reverse.join()
         except OSError:
+            pass
+        finally:
             client.close()
-            return
-        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for src, dst in ((client, upstream), (upstream, client)):
-            threading.Thread(target=self._pump, args=(src, dst), daemon=True).start()
+            upstream.close()
+            with self._lock:
+                self._streams.difference_update((client, upstream))
+                self._workers.discard(threading.current_thread())
+
+    @staticmethod
+    def _shutdown(sock: socket.socket, how: int = socket.SHUT_RDWR) -> None:
+        try:
+            sock.shutdown(how)
+        except OSError:
+            pass
 
     def _hard_reset(self, sock: socket.socket) -> None:
         """RST rather than FIN, which is what a killed peer or a firewall does."""
@@ -87,6 +111,7 @@ class FaultyProxy:
             sock.setsockopt(
                 socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00"
             )
+            self._shutdown(sock, socket.SHUT_RD)
             sock.close()
         except OSError:
             pass
@@ -107,24 +132,22 @@ class FaultyProxy:
                     with self._lock:
                         self.dropped += 1
                     continue  # swallowed: the sender never learns
-                if self.delay_ms:
-                    time.sleep(self.delay_ms / 1000.0)
+                if self.delay_ms and self._stop.wait(self.delay_ms / 1000.0):
+                    return
                 if self.chunk_bytes:
                     # Deliver in pieces, so a reader that assumes one recv is
                     # one message finds out otherwise.
                     for i in range(0, len(data), self.chunk_bytes):
                         dst.sendall(data[i : i + self.chunk_bytes])
-                        time.sleep(0.001)
+                        if self._stop.wait(0.001):
+                            return
                 else:
                     dst.sendall(data)
         except OSError:
             pass
         finally:
             for s in (src, dst):
-                try:
-                    s.close()
-                except OSError:
-                    pass
+                self._shutdown(s)
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -132,7 +155,11 @@ class FaultyProxy:
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            self._srv.close()
-        except OSError:
-            pass
+        self._srv.close()
+        self._thread.join()
+        with self._lock:
+            workers = list(self._workers)
+            for stream in self._streams:
+                self._shutdown(stream)
+        for thread in workers:
+            thread.join()

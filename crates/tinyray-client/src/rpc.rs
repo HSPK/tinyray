@@ -5,12 +5,14 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tinyray_proto::rpc::{
     RpcError, RpcOperation, RpcRequest, RpcStatus, MAX_RPC_BATCH, MAX_RPC_FRAME_BYTES,
     MAX_RPC_REQUEST_ID_BYTES, RPC_PROTOCOL,
 };
+
+mod lifecycle;
 
 const OUTCOME_REPLY: u8 = 0;
 const OUTCOME_NOT_DELIVERED: u8 = 1;
@@ -31,6 +33,10 @@ struct RpcGlobal {
     generation: u64,
     runtime: tokio::runtime::Runtime,
     client: tinyray::Client,
+    // Accessed only with the GIL, never held over a callback or drain.
+    servers: Mutex<Vec<Weak<tinyray::Server>>>,
+    python_work: Mutex<usize>,
+    idle: Condvar,
 }
 
 impl RpcGlobal {
@@ -50,19 +56,17 @@ impl RpcGlobal {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             runtime,
             client,
+            servers: Mutex::default(),
+            python_work: Mutex::default(),
+            idle: Condvar::new(),
         }))
-    }
-
-    fn shutdown_python(&self) {
-        self.client.clear_pools();
-    }
-
-    fn abandon_after_fork(&self) {
-        self.client.abandon_after_fork();
     }
 }
 
 fn current_global() -> Result<Arc<RpcGlobal>, String> {
+    if !PYTHON_ALIVE.load(Ordering::Acquire) {
+        return Err("the Python RPC runtime is shutting down".into());
+    }
     let pid = std::process::id();
     let mut slot = global_slot().lock().unwrap();
     if slot.as_ref().is_some_and(|global| global.pid != pid) {
@@ -78,7 +82,7 @@ fn current_global() -> Result<Arc<RpcGlobal>, String> {
 
 fn reset_after_fork_inner() {
     PYTHON_ALIVE.store(true, Ordering::Release);
-    let mut slot = global_slot().lock().unwrap();
+    let mut slot = global_slot().try_lock().expect("GIL protects RPC global");
     if let Some(inherited) = slot.take() {
         inherited.abandon_after_fork();
         std::mem::forget(inherited);
@@ -285,6 +289,7 @@ fn validate_request(request: &RpcRequest) -> Result<(), String> {
             if request.method.is_some()
                 || request.batch_len.is_some()
                 || !request.caller.is_empty()
+                || request.caller_seated.is_some()
                 || !request.target.is_empty()
                 || !request.payload.is_empty()
             {
@@ -298,12 +303,13 @@ fn validate_request(request: &RpcRequest) -> Result<(), String> {
 fn make_request(
     request_id: String,
     caller: String,
+    caller_seated: Option<bool>,
     target: String,
     method: Option<String>,
     batch_len: Option<u16>,
     payload: Vec<u8>,
 ) -> Result<RpcRequest, String> {
-    let request = match (method, batch_len) {
+    let mut request = match (method, batch_len) {
         (Some(method), None) => RpcRequest::call(request_id, caller, target, method, payload),
         (None, Some(batch_len)) => {
             RpcRequest::batch(request_id, caller, target, batch_len, payload)
@@ -312,6 +318,7 @@ fn make_request(
             return Err("native RPC needs either a method or a batch length, but never both".into())
         }
     };
+    request.caller_seated = caller_seated;
     validate_request(&request)?;
     Ok(request)
 }
@@ -377,7 +384,7 @@ impl Drop for RpcCallTicket {
 
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None))]
+#[pyo3(signature = (endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None, caller_seated=None))]
 fn rpc_call_sync(
     py: Python<'_>,
     endpoint: String,
@@ -390,11 +397,13 @@ fn rpc_call_sync(
     method: Option<String>,
     batch_len: Option<u16>,
     blob_owners: Option<Vec<Py<PyBlobRef>>>,
+    caller_seated: Option<bool>,
 ) -> PyResult<RpcOutcome> {
     let blob_owners = clone_blob_owners(py, blob_owners)?;
     let request = make_request(
         request_id,
         caller,
+        caller_seated,
         target,
         method,
         batch_len,
@@ -419,7 +428,7 @@ fn rpc_call_sync(
 
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (loop_, callback, endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None))]
+#[pyo3(signature = (loop_, callback, endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None, caller_seated=None))]
 fn rpc_call_async(
     loop_: Py<PyAny>,
     callback: Py<PyAny>,
@@ -433,11 +442,13 @@ fn rpc_call_async(
     method: Option<String>,
     batch_len: Option<u16>,
     blob_owners: Option<Vec<Py<PyBlobRef>>>,
+    caller_seated: Option<bool>,
 ) -> PyResult<RpcCallTicket> {
     let blob_owners = Python::with_gil(|py| clone_blob_owners(py, blob_owners))?;
     let request = make_request(
         request_id,
         caller,
+        caller_seated,
         target,
         method,
         batch_len,
@@ -466,9 +477,12 @@ fn rpc_call_async(
                     .await,
             )
         };
-        if task_cancellation.is_cancelled() || !PYTHON_ALIVE.load(Ordering::Acquire) {
+        if task_cancellation.is_cancelled() {
             return;
         }
+        let Some(_work) = global.python_work() else {
+            return;
+        };
         Python::with_gil(|py| {
             let completion = Py::new(
                 py,
@@ -497,10 +511,11 @@ fn rpc_reset_after_fork() -> PyResult<()> {
 }
 
 #[pyfunction]
-fn rpc_shutdown() {
+fn rpc_shutdown(py: Python<'_>) {
     PYTHON_ALIVE.store(false, Ordering::Release);
-    if let Some(global) = global_slot().lock().unwrap().as_ref() {
-        global.shutdown_python();
+    let global = global_slot().lock().unwrap().clone();
+    if let Some(global) = global {
+        global.shutdown_python(py);
     }
 }
 
@@ -585,6 +600,7 @@ impl tinyray::Service for PythonService {
         let method = request.method;
         let payload = request.payload;
         let caller = request.context.caller.to_string();
+        let caller_seated = request.context.caller_seated;
         let request_id = request.context.request_id.to_string();
         let batch_len = request.batch_len;
         let dispatched = tokio::task::spawn_blocking(move || {
@@ -615,6 +631,7 @@ impl tinyray::Service for PythonService {
                         caller,
                         request_id,
                         batch_len,
+                        caller_seated,
                     ))
                     .and_then(|value| {
                         value.extract::<(
@@ -692,7 +709,8 @@ impl tinyray::Service for PythonService {
 
 #[pyclass(name = "RpcServer")]
 struct SharedRpcServer {
-    server: Mutex<Option<tinyray::Server>>,
+    server: Mutex<Option<Arc<tinyray::Server>>>,
+    global: Arc<RpcGlobal>,
     identity: String,
     #[pyo3(get)]
     port: u16,
@@ -730,23 +748,44 @@ impl SharedRpcServer {
             .rsplit_once(':')
             .and_then(|(_, port)| port.parse().ok())
             .ok_or_else(|| PyRuntimeError::new_err("native RPC listener returned no port"))?;
+        let server = Arc::new(server);
+        let mut servers = global.servers.lock().unwrap();
+        servers.retain(|entry| entry.strong_count() != 0);
+        servers.push(Arc::downgrade(&server));
+        drop(servers);
         Ok(Self {
             server: Mutex::new(Some(server)),
+            global,
             identity,
             port,
         })
     }
 
     fn close(&self, py: Python<'_>) {
-        if let Some(mut server) = self.server.lock().unwrap().take() {
-            py.allow_threads(|| server.close());
+        let server = self.server.lock().unwrap().clone();
+        if let Some(server) = server {
+            py.allow_threads(|| server.drain());
+            // Drop the final listener reference under the GIL. The fork hook
+            // can still find it while another thread is waiting for drain.
+            self.server.lock().unwrap().take();
+            drop(server);
         }
     }
 
     fn abandon(&self) {
-        if let Some(mut server) = self.server.lock().unwrap().take() {
-            server.abandon();
+        if let Some(server) = self.server.lock().unwrap().as_ref() {
+            server.close_inherited_sockets();
         }
+    }
+
+    fn withdraw_on_failure(&self, member: &crate::Client) -> PyResult<()> {
+        let server = self.server.lock().unwrap();
+        let server = server
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("the RPC listener is closed"))?;
+        let publisher = member.shared.clone();
+        server.on_listener_failure(move || publisher.set_url(None));
+        Ok(())
     }
 
     #[getter]
@@ -780,8 +819,8 @@ impl SharedRpcServer {
 
 impl Drop for SharedRpcServer {
     fn drop(&mut self) {
-        if let Some(mut server) = self.server.get_mut().unwrap().take() {
-            server.close();
+        if let Some(server) = self.server.get_mut().unwrap().take() {
+            self.global.release_server(server);
         }
     }
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import itertools
+import multiprocessing
 import os
 import socket
 import struct
@@ -35,6 +36,9 @@ class Service:
     def echo(self, value: int) -> int:
         self.calls += 1
         return value
+
+    def caller(self, ctx: tinyray.CallContext):
+        return [ctx.identity, ctx.slot, ctx.request_id]
 
     def delayed(self, value: str, seconds: float) -> str:
         self.calls += 1
@@ -456,6 +460,43 @@ def _read_request(connection: socket.socket) -> dict:
 
 def _success(request_id: str, value) -> bytes:
     return frame({"v": 1, "id": request_id, "status": "success", "body": dumps(value)})
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_direct_handle_caller_and_request_ids_after_fork_and_leave(served, registry):
+    _, _, handle = served
+    fork = multiprocessing.get_context("fork")
+    receive, send = fork.Pipe(duplex=False)
+
+    def child_calls():
+        with send:
+            first = handle.caller.timeout(3)()
+            with tinyray.request_id("child-pin"):
+                send.send((first, handle.caller.timeout(3)()))
+
+    with receive, tinyray.request_id("parent-pin"):
+        with tinyray.join("caller", slot=3) as member:
+            assert handle.caller() == [member.identity, 3, "parent-pin"]
+            worker = fork.Process(target=child_calls)
+            worker.start()
+            send.close()
+            try:
+                assert receive.poll(8), "child could not use its retained direct handle"
+                child, pinned = receive.recv()
+                assert child[:2] == ["", None]
+                assert child[2] not in ("", "parent-pin")
+                assert pinned == ["", None, "child-pin"]
+            finally:
+                worker.join(5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(5)
+            assert worker.exitcode == 0
+            assert handle.caller() == [member.identity, 3, "parent-pin"]
+        assert handle.caller() == ["", None, "parent-pin"]
+    parent = handle.caller()
+    assert parent[:2] == ["", None]
+    assert parent[2] and parent[2] != child[2]
 
 
 def test_request_id_mismatch_is_unknown_and_discards_the_connection():

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import pickle
-import socket
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,9 @@ from pathlib import Path
 
 import tinyray
 
-REGISTRY = Path(sys.executable).parent / "tinyray"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _harness import Fleet  # noqa: E402
+
 WORLD = 4
 WORKERS = 4
 STEPS = 12
@@ -45,9 +46,8 @@ def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
         def next_batch(self, step: int) -> dict:
             """Returns where the batch is, not the batch.
 
-            Handing back the array itself would be rejected: the payload limit
-            is enforced, so the mistake fails immediately instead of quietly
-            making the control plane slow.
+            Handing back the array itself would still work, but would warn
+            about sending a large payload over the control plane.
             """
             path = os.path.join(spool, f"shard{shard}-step{step}.pkl")
             with open(path, "wb") as fh:
@@ -57,6 +57,9 @@ def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
 
         def served_count(self) -> int:
             return self.served
+
+        def inline_batch_size(self, batch: bytes) -> int:
+            return len(batch)
 
     svc = DataWorker()
     with tinyray.join("dataworker", "churn", serves=svc) as me:
@@ -105,13 +108,12 @@ def run_trainer(rank: int, spool: str) -> None:
         threading.Thread(target=watchdog, daemon=True).start()
 
         workers = tinyray.pool("dataworker")
-        workers.wait(count=1, timeout=30)
+        workers.wait(shard=rank, count=1, timeout=30)
 
         consumed = 0
         for step in range(STEPS):
-            if broken.is_set():
-                print(f"[trainer/{rank}] round broke at step {step}", flush=True)
-                break
+            if broken.is_set() or not ep.valid:
+                raise RuntimeError(f"[trainer/{rank}] round broke after {consumed}/{STEPS} batches")
             # Each rank takes its own shard: a data-parallel rank that reads
             # someone else's shard silently trains on the wrong data.
             note = workers.pick(shard=rank).next_batch(step=step)
@@ -123,9 +125,23 @@ def run_trainer(rank: int, spool: str) -> None:
             me.ready(step=step + 1)
             time.sleep(0.02)  # stands in for forward/backward
 
+        if consumed != STEPS or not ep.valid:
+            raise RuntimeError(f"[trainer/{rank}] could not finish this round")
+        # Persistent acknowledgements: a fast rank may leave as soon as the
+        # last rank finishes without racing a slow rank's final registry read.
+        markers = [Path(spool) / f"done-{ep.roster}-{r}" for r in range(WORLD)]
+        markers[rank].touch()
+        deadline = time.monotonic() + 30
+        while not all(marker.exists() for marker in markers):
+            if not ep.valid or time.monotonic() >= deadline:
+                # Check once more: a peer may have passed the barrier and
+                # left between our scan and the validity check.
+                if all(marker.exists() for marker in markers):
+                    break
+                raise RuntimeError(f"[trainer/{rank}] round broke before all ranks finished")
+            time.sleep(0.02)
         me.ready(done=True)
         print(f"[trainer/{rank}] consumed {consumed} batches", flush=True)
-        time.sleep(0.6)
 
 
 def show_the_nudge_is_real(spool: str) -> None:
@@ -145,12 +161,17 @@ def show_the_nudge_is_real(spool: str) -> None:
             f"{note['bytes'] // (1 << 20)} MB batch",
             flush=True,
         )
+        batch = b"\0" * BATCH_BYTES
         with warnings.catch_warnings(record=True) as heard:
             warnings.simplefilter("always", tinyray.OversizeWarning)
-            worker.next_batch(step="x" * (2 << 20))
-        if not heard:
+            received = worker.inline_batch_size(batch=batch)
+        assert received == len(batch), "the worker received the wrong number of bytes"
+        nudge = next(
+            (w.message for w in heard if issubclass(w.category, tinyray.OversizeWarning)), None
+        )
+        if nudge is None:
             raise AssertionError("the payload nudge did not fire")
-        said = str(heard[0].message)[:60]
+        said = str(nudge)[:60]
         print(f"[probe] oversized payload warned about: {said}...", flush=True)
 
 
@@ -161,55 +182,37 @@ ROLES = {
 }
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ROLES:
         ROLES[sys.argv[1]](sys.argv[2:])
         return 0
 
-    if not REGISTRY.exists():
-        print(f"install first: maturin develop --release ({REGISTRY} missing)")
-        return 1
+    with tempfile.TemporaryDirectory(prefix="tinyray-batches-") as spool, Fleet() as fleet:
 
-    port = free_port()
-    registry = subprocess.Popen(
-        [str(REGISTRY), "--listen", f"127.0.0.1:{port}", "--ttl-ms", "2000"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    env = dict(os.environ, TINYRAY_REGISTRY=f"127.0.0.1:{port}")
-    spool = tempfile.mkdtemp(prefix="tinyray-batches-")
-    time.sleep(0.8)
+        def role(name: str, *args: str) -> subprocess.Popen:
+            return fleet.spawn(__file__, name, *args, spool)
 
-    procs = [
-        subprocess.Popen([sys.executable, __file__, "dataworker", f"dw{i}", str(i), spool], env=env)
-        for i in range(WORKERS)
-    ]
-    time.sleep(0.4)
-    procs.append(subprocess.Popen([sys.executable, __file__, "probe", spool], env=env))
-    procs[-1].wait(timeout=60)
-    procs.pop()
+        def wait_role(child: subprocess.Popen, timeout: int) -> int:
+            code = child.wait(timeout=timeout)
+            if code:
+                print(f"{child.args[2]} exited {code}", file=sys.stderr)
+            return code if code >= 0 else 128 - code
 
-    trainers = [
-        subprocess.Popen([sys.executable, __file__, "trainer", str(r), spool], env=env)
-        for r in range(WORLD)
-    ]
-    t0 = time.monotonic()
-    rc = 0
-    for p in trainers + procs:
-        if p.wait(timeout=120) != 0:
-            rc = 1
-    print(f"\nfinished in {time.monotonic() - t0:.1f}s")
-    registry.terminate()
-    for leftover in Path(spool).glob("*"):
-        leftover.unlink()
-    Path(spool).rmdir()
-    return rc
+        workers = [role("dataworker", f"dw{i}", str(i)) for i in range(WORKERS)]
+        if code := wait_role(role("probe"), timeout=60):
+            return code
+
+        t0 = time.monotonic()
+        trainers = [role("trainer", str(r)) for r in range(WORLD)]
+        for child in trainers + workers:
+            if code := wait_role(child, timeout=120):
+                return code
+        assert fleet.registry is not None
+        if fleet.registry.poll() is not None:
+            print(f"registry exited {fleet.registry.returncode}", file=sys.stderr)
+            return 1
+        print(f"\nfinished in {time.monotonic() - t0:.1f}s")
+        return 0
 
 
 if __name__ == "__main__":

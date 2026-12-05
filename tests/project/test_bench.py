@@ -114,6 +114,74 @@ def test_obsolete_baseline_is_refused_before_measurement(monkeypatch, tmp_path):
     assert caught.value.code == 2 and not called
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_output_cannot_overwrite_comparison_baseline(monkeypatch, tmp_path, alias):
+    baseline = tmp_path / "baseline.json"
+    original = json.dumps(results(rpc_latency={"p50_ms": 1.0, "p90_ms": 1.0}))
+    baseline.write_text(original)
+    output = baseline
+    if alias:
+        output = tmp_path / "output.json"
+        output.hardlink_to(baseline)
+    monkeypatch.setattr(bench, "SCENARIOS", {"rpc_latency": lambda: pytest.fail("ran benchmark")})
+    with pytest.raises(SystemExit) as caught:
+        bench.main(["--check", str(baseline), "--json", str(output)])
+    assert caught.value.code == 2 and baseline.read_text() == original
+
+
+def test_rpc_error_benchmark_rejects_success(monkeypatch):
+    joined = bench.joined
+
+    def serve_without_error(*args, **kwargs):
+        type(kwargs["serves"]).boom = lambda self: "ok"
+        return joined(*args, **kwargs)
+
+    monkeypatch.setattr(bench, "joined", serve_without_error)
+    monkeypatch.setattr(bench, "timed", lambda fn, **kw: fn())
+    with pytest.raises(RuntimeError, match="expected boom"):
+        bench.bench_rpc_error()
+
+
+def test_payload_benchmark_rejects_a_truncated_echo(monkeypatch):
+    monkeypatch.setattr(bench.Service, "echo", lambda self, blob: blob[:-1])
+    with pytest.raises(RuntimeError, match="original payload"):
+        bench.bench_rpc_payload()
+
+
+@pytest.mark.parametrize("crash", [False, True], ids=["watch-ended", "watch-crashed"])
+def test_filtered_wakeup_benchmark_requires_a_real_watched_change(monkeypatch, crash):
+    from contextlib import nullcontext
+
+    watching = bench.watching
+
+    def broken():
+        if crash:
+            raise RuntimeError("observer crashed")
+        yield []  # waking is not enough; this is not the expected state
+
+    monkeypatch.setattr(
+        bench,
+        "watching",
+        lambda pool, **kw: nullcontext(broken()) if "fields" in kw else watching(pool, **kw),
+    )
+    with pytest.raises(RuntimeError, match="observer crashed" if crash else "without reporting"):
+        bench.bench_watch_wakeup()
+
+
+def test_idle_benchmark_propagates_watcher_startup_failure():
+    script = """
+import bench, tinyray
+def fail(self):
+    raise ValueError('watch startup failed')
+tinyray._Watching._step = fail
+bench.bench_idle_waiters()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode != 0 and "ValueError: watch startup failed" in proc.stderr
+
+
 def test_unsupported_features_are_distinct_from_execution_errors(monkeypatch, tmp_path):
     def unsupported():
         raise bench.UnsupportedScenario("old wheel")
@@ -179,6 +247,33 @@ def test_benchmark_teardown_closes_members_and_restores_environment(monkeypatch)
 
     assert os.environ["TINYRAY_REGISTRY"] == "original:123"
     assert not bench._registries and tinyray._client is None
+
+
+@pytest.mark.parametrize(
+    "service,banner,error,message",
+    [
+        (bench.RemoteService(), "REA", TimeoutError, "timed out"),
+        (bench.RustRemoteService("unused"), "old banner\n", RuntimeError, "old banner"),
+    ],
+)
+def test_stalled_peer_startup_reports_error_and_reaps_child(
+    monkeypatch, service, banner, error, message
+):
+    child = (
+        "import select, sys\n"
+        f"sys.stdout.write({banner!r}); sys.stdout.flush()\n"
+        "sys.exit(0 if select.select([sys.stdin], [], [], 4)[0] "
+        "and sys.stdin.readline() == '\\n' else 9)"
+    )
+    popen = subprocess.Popen
+    monkeypatch.setattr(bench, "PEER_REPLY_TIMEOUT", 0.5)
+    monkeypatch.setattr(bench, "rust_service_binary", lambda: sys.executable)
+    monkeypatch.setattr(
+        bench.subprocess, "Popen", lambda _, **kw: popen([sys.executable, "-c", child], **kw)
+    )
+    with pytest.raises(error, match=message), service:
+        pytest.fail("peer was not ready")
+    assert service.proc.returncode == 0
 
 
 def test_python_optimization_cannot_remove_workloads_or_cleanup():

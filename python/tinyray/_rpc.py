@@ -11,6 +11,7 @@ import itertools
 import math
 import sys
 import threading
+import uuid
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator
@@ -36,14 +37,28 @@ DEFAULT_TIMEOUT = 30.0
 MAX_BATCH = 128
 _MAX_REQUEST_ID = 200
 
-_identity = ""
+_caller: tuple[str, bool | None] = ("", None)
+_anonymous = f"anon-{uuid.uuid4().hex}"
 _T = TypeVar("_T")
 _RAW_RETURN = object()
 
 
-def set_identity(who: str) -> None:
-    global _identity
-    _identity = who
+def set_identity(who: str, *, seated: bool) -> None:
+    global _caller
+    _caller = who, seated
+
+
+def clear_identity() -> None:
+    global _caller
+    _caller = "", None
+
+
+def _identity_parts(identity: str) -> tuple[str, str, str]:
+    pool, slash, suffix = identity.rpartition("/")
+    if not slash:
+        return identity, "", ""
+    key, _, tenure = suffix.partition("#")
+    return pool, key, tenure
 
 
 _per_loop_lock = threading.Lock()
@@ -77,8 +92,10 @@ def per_loop(
 
 def reset_after_fork() -> None:
     """Drop inherited loop locks, runtimes, pools, listeners, and sockets."""
-    global _per_loop_lock
+    global _per_loop_lock, _anonymous
     _per_loop_lock = threading.Lock()
+    clear_identity()
+    _anonymous = f"anon-{uuid.uuid4().hex}"
     _native.rpc_reset_after_fork()
 
 
@@ -143,14 +160,16 @@ def _prepare(
 
 
 _seq = itertools.count(1)
-_pinned: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+_pinned: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
     "tinyray_request_id", default=None
 )
 
 
 def _request_id() -> str:
     fixed = _pinned.get()
-    return fixed if fixed is not None else _generated_request_id(_identity or "anon", next(_seq))
+    if fixed is not None and fixed[0] == _anonymous:
+        return fixed[1]
+    return _generated_request_id(_caller[0] or _anonymous, next(_seq))
 
 
 def _generated_request_id(identity: str, sequence: int) -> str:
@@ -180,7 +199,8 @@ def request_id(value: str) -> Iterator[str]:
             f"a request id of {len(value.encode())} bytes is too long; keep it "
             "under 200. It is sent on every attempt."
         )
-    token = _pinned.set(value)
+    # Contexts (and their reset tokens) survive fork; a parent's pin does not.
+    token = _pinned.set((_anonymous, value))
     try:
         yield value
     finally:
@@ -196,16 +216,21 @@ def _batch_request_id(root: str, index: int) -> str:
     return f"{prefix}~{digest}{suffix}"
 
 
-def _timeout_ms(timeout: float) -> int:
+def _timeout_ms(timeout: float, *, operation: str = "RPC") -> int:
     try:
         seconds = float(timeout)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(
-            f"RPC timeout has to be a finite non-negative number, got {timeout!r}"
+            f"{operation} timeout has to be a finite non-negative number, got {timeout!r}"
         ) from exc
     if not math.isfinite(seconds) or seconds < 0:
-        raise ValueError(f"RPC timeout has to be a finite non-negative number, got {timeout!r}")
-    return min(math.ceil(seconds * 1000), (1 << 64) - 1)
+        raise ValueError(
+            f"{operation} timeout has to be a finite non-negative number, got {timeout!r}"
+        )
+    maximum = (1 << 64) - 1
+    if seconds >= maximum / 1000:
+        return maximum
+    return math.ceil(seconds * 1000)
 
 
 def _transport_error(handle: Any, name: str, outcome: Any) -> Unreachable:
@@ -302,7 +327,7 @@ def _decode_batch(outcome: Any, target: str, expected: int, raw: bytes | None = 
         raise OutcomeUnknown(invalid)
     try:
         _raise_reply(outcome, target)
-    except (AttributeError, TypeError, Fenced, RemoteError) as exc:
+    except (AttributeError, TypeError, Fenced, RemoteError, NotDelivered) as exc:
         raise BatchError(index, results, exc) from exc
     raise OutcomeUnknown(invalid)
 
@@ -317,16 +342,18 @@ def _native_sync(
     blob_owners: tuple[Any, ...] = (),
 ) -> Any:
     endpoint = _endpoint(handle)
+    caller, seated = _caller
     outcome = _native.rpc_call_sync(
         endpoint,
         request,
-        _identity,
+        caller,
         handle.identity,
         body,
         _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
         blob_owners=blob_owners,
+        caller_seated=seated,
     )
     if outcome.kind != _native.RPC_OUTCOME_REPLY:
         raise _transport_error(handle, name, outcome)
@@ -380,18 +407,20 @@ async def _await_native(
         else:
             future.set_result(outcome)
 
+    caller, seated = _caller
     ticket = _native.rpc_call_async(
         loop,
         complete,
         _endpoint(handle),
         request,
-        _identity,
+        caller,
         handle.identity,
         body,
         _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
         blob_owners=blob_owners,
+        caller_seated=seated,
     )
     try:
         outcome = await future
