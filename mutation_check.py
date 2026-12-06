@@ -583,7 +583,7 @@ MUTANTS = [
         "            changed |= self.accepted.swap(false, Ordering::Relaxed);",
         "            changed |= self.accepted.swap(true, Ordering::Relaxed);",
         "tests/registry/test_restart.py"
-        "::test_a_frozen_owner_waking_after_a_restart_does_not_take_the_seat_back",
+        "::test_a_fenced_owner_stays_fenced_after_registry_restart",
     ),
     (
         "a forked child runs the parent's exit hook",
