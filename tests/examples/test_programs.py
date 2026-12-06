@@ -1,7 +1,7 @@
 """示例是文档表面的一部分，但它们不在默认测试里，只有人想起来才会跑。
 
-今晚改了六处行为（join 遇拒绝抛错、池子形状要一致、state 有预算、TTL 有下限、
-首次查询等回音、方法服务端答复超预算），全都是能让示例静默失效的改动。
+join 遇拒绝抛错、state 有预算、TTL 有下限、首次查询等回音、方法服务端答复超预算，
+这些行为的改动都可能让示例静默失效。
 
 用 `-m examples` 跑。默认排除，因为它要几分钟。
 
@@ -159,7 +159,9 @@ def test_example_runs_clean(path: pathlib.Path):
         f"{path.name} 退出码 {out.returncode}\n{out.stdout[-800:]}\n{out.stderr[-800:]}"
     )
     if path.name == "dataloader_to_trainer.py":
-        assert "[probe] oversized payload warned about:" in out.stdout
+        assert f"[probe] inline batch delivered: {dataloader_to_trainer.BATCH_BYTES} bytes" in (
+            out.stdout
+        )
         assert sorted(re.findall(r"\[trainer/(\d+)\] consumed (\d+) batches", out.stdout)) == [
             (str(rank), str(dataloader_to_trainer.STEPS))
             for rank in range(dataloader_to_trainer.WORLD)

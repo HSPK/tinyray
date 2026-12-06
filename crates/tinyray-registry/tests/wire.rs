@@ -94,17 +94,13 @@ async fn request_on<T: Serialize, R: DeserializeOwned>(
 fn beat(id: u64, incarnation: u64) -> Beat {
     Beat {
         pool: "p".into(),
-        slot: None,
-        id,
+        slot: id,
         incarnation,
         publication: Some(0),
-        policy: "churn".into(),
-        size: None,
         url: None,
         state: Value::Null,
         ready: true,
         leaving: false,
-        exclusive: false,
         methods: Vec::new(),
         watch: vec!["p".into()],
         seen: HashMap::new(),
@@ -188,7 +184,24 @@ async fn held_beat_returns_unseen_empty_rosters_alongside_a_busy_pool_delta() {
     assert_eq!(next.pools.len(), 1, "already-seen empty rosters are quiet");
     let populated = &next.pools["empty-b"];
     assert!(populated.version > watcher.seen["empty-b"]);
-    assert_eq!(populated.changed[0].id, arrival.id);
+    assert_eq!(populated.changed[0].id, arrival.slot);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_registration_cannot_opt_out_of_slot_ownership() {
+    let (endpoint, server) = start().await;
+    let held = beat(0, 1);
+    let ack: BeatAck = request(&endpoint, 1, OP_BEAT, &held, OP_BEAT_ACK).await;
+    assert!(ack.accepted);
+
+    let mut challenger = serde_json::to_value(beat(0, 2)).unwrap();
+    assert!(challenger.get("exclusive").is_none());
+    challenger["exclusive"] = false.into();
+    let ack: BeatAck = request(&endpoint, 2, OP_BEAT, challenger, OP_BEAT_ACK).await;
+    assert!(!ack.accepted);
+    let ack: BeatAck = request(&endpoint, 3, OP_BEAT, held, OP_BEAT_ACK).await;
+    assert!(ack.accepted);
     server.abort();
 }
 
@@ -368,7 +381,8 @@ async fn health_beat_debug_refusal_and_goodbye_are_correlated_operations() {
 async fn malformed_and_unknown_operations_return_structured_errors() {
     let (endpoint, server) = start().await;
 
-    let raw = raw_request(&endpoint, &RegistryEnvelope::new(41, "teleport", ())).await;
+    let legacy = serde_json::json!({"pool": "p", "policy": "stateful", "id": 0, "slot": 0, "incarnation": 1});
+    let raw = raw_request(&endpoint, &RegistryEnvelope::new(41, "beat", legacy)).await;
     let unknown: RegistryEnvelope<RegistryProtocolError> = decode_message(&raw).unwrap();
     assert_eq!(unknown.request_id, 41);
     assert_eq!(unknown.operation, OP_ERROR);
@@ -394,7 +408,7 @@ async fn malformed_and_unknown_operations_return_structured_errors() {
             serde_json::json!({
                 "request_id": 46,
                 "operation": OP_BEAT,
-                "payload": {"pool": "p", "id": "wrong"}
+                "payload": {"pool": "p", "slot": "wrong"}
             }),
         ),
     ] {

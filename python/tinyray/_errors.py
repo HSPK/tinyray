@@ -75,7 +75,7 @@ class Stale(TinyrayError):
 
 
 class SeatTaken(TinyrayError):
-    """Asked for a seat exclusively and somebody live already holds it."""
+    """Another tenure holds the slot, or the registry has fenced this tenure."""
 
 
 class NotFound(LookupError):
@@ -83,26 +83,8 @@ class NotFound(LookupError):
 
 
 class PolicyError(ValueError):
-    """The policy, seat or size asked for does not make sense together."""
+    """The requested seat is not valid."""
 
 
 class OversizeWarning(UserWarning):
-    """A payload past the size the control plane is meant for; see SOFT_BODY.
-
-    Silence it the usual way:
-
-        warnings.filterwarnings("ignore", category=tinyray.OversizeWarning)
-    """
-
-
-class OldRegistryWarning(UserWarning):
-    """The registry is older than this package and a feature is unavailable.
-
-    Before long polling, discovery costs a heartbeat interval and many more
-    requests. Before publication ordering, delayed requests can roll back state
-    after flush() confirmed it. Neither limitation should be silent.
-
-    Silence it the usual way:
-
-        warnings.filterwarnings("ignore", category=tinyray.OldRegistryWarning)
-    """
+    """Retained for compatibility with existing warning filters; no longer emitted."""

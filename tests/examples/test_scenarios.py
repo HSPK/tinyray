@@ -3,7 +3,7 @@ import importlib
 import pickle
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import tinyray
@@ -13,19 +13,19 @@ from examples import dataloader_to_trainer as loader
 
 def test_cached_engine_call_rejects_loading_and_old_weights(registry):
     engine = importlib.import_module("examples.02_weight_rollout").Engine()
-    with tinyray.join("engine", "serving", serves=engine) as me:
+    with tinyray.join("engine", slot=0, serves=engine) as me:
         engine.version = 2
-        me.ready(model_version=2).flush()
+        me.publish({"model_version": 2}, ready=True).flush()
         cached = tinyray.pool("engine").wait(model_version=2)[0]
         assert cached.generate("q", 2)["version"] == 2
         engine.version = None
-        me.unready().flush()
+        me.publish(ready=False).flush()
         assert cached.generate("q", 2) is None
         engine.version = 1
-        me.ready(model_version=1).flush()
+        me.publish({"model_version": 1}, ready=True).flush()
         assert cached.generate("q", 2) is None
         engine.version = 3
-        me.ready(model_version=3).flush()
+        me.publish({"model_version": 3}, ready=True).flush()
         assert cached.generate("q", 2)["version"] == 3
 
 
@@ -37,7 +37,7 @@ def test_rollout_cannot_pass_without_a_successful_call(monkeypatch):
     engines.all.return_value = [Mock(state={"model_version": 2})]
     engines.pick.return_value.generate.return_value = None
     monkeypatch.setattr(scenario, "time", clock)
-    monkeypatch.setattr(tinyray, "join", lambda *a: nullcontext(Mock()))
+    monkeypatch.setattr(tinyray, "join", lambda pool, *, slot: nullcontext(Mock()))
     monkeypatch.setattr(tinyray, "pool", lambda _: engines)
     with pytest.raises(RuntimeError, match="no engine served"):
         scenario.run_client([])
@@ -51,8 +51,14 @@ def test_departures_are_tied_to_original_owners_and_must_happen(monkeypatch):
         SimpleNamespace(identity=f"owner-{name}", state={"name": name})
         for name in ("leave", "kill")
     ]
-    crowd.wait_departure.side_effect = lambda identity, timeout: identity == "owner-leave"
-    monkeypatch.setattr(tinyray, "join", lambda *a: nullcontext(Mock()))
+    snapshot = {"owner-kill": crowd.wait.return_value[1]}
+
+    def until(predicate, *, timeout, describe):
+        if not predicate(snapshot):
+            raise TimeoutError(describe)
+
+    crowd.until.side_effect = until
+    monkeypatch.setattr(tinyray, "join", lambda pool, *, slot: nullcontext(Mock()))
     monkeypatch.setattr(tinyray, "pool", lambda _: crowd)
     with pytest.raises(TimeoutError, match="owner-kill"):
         scenario.run_observer(["2"])
@@ -82,7 +88,7 @@ def test_supervisor_does_not_replace_a_loading_owner(monkeypatch):
 
     fleet.spawn.side_effect = spawn
     monkeypatch.setattr(scenario, "Fleet", lambda **kw: nullcontext(fleet))
-    monkeypatch.setattr(tinyray, "join", lambda *a: Mock())
+    monkeypatch.setattr(tinyray, "join", lambda pool, *, slot: Mock())
     monkeypatch.setattr(tinyray, "pool", pools.__getitem__)
     monkeypatch.setenv("TINYRAY_REGISTRY", "")
     assert scenario.driver() == 0
@@ -103,7 +109,7 @@ def test_async_collector_wait_yields_to_the_loop_and_uses_its_result(monkeypatch
     async_pool.await_ready = delayed
     sync = Mock()
     sync.pick.return_value.rollout.return_value = {"text": "ok"}
-    monkeypatch.setattr(tinyray, "join", lambda *a: nullcontext(Mock()))
+    monkeypatch.setattr(tinyray, "join", lambda pool, *, slot: nullcontext(Mock()))
     monkeypatch.setattr(tinyray, "apool", lambda _: async_pool)
     monkeypatch.setattr(tinyray, "pool", lambda _: sync)
     scenario.run_driver([])
@@ -111,24 +117,25 @@ def test_async_collector_wait_yields_to_the_loop_and_uses_its_result(monkeypatch
 
 
 def test_broken_trainer_round_never_publishes_done(monkeypatch, tmp_path):
-    ep = MagicMock(valid=True)
     trainers, workers, me = Mock(), Mock(), Mock()
-    trainers.epoch.return_value = ep
-    monkeypatch.setattr(tinyray, "join", lambda *a, **kw: nullcontext(me))
+    original = [SimpleNamespace(slot=slot, incarnation=1) for slot in range(loader.WORLD)]
+    trainers.all.return_value = original
+    monkeypatch.setattr(tinyray, "join", lambda pool, *, slot: nullcontext(me))
     monkeypatch.setattr(tinyray, "pool", {"trainer": trainers, "dataworker": workers}.__getitem__)
     batch = tmp_path / "batch.pkl"
     batch.write_bytes(pickle.dumps({"shard": 0, "data": b"x"}))
     workers.pick.return_value.next_batch.return_value = {"path": batch, "bytes": 1}
 
-    def publish(**state):
+    def publish(state, *, ready):
         if state.get("step") == 1:
-            ep.valid = False
+            replacement = SimpleNamespace(slot=original[-1].slot, incarnation=2)
+            trainers.all.return_value = [*original[:-1], replacement]
 
-    me.ready.side_effect = publish
+    me.publish.side_effect = publish
     with pytest.raises(RuntimeError, match=f"after 1/{loader.STEPS} batches"):
         loader.run_trainer(0, str(tmp_path))
     workers.pick.return_value.next_batch.assert_called_once_with(step=0)
-    assert not any(call.kwargs.get("done") for call in me.ready.call_args_list)
+    assert not any(call.args[0].get("done") for call in me.publish.call_args_list)
 
 
 @pytest.mark.parametrize(

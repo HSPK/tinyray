@@ -13,8 +13,8 @@ import tinyray
 PEER = textwrap.dedent(
     """
     import json, sys, tinyray
-    with tinyray.join("w", "churn") as m:
-        m.ready(**json.loads(sys.argv[1]))
+    with tinyray.join("w", slot=int(sys.argv[2])) as m:
+        m.publish(json.loads(sys.argv[1]), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -31,17 +31,17 @@ STATES = [
 @pytest.fixture
 def fleet(registry):
     procs = []
-    for st in STATES:
+    for slot, st in enumerate(STATES):
         p = subprocess.Popen(
-            [sys.executable, "-c", PEER, json.dumps(st)],
+            [sys.executable, "-c", PEER, json.dumps(st), str(slot)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
         assert p.stdout.readline().strip() == "READY"
         procs.append(p)
-    me = tinyray.join("c", "churn")
-    me.ready()
+    me = tinyray.join("c", slot=0)
+    me.publish(ready=True)
     tinyray.pool("w").wait(count=len(STATES), timeout=20)
     try:
         yield tinyray.pool("w")
@@ -149,11 +149,11 @@ def test_public_numeric_filters_preserve_exact_values(registry):
         (3, 3.0, True),
         (True, 1.0, False),
     ]
-    with tinyray.join("exact_numbers") as me:
+    with tinyray.join("exact_numbers", slot=0) as me:
         pool = tinyray.pool(me.pool)
         for stored, requested, expected in cases:
             for a, b in [(stored, requested), (requested, stored)]:
-                me.ready(tag=a, nested={"values": [a]}).flush(timeout=2)
+                me.publish({"tag": a, "nested": {"values": [a]}}, ready=True).flush(timeout=2)
                 assert len(pool.all(tag=a)) == 1, "exact-match control"
                 assert len(pool.all(tag=b)) == int(expected), (a, b)
                 assert len(pool.all(nested={"values": [b]})) == int(expected), (a, b)

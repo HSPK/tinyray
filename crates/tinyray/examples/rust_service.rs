@@ -1,8 +1,7 @@
 use serde::Serialize;
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tinyray::{BlobRef, MemberBuilder, Router, ServiceError};
+use tinyray::{MemberBuilder, Router, ServiceError};
 
 #[derive(Serialize)]
 struct SeenContext {
@@ -27,15 +26,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.parse())
         .transpose()?
         .unwrap_or(0);
-    let size = args
-        .next()
-        .map(|value| value.parse())
-        .transpose()?
-        .unwrap_or(1);
+    if args.next().is_some() {
+        return Err("usage: rust_service [registry [pool [slot]]]".into());
+    }
 
     let mut router = Router::new();
     let pong = std::sync::Arc::new(rmp_serde::to_vec_named("pong")?);
-    let retained = Arc::new(Mutex::new(None::<BlobRef>));
     router
         .raw("ping_raw", {
             let pong = pong.clone();
@@ -53,48 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             |_context, value: Vec<u8>| async move { Ok(value) },
         )?
         .typed_arg("job", |_context, value: Job| async move { Ok(value) })?
-        .typed_arg("blob_len", |_context, value: BlobRef| async move {
-            Ok(value.len())
-        })?
         .typed_arg("bytes_len", |_context, value: Vec<u8>| async move {
             Ok(value.len())
-        })?
-        .typed_arg(
-            "echo_blob",
-            |_context, value: BlobRef| async move { Ok(value) },
-        )?
-        .typed_no_args("make_blob", |_context| async move {
-            BlobRef::from_bytes(b"made-by-rust")
-                .map_err(|error| ServiceError::remote("BlobError", error.to_string()))
-        })?
-        .typed_arg("retain_blob", {
-            let retained = retained.clone();
-            move |_context, value: BlobRef| {
-                let retained = retained.clone();
-                async move {
-                    let length = value.len();
-                    *retained.lock().unwrap() = Some(value);
-                    Ok(length)
-                }
-            }
-        })?
-        .typed_no_args("retained_len", {
-            let retained = retained.clone();
-            move |_context| {
-                let retained = retained.clone();
-                async move { Ok(retained.lock().unwrap().as_ref().map_or(0, BlobRef::len)) }
-            }
-        })?
-        .typed_no_args("retained_blob", {
-            let retained = retained.clone();
-            move |_context| {
-                let retained = retained.clone();
-                async move {
-                    retained.lock().unwrap().clone().ok_or_else(|| {
-                        ServiceError::remote("BlobError", "no BlobRef has been retained")
-                    })
-                }
-            }
         })?
         .typed_no_args("context", |context| async move {
             Ok(SeenContext {
@@ -116,13 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(ServiceError::Busy("method at capacity".into()))
         })?;
 
-    let member = MemberBuilder::new(registry, pool)
-        .policy("stateful")
-        .slot(slot)
-        .size(size)
+    let member = MemberBuilder::new(registry, pool, slot)
         .router(router)
         .join(Duration::from_secs(15))?;
-    member.ready(&serde_json::json!({"language": "rust"}))?;
+    member.publish(
+        Some(&serde_json::json!({"language": "rust"})),
+        false,
+        Some(true),
+    )?;
     member.flush(Duration::from_secs(5))?;
     println!("READY {} {}", member.identity(), member.endpoint().unwrap());
 

@@ -17,6 +17,8 @@ def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop(monkeypatch):
     """
 
     class Client:
+        accepted = True
+
         def __init__(self):
             self.info = {}
             self.watched = []
@@ -39,7 +41,7 @@ def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop(monkeypatch):
         def wait_revision(self, revision, timeout_ms):
             self.waited.append((revision, timeout_ms))
             self.revision += 1
-            self.info["cold"] = (0, 0, None, [])
+            self.info["cold"] = (0, 0, [])
             return self.revision
 
     client = Client()
@@ -50,7 +52,7 @@ def test_priming_a_pool_keeps_the_first_async_lookup_off_the_loop(monkeypatch):
     assert len(client.waited) == 1
 
     warm = tinyray.AsyncPool("warm", client)
-    client.info["warm"] = (0, 0, None, [])
+    client.info["warm"] = (0, 0, [])
     warm._settle()
     assert len(client.waited) == 1
 
@@ -59,8 +61,8 @@ def test_a_cold_async_lookup_still_answers_correctly(registry):
     """停顿是为了不撒谎换来的，所以答案必须是对的。"""
 
     async def main() -> None:
-        with tinyray.join("c", "churn") as me:
-            me.ready(host="h1")
+        with tinyray.join("c", slot=0) as me:
+            me.publish({"host": "h1"}, ready=True)
             await asyncio.sleep(0.5)
             found = tinyray.apool("c").all()
             assert len(found) == 1, "首次异步查询把一个有人的池子报成了空的"

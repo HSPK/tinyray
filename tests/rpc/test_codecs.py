@@ -148,20 +148,14 @@ def test_composite_large_integer_keys_preserve_hashable_shapes(echo):
     assert handle.echo(value) == value
 
 
-def test_ordinary_values_skip_blob_tracking_scopes(monkeypatch):
+def test_dataclass_decodes_as_a_map_or_its_declared_type():
     value = Plain(
         datetime(2026, 9, 18, 8, 0, tzinfo=timezone.utc),
         b"payload",
         (3, 5),
     )
 
-    def unexpected_scope(*args, **kwargs):
-        pytest.fail("ordinary MessagePack opened a BlobRef tracking scope")
-
-    monkeypatch.setattr(_msgpack, "_encode_with_blob_scope", unexpected_scope)
-    monkeypatch.setattr(_msgpack, "_decode_with_scope", unexpected_scope)
-    raw, owners = _msgpack.dumps_with_blob_refs(value)
-    assert owners == ()
+    raw = _msgpack.dumps(value)
     assert _msgpack.loads(raw) == {
         "when": value.when,
         "payload": value.payload,
@@ -251,10 +245,10 @@ def test_framework_model_objects_and_types_are_explicitly_unsupported(echo, monk
     assert service.calls == 0
 
 
-def test_removed_model_extension_codes_have_no_special_meaning():
-    for code in (127,):
-        value = msgspec.msgpack.Ext(code, b"former-model-marker")
-        assert _msgpack.loads(msgspec.msgpack.encode(value)) == value
+@pytest.mark.parametrize("code", [124, 127])
+def test_unknown_extension_codes_round_trip_as_opaque_data(code):
+    value = msgspec.msgpack.Ext(code, b"opaque")
+    assert _msgpack.loads(_msgpack.dumps(value)) == value
 
 
 def test_malformed_custom_extension_is_a_caller_fault_not_an_unknown_outcome(echo):

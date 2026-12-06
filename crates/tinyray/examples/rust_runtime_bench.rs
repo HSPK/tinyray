@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .ok_or("usage: rust_runtime_bench REGISTRY")?;
     let started = Instant::now();
-    let member = MemberBuilder::new(registry, "runtime-bench")
+    let member = MemberBuilder::new(registry, "runtime-bench", 0)
         .router(Router::new())
         .rpc_worker_threads(4)
         .join(Duration::from_secs(15))?;

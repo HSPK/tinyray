@@ -64,8 +64,8 @@ def hog_the_gil(stop: threading.Event, until: float) -> list[threading.Thread]:
 
 
 def run_trainer(_: list[str]) -> None:
-    with tinyray.join("trainer", "collective", slot=0, size=1) as me:
-        me.ready(step=0)
+    with tinyray.join("trainer", slot=0) as me:
+        me.publish({"step": 0}, ready=True)
         tinyray.pool("trainer").wait(count=1, timeout=20)
 
         # A Python heartbeat doing the same job, for contrast.

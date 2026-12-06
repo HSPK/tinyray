@@ -8,21 +8,14 @@ pub struct CachedPool {
     pub revision: u64,
     pub roster: u64,
     pub methods: Arc<[String]>,
-    pub size: Option<u64>,
-    pub(super) collective: bool,
     pub members: HashMap<u64, Arc<Member>>,
     pub(super) slots: HashMap<u64, BTreeSet<u64>>,
     pub(super) ids: OnceLock<Vec<u64>>,
     pub(super) ready_ids: OnceLock<Vec<u64>>,
-    pub(super) snapshots: Mutex<[Option<SerializedMembers>; 2]>,
+    pub(super) snapshots: Mutex<[Option<Vec<u8>>; 2]>,
     pub(super) native: Mutex<[Option<Arc<FrozenMembers>>; 2]>,
     pub(super) digest: Mutex<Option<(Vec<String>, u64)>>,
     pub(super) filter_index: Mutex<FilterIndexCache>,
-}
-
-pub(super) struct SerializedMembers {
-    bytes: Vec<u8>,
-    roster: u64,
 }
 
 #[derive(Debug)]
@@ -30,9 +23,7 @@ pub struct FrozenMembers {
     members: Box<[Arc<Member>]>,
     ids: HashMap<u64, usize>,
     slots: HashMap<u64, Box<[usize]>>,
-    roster: u64,
     states: OnceLock<Arc<[u8]>>,
-    canonical_seats: bool,
 }
 
 impl FrozenMembers {
@@ -40,15 +31,11 @@ impl FrozenMembers {
         members.sort_unstable_by_key(|member| member.id);
         let mut ids = HashMap::with_capacity(members.len());
         let mut slots: HashMap<u64, Vec<usize>> = HashMap::new();
-        let mut roster = 0;
-        let mut canonical_seats = true;
         for (index, member) in members.iter().enumerate() {
             ids.insert(member.id, index);
-            canonical_seats &= member.slot == Some(member.id);
             if let Some(slot) = member.slot {
                 slots.entry(slot).or_default().push(index);
             }
-            roster ^= member.roster_hash();
         }
         Self {
             members: members.into_boxed_slice(),
@@ -57,8 +44,6 @@ impl FrozenMembers {
                 .into_iter()
                 .map(|(slot, indices)| (slot, indices.into_boxed_slice()))
                 .collect(),
-            roster,
-            canonical_seats,
             states: OnceLock::new(),
         }
     }
@@ -69,21 +54,6 @@ impl FrozenMembers {
 
     pub fn is_empty(&self) -> bool {
         self.members.is_empty()
-    }
-
-    pub fn roster(&self) -> u64 {
-        self.roster
-    }
-
-    pub(super) fn valid_collective_seats(&self, size: Option<u64>) -> bool {
-        // Sorted unique IDs are ranks when every slot is canonical. With a
-        // full world count and no rank outside it, no rank can be missing.
-        self.canonical_seats
-            && self
-                .members
-                .last()
-                .zip(size)
-                .is_none_or(|(last, size)| last.id < size)
     }
 
     pub fn members(&self) -> &[Arc<Member>] {
@@ -139,10 +109,8 @@ impl FrozenMembers {
 #[derive(Clone, Debug)]
 pub struct FrozenPool {
     pub members: Arc<FrozenMembers>,
-    pub roster: u64,
     pub version: u64,
     pub revision: u64,
-    pub size: Option<u64>,
     pub methods: Arc<[String]>,
 }
 
@@ -156,22 +124,6 @@ pub(super) fn identity_parts(identity: &str) -> Option<(&str, u64, u64)> {
     let (head, incarnation) = identity.rsplit_once('#')?;
     let (pool, key) = head.rsplit_once('/')?;
     Some((pool, decimal(key)?, decimal(incarnation)?))
-}
-
-pub(super) fn identity_matches(pool: &str, member: &Member, identity: &str) -> bool {
-    identity_parts(identity).is_some_and(|(named_pool, key, incarnation)| {
-        named_pool == pool
-            && key == member.slot.unwrap_or(member.id)
-            && incarnation == member.incarnation
-    })
-}
-
-pub(super) fn member_identity(pool: &str, member: &Member) -> String {
-    format!(
-        "{pool}/{}#{}",
-        member.slot.unwrap_or(member.id),
-        member.incarnation
-    )
 }
 
 // At most two serialized buffers and two Arc-backed views per pool, never an
@@ -436,13 +388,7 @@ impl CachedPool {
             self.ready_ids.take();
         }
         let methods_changed = self.methods.as_ref() != d.methods.as_slice();
-        let collective = d.policy == "collective";
-        if self.version != d.version
-            || self.roster != d.roster
-            || self.size != d.size
-            || self.collective != collective
-            || methods_changed
-        {
+        if self.version != d.version || self.roster != d.roster || methods_changed {
             self.revision += 1;
         }
         self.version = d.version;
@@ -450,8 +396,6 @@ impl CachedPool {
         if methods_changed {
             self.methods = Arc::from(d.methods.clone());
         }
-        self.size = d.size;
-        self.collective = collective;
     }
 
     pub fn ids(&self, require_ready: bool) -> &[u64] {
@@ -516,23 +460,6 @@ impl CachedPool {
             let m = self.members[id].as_ref();
             (!require_ready || m.ready).then_some(m)
         })
-    }
-
-    pub fn get(&self, pool: &str, identity: &str) -> Option<&Member> {
-        let (named_pool, key, incarnation) = identity_parts(identity)?;
-        if named_pool != pool {
-            return None;
-        }
-        if let Some(ids) = self.slots.get(&key) {
-            if let Some(member) = ids.iter().find_map(|id| {
-                let member = self.members[id].as_ref();
-                (member.incarnation == incarnation).then_some(member)
-            }) {
-                return Some(member);
-            }
-        }
-        let member = self.members.get(&key)?.as_ref();
-        (member.slot.is_none() && member.incarnation == incarnation).then_some(member)
     }
 
     pub fn choose(
@@ -631,10 +558,8 @@ impl CachedPool {
     pub fn frozen(&self, require_ready: bool) -> FrozenPool {
         FrozenPool {
             members: self.native(require_ready),
-            roster: self.roster,
             version: self.version,
             revision: self.revision,
-            size: self.size,
             methods: self.methods.clone(),
         }
     }
@@ -646,10 +571,8 @@ impl CachedPool {
         if let Some(ids) = self.matching_ids(filter, require_ready) {
             return FrozenPool {
                 members: self.make_native(ids.iter().map(|id| self.members[id].clone())),
-                roster: self.roster,
                 version: self.version,
                 revision: self.revision,
-                size: self.size,
                 methods: self.methods.clone(),
             };
         }
@@ -660,35 +583,29 @@ impl CachedPool {
                     .map(|id| self.members[id].clone())
                     .filter(|member| member.matches(filter)),
             ),
-            roster: self.roster,
             version: self.version,
             revision: self.revision,
-            size: self.size,
             methods: self.methods.clone(),
         }
     }
 
-    pub fn serialized(&self, require_ready: bool) -> (Vec<u8>, u64) {
+    pub fn serialized(&self, require_ready: bool) -> Vec<u8> {
         let mut snapshots = self.snapshots.lock().unwrap();
         let cached = &mut snapshots[usize::from(require_ready)];
         if let Some(cached) = cached {
-            return (cached.bytes.clone(), cached.roster);
+            return cached.clone();
         }
         let members: Vec<&Member> = self
             .ids(require_ready)
             .iter()
             .map(|id| self.members[id].as_ref())
             .collect();
-        let roster = members.iter().fold(0, |h, m| h ^ m.roster_hash());
         let bytes =
             rmp_serde::to_vec_named(&members).expect("members always encode as MessagePack");
         if bytes.len() <= SNAPSHOT_BYTES {
-            *cached = Some(SerializedMembers {
-                bytes: bytes.clone(),
-                roster,
-            });
+            *cached = Some(bytes.clone());
         }
-        (bytes, roster)
+        bytes
     }
 
     pub fn field_digest(&self, fields: &[String]) -> u64 {

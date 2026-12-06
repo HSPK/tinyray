@@ -34,7 +34,6 @@ fn batch_failure_carries_correlation_and_prefix_metadata() {
         batch_index: Some(2),
         completed: Some(2),
         error: Some(RpcError::new("ValueError", "bad item", "trace")),
-        blob_refs: false,
         payload: vec![0x92, 0x01, 0x02],
     };
     let raw = encode_message(&reply, MAX_RPC_FRAME_BYTES).unwrap();
@@ -53,18 +52,6 @@ fn the_minimal_request_header_recovers_an_id_from_an_untyped_body() {
     let header: RpcRequestHeader = decode_message(&raw).unwrap();
     assert_eq!(header.request_id, "correlated");
     assert!(decode_message::<RpcRequest>(&raw).is_err());
-}
-
-#[test]
-fn blob_ack_is_a_payload_free_correlated_control_frame() {
-    let request = RpcRequest::blob_ack("blob-response");
-    let raw = encode_message(&request, MAX_RPC_FRAME_BYTES).unwrap();
-    let decoded: RpcRequest = decode_message(&raw).unwrap();
-    assert_eq!(decoded.operation, RpcOperation::BlobAck);
-    assert_eq!(decoded.request_id, "blob-response");
-    assert!(decoded.caller.is_empty());
-    assert!(decoded.target.is_empty());
-    assert!(decoded.payload.is_empty());
 }
 
 #[test]

@@ -50,15 +50,15 @@ def run_judge(_: list[str]) -> None:
         def untyped(self, anything):  # no annotation: nothing is checked
             return type(anything).__name__
 
-    with tinyray.join("judge", "stateful", slot=0, serves=Judge()) as me:
-        me.ready()
+    with tinyray.join("judge", slot=0, serves=Judge()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         time.sleep(6)
 
 
 def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         judge = tinyray.pool("judge").wait(count=1, timeout=20)[0]
 
         # A plain dict becomes the annotated dataclass on the far side.

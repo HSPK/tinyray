@@ -33,15 +33,15 @@ def run_service(_: list[str]) -> None:
         def with_own_timeout(self, timeout: int) -> str:
             return f"the callee's own timeout argument was {timeout}"
 
-    with tinyray.join("svc", "stateful", slot=0, serves=Service()) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=Service()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         time.sleep(10)
 
 
 def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         svc = tinyray.pool("svc").wait(count=1, timeout=20)[0]
 
         print(

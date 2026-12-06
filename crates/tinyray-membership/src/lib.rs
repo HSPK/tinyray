@@ -37,7 +37,7 @@ mod watch;
 pub use cache::{CachedPool, FrozenMembers, FrozenPool};
 pub use heartbeat::{beat_once, coalesce_gap, spawn};
 pub use shared::{Published, Shared};
-pub use wait::{CacheWaiter, EpochWaitResult, WaitResult, WaitStatus};
+pub use wait::{CacheWaiter, WaitResult, WaitStatus};
 
 #[cfg(test)]
 mod tests;

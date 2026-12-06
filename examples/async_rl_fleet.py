@@ -1,11 +1,12 @@
 """A small async-RL fleet, shaped like a real one.
 
-Four kinds of process, three pools, spread over two simulated nodes:
+Four roles in four pools, spread over two simulated nodes:
 
     node 0                          node 1
-    trainer rank 0,1  (collective)  trainer rank 2,3
-    engine 0          (serving)     engine 1
-    agent worker x3   (churn)       agent worker x3
+    trainer ranks 0,1               trainer ranks 2,3
+    dispatcher 0                    dispatcher 1
+    engine 0                        engine 1
+    agent workers 0,1,2             agent workers 3,4,5
 
 The agents pull work rather than having it pushed at them: whoever is free
 takes the next attempt, which caps the queue at one and keeps a task from
@@ -116,8 +117,8 @@ def run_dispatcher(dp_rank: int, total_tasks: int, expect_reclaim_from: str | No
 
     svc = Dispatcher(dp_rank, total_tasks)
     expected_tasks = set(svc.queue)
-    with tinyray.join("dispatcher", "stateful", slot=dp_rank, serves=svc) as me:
-        me.ready(dp_rank=dp_rank)
+    with tinyray.join("dispatcher", slot=dp_rank, serves=svc) as me:
+        me.publish({"dp_rank": dp_rank}, ready=True)
         while svc.outstanding():
             time.sleep(0.05)
         if len(svc.done) != total_tasks or {d["task"] for d in svc.done} != expected_tasks:
@@ -126,7 +127,7 @@ def run_dispatcher(dp_rank: int, total_tasks: int, expect_reclaim_from: str | No
             raise RuntimeError(
                 f"dispatcher/{dp_rank}: no lease reclaimed from {expect_reclaim_from}"
             )
-        me.ready(finished=True)
+        me.publish({"finished": True}, ready=True)
         rewards = [d["reward"] for d in svc.done]
         print(
             f"[dispatcher/{dp_rank}] collected {len(svc.done)}/{total_tasks} "
@@ -150,16 +151,16 @@ def run_engine(index: int, versions: int) -> None:
             return {"text": f"answer({prompt})", "version": self.version, "engine": index}
 
     svc = Engine()
-    with tinyray.join("engine", "serving", serves=svc) as me:
+    with tinyray.join("engine", slot=index, serves=svc) as me:
         dispatchers = tinyray.pool("dispatcher")
         dispatchers.wait(count=1, timeout=30)
         for v in range(versions):
             # While loading weights the engine is present but not eligible:
             # pick() must not route to it.
-            me.unready()
+            me.publish(ready=False)
             time.sleep(0.15)
             svc.version = v
-            me.ready(model_version=v)
+            me.publish({"model_version": v}, ready=True)
             time.sleep(1.2)
         # The last weights must remain routable until even a reclaimed lease finishes.
         while any(not h.state.get("finished") for h in dispatchers.all()):
@@ -167,14 +168,13 @@ def run_engine(index: int, versions: int) -> None:
 
 
 # --------------------------------------------------------------------------
-# The agent worker: pure churn. Nobody is named, nobody is missed, and one
-# dying costs exactly one attempt.
+# Any free agent can pull work. Losing one costs only its current attempt.
 # --------------------------------------------------------------------------
-def run_agent(worker_id: str, dp_groups: int, crash_on: int = 0) -> None:
+def run_agent(worker_id: str, slot: int, dp_groups: int, crash_on: int = 0) -> None:
     import tinyray
 
-    with tinyray.join("agent", "churn") as me:
-        me.ready(worker=worker_id)
+    with tinyray.join("agent", slot=slot) as me:
+        me.publish({"worker": worker_id}, ready=True)
         dispatchers = tinyray.pool("dispatcher")
         engines = tinyray.pool("engine")
         engines.wait(count=1, timeout=30)
@@ -258,8 +258,8 @@ def run_agent(worker_id: str, dp_groups: int, crash_on: int = 0) -> None:
 def run_trainer(rank: int, world: int) -> None:
     import tinyray
 
-    with tinyray.join("trainer", "collective", slot=rank, size=world) as me:
-        me.ready(step=0)
+    with tinyray.join("trainer", slot=rank) as me:
+        me.publish({"step": 0}, ready=True)
         peers = tinyray.pool("trainer").wait(count=world, timeout=30)
         assert len(peers) == world
         if rank == 0:
@@ -268,7 +268,7 @@ def run_trainer(rank: int, world: int) -> None:
         for step in range(1, 4):
             tinyray.pool("trainer").all(step=step)
             time.sleep(0.4)
-            me.ready(step=step)
+            me.publish({"step": step}, ready=True)
         time.sleep(1.0)
 
     print(f"[trainer/{rank}] finished", flush=True)
@@ -277,7 +277,7 @@ def run_trainer(rank: int, world: int) -> None:
 ROLES = {
     "dispatcher": lambda a: run_dispatcher(int(a[0]), int(a[1]), *a[2:]),
     "engine": lambda a: run_engine(int(a[0]), int(a[1])),
-    "agent": lambda a: run_agent(a[0], int(a[1]), int(a[2])),
+    "agent": lambda a: run_agent(a[0], int(a[1]), int(a[2]), int(a[3])),
     "trainer": lambda a: run_trainer(int(a[0]), int(a[1])),
 }
 
@@ -299,17 +299,22 @@ def main() -> int:
             fleet.spawn(__file__, "engine", e, 3)
 
         # Give this agent DP 0's first lease before starting its competitors.
-        victim = fleet.spawn(__file__, "agent", CRASH_WORKER, 1, 1, label=CRASH_WORKER)
+        seats = {
+            f"n{node}-w{i}": node * agents_per_node + i
+            for node in range(2)
+            for i in range(agents_per_node)
+        }
+        victim = fleet.spawn(
+            __file__, "agent", CRASH_WORKER, seats[CRASH_WORKER], 1, 1, label=CRASH_WORKER
+        )
         code = victim.wait(timeout=45)
         if code != CRASH_EXIT:
             raise RuntimeError(
                 f"{CRASH_WORKER} exited {code}, expected injected crash {CRASH_EXIT}"
             )
-        for node in range(2):
-            for i in range(agents_per_node):
-                worker = f"n{node}-w{i}"
-                if worker != CRASH_WORKER:
-                    fleet.spawn(__file__, "agent", worker, dp_groups, 0)
+        for worker, slot in seats.items():
+            if worker != CRASH_WORKER:
+                fleet.spawn(__file__, "agent", worker, slot, dp_groups, 0)
         rc = fleet.wait_all(timeout=120, expect_nonzero=(CRASH_WORKER,))
         print(f"\nfleet finished in {time.monotonic() - t0:.1f}s")
         return rc

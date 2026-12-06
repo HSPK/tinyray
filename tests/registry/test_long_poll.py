@@ -24,17 +24,17 @@ import time
 
 import tinyray
 
-from tests.support.registry_wire import beat, debug_pools
+from tests.support.registry_wire import beat, debug_pools, release_tenure
 
 PUBLISHER = textwrap.dedent(
     """
     import json, sys, time, tinyray
-    with tinyray.join("lp", "churn") as me:
-        me.ready(v=0)
+    with tinyray.join("lp", slot=0) as me:
+        me.publish(dict(v=0), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
         for i in range(1, 4):
-            me.ready(v=i, at=time.time())
+            me.publish(dict(v=i, at=time.time()), ready=True)
             print(f"SENT {i}", flush=True)
             time.sleep(1.0)
         sys.stdin.readline()
@@ -65,8 +65,8 @@ def test_a_change_arrives_long_before_the_next_beat_would_have(registry):
     断言放在 200ms：明显低于旧的上界（否则证明不了什么），又给足了 CI 上的抖动
     余量。ttl=20s 的默认配置下差距会更大 —— 5,000ms 对 21ms。
     """
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("lp")
     start = pool.snapshot()
 
@@ -74,7 +74,7 @@ def test_a_change_arrives_long_before_the_next_beat_would_have(registry):
     got_three = threading.Event()
 
     def watch() -> None:
-        for snap in pool.changes(since=start.revision, timeout=25):
+        for snap in pool.watch(since=start.revision, timeout=25):
             now = time.time()
             for h in snap:
                 sent = h.state.get("at")
@@ -114,8 +114,8 @@ def test_holding_does_not_cost_extra_beats(registry):
     客户端请求挂起的时长，正好是它本来要睡的那个间隔，所以速率应当不变：
     ttl=2000 -> 间隔 500ms -> 约 2 次/秒。
     """
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     tinyray.pool("quiet-pool")  # 订阅一个永不变化的池子，让它去挂
 
     before = me.stats()["beats_ok"]
@@ -139,8 +139,8 @@ def test_publishing_still_leaves_at_once_while_a_request_is_parked(registry):
     所以发布必须能取消在途的挂起请求。心跳是幂等的，丢掉一个在途请求无害。
     实测（ttl=20s、hold=5s）：0.6ms；不取消的话这里会是 5,000ms 量级。
     """
-    me = tinyray.join("pub", "churn")
-    me.ready(v=0)
+    me = tinyray.join("pub", slot=0)
+    me.publish({"v": 0}, ready=True)
     try:
         worst = 0.0
         for i in range(1, 4):
@@ -148,7 +148,7 @@ def test_publishing_still_leaves_at_once_while_a_request_is_parked(registry):
             time.sleep(1.2)
             base = _server_version(registry.endpoint, "pub")
             t0 = time.monotonic()
-            me.ready(v=i)
+            me.publish({"v": i}, ready=True)
             while time.monotonic() - t0 < 10:
                 if _server_version(registry.endpoint, "pub") > base:
                     break
@@ -165,16 +165,14 @@ def test_publishing_still_leaves_at_once_while_a_request_is_parked(registry):
 def test_a_client_that_asks_for_no_hold_is_answered_at_once(registry):
     """join() 和 leave() 是一次性的、有人在等，绝不能被挂起。
 
-    也是旧客户端的兼容路径：不带 hold_ms 的请求会被当成 0，行为和以前完全一样。
+    不带 hold_ms 的请求会被当成 0。
     """
     body = {
         "pool": "probe",
-        "id": 1,
+        "slot": 1,
         "incarnation": 1,
-        "policy": "churn",
         "ready": True,
         "leaving": False,
-        "exclusive": False,
         "methods": [],
         "watch": ["never-changes"],
         "seen": {},
@@ -200,8 +198,8 @@ def test_publishing_flat_out_does_not_starve_the_heartbeat(registry):
     def registry_says() -> int:
         return debug_pools(registry.endpoint, timeout=2).get("p", {}).get("members", 0)
 
-    with tinyray.join("p", slot=0, size=1) as m:
-        m.ready()
+    with tinyray.join("p", slot=0) as m:
+        m.publish(ready=True)
         tinyray.pool("p")
         time.sleep(registry.ttl_ms / 1000)
         before = m.stats()["beats_ok"]
@@ -210,7 +208,7 @@ def test_publishing_flat_out_does_not_starve_the_heartbeat(registry):
         def spin() -> None:
             i = 0
             while not stop.is_set():
-                m.update(i=i)  # 不加任何节流
+                m.publish({"i": i})  # 不加任何节流
                 i += 1
 
         t = threading.Thread(target=spin, daemon=True)
@@ -241,22 +239,22 @@ def test_a_superseded_member_finds_out_within_a_round_trip(long_lease):
     偶然撞出来的，这里把它钉死。
 
     那段错误的睡眠只在**刚发生过一次取消**之后才开始，所以这条测试必须自己把
-    那个窗口打开：让对方明确发布一次，说一声，然后立刻抢座。指望 join 时的
-    `ready()` 碰巧制造出取消是不行的 —— 三次里会漏一次。
+    那个窗口打开：等对方确认发布，再用原任期发送告别，接任者才可以入座。指望
+    join 时的 `ready()` 碰巧制造出取消是不行的 —— 三次里会漏一次。
     """
     peer = textwrap.dedent(
         f"""
         import os, sys, time, tinyray
         os.environ["TINYRAY_REGISTRY"] = "{long_lease.endpoint}"
-        m = tinyray.join("seat", "stateful", slot=0)
-        m.ready()
+        m = tinyray.join("seat", slot=0)
+        m.publish(ready=True)
         m.flush()
-        print("UP", flush=True)
+        print(f"UP {{m.incarnation}}", flush=True)
         sys.stdin.readline()
         # 一次发布取消掉挂起的请求，取消之后那一个是不挂起的 —— 这正是那段
         # 错误睡眠的入口。发完就闭嘴，否则后续发布会把它从睡眠里叫醒。
         before = m.stats()["beats_ok"]
-        m.update(nudge=1)
+        m.publish(dict(nudge=1))
         # 等那个不挂起的替补请求真的回来，窗口才算打开。原先这里是对面 sleep
         # 固定 0.3s，机器一忙就不够 —— 顶替落在窗口打开之前，幽灵当场就知道，
         # 于是把 bug 放回去测试照样通过（在变异脚本里量到过 0.70s 的"通过"）。
@@ -276,15 +274,17 @@ def test_a_superseded_member_finds_out_within_a_round_trip(long_lease):
         text=True,
     )
     try:
-        assert ghost.stdout.readline().strip() == "UP", ghost.stderr.read()
+        status, tenure = ghost.stdout.readline().split()
+        assert status == "UP"
         ghost.stdin.write("\n")
         ghost.stdin.flush()
         # 对面自己确认了替补请求已经回来，所以窗口一定是开着的，不必猜时间。
         assert ghost.stdout.readline().strip() == "PUBLISHED", ghost.stderr.read()
 
         took = time.time()
-        with tinyray.join("seat", "stateful", slot=0) as taker:
-            taker.ready()
+        release_tenure(long_lease.endpoint, "seat", 0, int(tenure))
+        with tinyray.join("seat", slot=0) as taker:
+            taker.publish(ready=True)
             line = ghost.stdout.readline().strip()
             assert line.startswith("FENCED"), f"旧任期一直没发现自己被顶替: {line!r}"
             noticed = (float(line.split()[1]) - took) * 1000
@@ -315,13 +315,13 @@ def test_publishing_never_makes_the_loop_fall_back_to_a_timer(long_lease):
     实测二十次发布：正常 0 次，把判断从"循环的意图"改回"上一个请求要了什么"
     是 12 次。
     """
-    with tinyray.join("p", "churn") as me:
-        me.ready(a=1)
+    with tinyray.join("p", slot=0) as me:
+        me.publish({"a": 1}, ready=True)
         tinyray.pool("p")
         me.flush()
         assert me.stats()["short_polls"] == 0, "还没发布就已经在轮询了"
         for i in range(20):
-            me.update(step=i)
+            me.publish({"step": i})
             time.sleep(0.1)
         time.sleep(1.0)
         got = me.stats()["short_polls"]
@@ -329,8 +329,8 @@ def test_publishing_never_makes_the_loop_fall_back_to_a_timer(long_lease):
 
 
 def test_idle_heartbeats_do_not_broadcast_cache_changes(registry):
-    with tinyray.join("semantic-bell", coalesce_ms=0) as me:
-        me.ready(step=0).flush()
+    with tinyray.join("semantic-bell", slot=0, coalesce_ms=0) as me:
+        me.publish({"step": 0}, ready=True).flush()
         pool = tinyray.pool(me.pool)
         pool.snapshot()
         revision = me._c.cache_revision()
@@ -357,9 +357,8 @@ def _held_beat(
 ) -> tuple[float, dict]:
     body = {
         "pool": "cap",
-        "id": who,
+        "slot": who,
         "incarnation": 9,
-        "policy": "churn",
         "ttl_ms": registry.ttl_ms,
         "ready": True,
         "state": {},
@@ -368,7 +367,6 @@ def _held_beat(
         "seen": seen,
         "hold_ms": hold_ms,
         "leaving": False,
-        "exclusive": False,
     }
     started = time.monotonic()
     reply = beat(registry.endpoint, body, timeout=timeout)
@@ -452,13 +450,13 @@ def test_flush_waits_for_its_own_state_not_for_two_more_beats(long_lease):
     这里用长租约，因为要量的正是"多等了一个 hold"：20s 租约下 hold 是 5s，数拍
     要 ~5s，问版本号仍是一个往返。短租约下这个差别只有几百毫秒，会被机器负载淹掉。
     """
-    me = tinyray.join("fl", "churn")
+    me = tinyray.join("fl", slot=0)
     try:
-        me.ready(step=0)
+        me.publish({"step": 0}, ready=True)
         me.flush(timeout=30)
         took = []
         for i in range(5):
-            me.update(step=i + 1)
+            me.publish({"step": i + 1})
             t0 = time.monotonic()
             me.flush(timeout=30)
             took.append(time.monotonic() - t0)
@@ -485,13 +483,13 @@ def test_a_beat_that_follows_close_on_the_last_one_is_not_held_by_nagle(registry
 
     盯连发而不是单发：单发看不见这个 bug，因为它要的是"上一次写还没被 ACK"。
     """
-    me = tinyray.join("ng", "churn")
+    me = tinyray.join("ng", slot=0)
     try:
-        me.ready(step=0)
+        me.publish({"step": 0}, ready=True)
         me.flush(timeout=20)
         took = []
         for i in range(15):
-            me.update(step=i + 1)
+            me.publish({"step": i + 1})
             t0 = time.monotonic()
             me.flush(timeout=20)
             took.append(time.monotonic() - t0)

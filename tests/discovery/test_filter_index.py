@@ -25,10 +25,9 @@ def _publish(
         endpoint,
         {
             "pool": "indexed",
-            "id": ident,
+            "slot": ident,
             "incarnation": 1,
             "publication": publication,
-            "policy": "churn",
             "state": state,
             "ready": ready,
             "leaving": leaving,
@@ -76,7 +75,7 @@ def test_randomized_indexed_filters_match_forced_scans(long_lease):
     for ident, (state, ready) in enumerate(states):
         _publish(long_lease.endpoint, ident, state, ready=ready)
 
-    with tinyray.join("filter-observer", registry_url=long_lease.endpoint, coalesce_ms=0):
+    with tinyray.join("filter-observer", slot=0, registry_url=long_lease.endpoint, coalesce_ms=0):
         pool = tinyray.pool("indexed")
         ready_ids = {ident for ident, (_, ready) in enumerate(states) if ready}
         pool.wait(count=len(ready_ids), timeout=10)
@@ -137,7 +136,7 @@ def test_updates_readiness_removals_and_restart_never_reuse_stale_filter_ids(lon
     for ident, (state, ready) in enumerate(states):
         _publish(long_lease.endpoint, ident, state, ready=ready)
 
-    with tinyray.join("filter-updates", registry_url=long_lease.endpoint, coalesce_ms=0):
+    with tinyray.join("filter-updates", slot=0, registry_url=long_lease.endpoint, coalesce_ms=0):
         pool = tinyray.pool("indexed")
         pool.wait(count=sum(ready for _, ready in states), timeout=10)
         hot = {"bucket": "hot"}

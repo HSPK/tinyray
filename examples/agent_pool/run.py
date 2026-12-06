@@ -6,6 +6,8 @@ import sys
 import time
 from pathlib import Path
 
+import tinyray
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples"))
 from _harness import Fleet  # noqa: E402
@@ -25,19 +27,24 @@ def main() -> int:
                 return 1
         else:
             n = worker.run(
-                sys.argv[2], 2, CAPABILITY, FINGERPRINT, TASKS, crash=sys.argv[1] == "crash"
+                int(sys.argv[2]), 2, CAPABILITY, FINGERPRINT, TASKS, crash=sys.argv[1] == "crash"
             )
-            print(f"[{sys.argv[2]}] finished {n} attempts", flush=True)
+            print(f"[w{sys.argv[2]}] finished {n} attempts", flush=True)
         return 0
 
     with Fleet() as fleet:
         fleet.spawn(__file__, "pool")
         t0 = time.monotonic()
-        victim = fleet.spawn(__file__, "crash", "w1", label="w1")
+        victim = fleet.spawn(__file__, "crash", 1, label="w1")
         if (code := victim.wait(timeout=45)) != worker.CRASH_EXIT:
             raise RuntimeError(f"w1 exited {code}, expected injected crash {worker.CRASH_EXIT}")
-        for name in ("w1", "w2", "w3"):
-            fleet.spawn(__file__, "worker", name, label=f"live-{name}")
+        # Process exit is not a registry goodbye. Reuse w1's slot only once
+        # its lease is gone; the new worker will have a different identity.
+        with tinyray.join("supervisor", slot=0, registry_url=fleet.endpoint):
+            agents = tinyray.pool("agent")
+            agents.until(lambda s: s.slot(1) is None, timeout=15, describe="slot 1 to be free")
+        for slot in (1, 2, 3):
+            fleet.spawn(__file__, "worker", slot, label=f"live-w{slot}")
         rc = fleet.wait_all(timeout=90, expect_nonzero=("w1",))
         print(f"[run] done in {time.monotonic() - t0:.1f}s")
         return rc

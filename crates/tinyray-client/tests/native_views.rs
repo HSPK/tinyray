@@ -21,9 +21,7 @@ fn full(version: u64, members: Vec<Member>) -> PoolDelta {
         roster: members
             .iter()
             .fold(0, |roster, member| roster ^ member.roster_hash()),
-        policy: "stateful".into(),
         methods: vec!["ping".into()],
-        size: Some(members.len() as u64),
         changed: members,
         removed: Vec::new(),
         full: true,
@@ -79,12 +77,8 @@ fn count_wait_handoff_is_safe_when_the_change_races_subscription() {
         "observer".into(),
         1,
         1,
-        "churn".into(),
-        None,
-        None,
         None,
         Vec::new(),
-        false,
         0,
     ));
     let mut cache = CachedPool::default();
@@ -113,9 +107,7 @@ fn count_wait_handoff_is_safe_when_the_change_races_subscription() {
     let update = PoolDelta {
         version: 2,
         roster: ready.roster_hash(),
-        policy: "stateful".into(),
         methods: vec!["ping".into()],
-        size: Some(1),
         changed: vec![ready],
         removed: Vec::new(),
         full: false,
@@ -136,78 +128,21 @@ fn count_wait_handoff_is_safe_when_the_change_races_subscription() {
 }
 
 #[test]
-fn absence_conditions_wait_for_the_first_pool_answer() {
+fn zero_count_waits_for_the_first_pool_answer() {
     let shared = Arc::new(Shared::new(
         "127.0.0.1:1".into(),
         "observer".into(),
         1,
         1,
-        "churn".into(),
-        None,
-        None,
         None,
         Vec::new(),
-        false,
         0,
     ));
     let count = CacheWaiter::count(shared.clone(), "cold".into(), json!({}), 0);
-    let departure = CacheWaiter::departure(shared.clone(), "cold".into(), "cold/0#1".into());
     assert_eq!(count.check(true).status, WaitStatus::Pending);
-    assert_eq!(departure.check(true).status, WaitStatus::Pending);
 
     let mut empty = CachedPool::default();
-    empty.apply(&full(1, Vec::new()));
+    empty.apply(&full(0, Vec::new()));
     shared.cache.write().unwrap().insert("cold".into(), empty);
     assert_eq!(count.check(true).status, WaitStatus::Ready);
-    assert_eq!(departure.check(true).status, WaitStatus::Ready);
-}
-
-#[test]
-fn replacement_waiters_capture_the_current_tenure_without_python_snapshotting() {
-    let shared = Arc::new(Shared::new(
-        "127.0.0.1:1".into(),
-        "observer".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        0,
-    ));
-    let first = member(0, Some(0), 1, true, 1);
-    let mut cache = CachedPool::default();
-    cache.apply(&full(1, vec![first]));
-    shared
-        .cache
-        .write()
-        .unwrap()
-        .insert("workers".into(), cache);
-
-    let waiter = CacheWaiter::replacement(shared.clone(), "workers".into(), 0, None, true).unwrap();
-    assert_eq!(waiter.check(true).status, WaitStatus::Pending);
-
-    let second = member(0, Some(0), 2, true, 1);
-    let update = PoolDelta {
-        version: 2,
-        roster: second.roster_hash(),
-        policy: "stateful".into(),
-        methods: vec!["ping".into()],
-        size: Some(1),
-        changed: vec![second],
-        removed: Vec::new(),
-        full: false,
-    };
-    shared
-        .cache
-        .write()
-        .unwrap()
-        .get_mut("workers")
-        .unwrap()
-        .apply(&update);
-    let result = waiter.check(false);
-    assert_eq!(result.status, WaitStatus::Ready);
-    assert_eq!(result.view.unwrap().members.slot(0).unwrap().incarnation, 2);
 }

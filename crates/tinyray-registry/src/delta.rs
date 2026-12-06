@@ -20,8 +20,6 @@ pub(crate) struct SharedBeatAck {
     pub version: String,
     pub ttl_ms: u64,
     pub accepted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
     #[serde(serialize_with = "serialize_pools")]
     pub pools: SharedPools,
 }
@@ -42,7 +40,6 @@ impl SharedBeatAck {
             version: self.version,
             ttl_ms: self.ttl_ms,
             accepted: self.accepted,
-            refused: self.refused,
             pools: owned_pools(self.pools),
         }
     }
@@ -119,9 +116,7 @@ mod tests {
         Arc::new(PoolDelta {
             version: 7,
             roster: 9,
-            policy: "churn".into(),
             methods: vec!["infer".into()],
-            size: None,
             changed: Vec::new(),
             removed: vec![3],
             full: false,
@@ -146,14 +141,13 @@ mod tests {
 
     #[test]
     fn shared_ack_has_the_same_messagepack_as_the_public_owned_ack() {
-        for refused in [None, Some("shape mismatch".to_string())] {
+        for accepted in [false, true] {
             let ack = SharedBeatAck {
                 epoch: 1,
                 protocol: tinyray_proto::PROTOCOL,
                 version: env!("CARGO_PKG_VERSION").into(),
                 ttl_ms: 2000,
-                accepted: refused.is_none(),
-                refused,
+                accepted,
                 pools: HashMap::from([("p".into(), delta())]),
             };
             let shared: serde_json::Value =

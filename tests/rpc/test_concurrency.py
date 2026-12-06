@@ -30,8 +30,8 @@ SERVER = textwrap.dedent(
         def count(self) -> int: return self.n
         def echo(self, tag: str) -> str: return tag
         def sized(self, tag: str, n: int) -> str: return tag + "." + "z" * n
-    with tinyray.join("s", "stateful", slot=0, serves=S()) as me:
-        me.ready()
+    with tinyray.join("s", slot=0, serves=S()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -44,8 +44,8 @@ def served(registry):
         [sys.executable, "-c", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     assert p.stdout.readline().strip() == "READY"
-    me = tinyray.join("c", "churn")
-    me.ready(v=0)
+    me = tinyray.join("c", slot=0)
+    me.publish({"v": 0}, ready=True)
     tinyray.pool("s").wait(count=1, timeout=15)
     try:
         yield me
@@ -88,10 +88,10 @@ def test_one_client_under_many_threads(served, what):
     h = tinyray.pool("s").slot(0)
     fns = {
         "lookup": lambda: tinyray.pool("s").all(),
-        "publish": lambda: served.ready(v=int(time.time() * 1000) % 997),
+        "publish": lambda: served.publish({"v": int(time.time() * 1000) % 997}, ready=True),
         "introspect": lambda: (served.stats(), served.accepted, served.silence_ms),
         "call": lambda: h.fast(1),
-        "mixed": lambda: (tinyray.pool("s").all(), served.ready(v=1), h.fast(2)),
+        "mixed": lambda: (tinyray.pool("s").all(), served.publish({"v": 1}, ready=True), h.fast(2)),
     }
     calls, errors, stuck = hammer(fns[what], threads=16, seconds=2.0)
     assert calls > 0
@@ -118,12 +118,12 @@ def test_business_failures_do_not_poison_pooled_connections(served):
     assert h.count() > before
 
 
-def test_epoch_is_safe_to_call_from_many_threads(registry):
-    me = tinyray.join("t", "collective", slot=0, size=1)
-    me.ready()
+def test_blocking_all_is_safe_to_call_from_many_threads(registry):
+    me = tinyray.join("t", slot=0)
+    me.publish(ready=True)
     try:
         calls, errors, stuck = hammer(
-            lambda: tinyray.pool("t").epoch(timeout=5).valid, threads=32, seconds=2.0
+            lambda: tinyray.pool("t").all(wait=True, min=1, timeout=5), threads=32, seconds=2.0
         )
         assert calls > 0 and not errors and stuck == 0
     finally:
@@ -134,8 +134,8 @@ def test_leave_racing_other_calls_says_what_happened(registry):
     """Threads outliving leave() is normal, and the message they get has to
     tell them apart from a process that never joined -- the two need opposite
     reactions and used to look identical."""
-    me = tinyray.join("a", "churn")
-    me.ready()
+    me = tinyray.join("a", slot=0)
+    me.publish(ready=True)
     seen: list[str] = []
     stop = threading.Event()
 
@@ -162,13 +162,26 @@ def test_leave_racing_other_calls_says_what_happened(registry):
     assert all("has left" in m for m in seen), f"misleading message: {seen[0]}"
 
 
+def test_a_watchdog_thread_survives_shutdown(registry):
+    """leave() must not hold an exclusive PyO3 borrow while a watchdog reads the client."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for _ in range(6):
+        with tinyray.join("trainer", slot=0) as me, ThreadPoolExecutor(max_workers=1) as threads:
+            reads = threads.submit(hammer, lambda me=me: me.accepted, threads=4, seconds=0.1)
+            time.sleep(0.02)
+            me.leave()
+            calls, errors, stuck = reads.result(timeout=5)
+            assert calls > 0 and not errors and not stuck, errors
+
+
 def test_rapid_join_and_leave_cycles(registry):
-    for _ in range(60):
-        me = tinyray.join("q", "churn")
-        me.ready()
+    for slot in range(60):
+        me = tinyray.join("q", slot=slot)
+        me.publish(ready=True)
         me.leave()
-    me = tinyray.join("q", "churn")
-    me.ready()
+    me = tinyray.join("q", slot=60)
+    me.publish(ready=True)
     assert len(tinyray.pool("q").wait(count=1, timeout=10)) == 1
     me.leave()
 

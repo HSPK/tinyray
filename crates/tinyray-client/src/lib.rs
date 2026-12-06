@@ -7,7 +7,6 @@
 // String keys in stats(), which this cannot hide.
 #![allow(clippy::useless_conversion)]
 
-mod blob;
 mod rpc;
 
 #[doc(hidden)]
@@ -24,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tinyray_membership::{
-    beat_once, spawn, CacheWaiter, EpochWaitResult, FrozenPool, Shared, WaitResult, WaitStatus,
+    beat_once, spawn, CacheWaiter, FrozenPool, Shared, WaitResult, WaitStatus,
 };
 use tinyray_proto::limits::{serialized_len, MAX_NAME, MAX_STATE};
 use tinyray_proto::wire::decode_message;
@@ -260,21 +259,6 @@ impl NativeSnapshot {
         self.frozen.revision
     }
 
-    #[getter]
-    fn fingerprint(&self) -> u64 {
-        self.frozen.members.roster()
-    }
-
-    #[getter]
-    fn roster(&self) -> u64 {
-        self.frozen.roster
-    }
-
-    #[getter]
-    fn size(&self) -> Option<u64> {
-        self.frozen.size
-    }
-
     #[pyo3(signature = (factory, state_factory, immutable=true))]
     fn materialize(
         &self,
@@ -428,36 +412,13 @@ impl NativeWait {
     }
 }
 
-type PyEpochWaitResult = (u8, Option<Py<NativeSnapshot>>, usize, i128, bool, bool, u64);
-
-fn epoch_result_to_py(
-    py: Python<'_>,
-    pool: &str,
-    result: EpochWaitResult,
-) -> PyResult<PyEpochWaitResult> {
-    let view = result
-        .view
-        .map(|frozen| Py::new(py, NativeSnapshot::new(pool.to_owned(), frozen)))
-        .transpose()?;
-    Ok((
-        result.status as u8,
-        view,
-        result.found,
-        result.target,
-        result.mismatched,
-        result.seen_pool,
-        result.silence_ms,
-    ))
-}
-
 #[pyclass]
 pub struct Client {
     shared: Arc<Shared>,
     rng: Mutex<fastrand::Rng>,
     // Interior mutability, so every method can take &self. A &mut self method
     // holds pyo3's borrow for its whole duration, and leave() blocks on a
-    // network round trip -- long enough for a watchdog thread reading
-    // ep.valid to hit "Already mutably borrowed" on every clean shutdown.
+    // network round trip while other threads are still reading the cache.
     rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
@@ -479,37 +440,28 @@ fn selection_rng(id: u64, incarnation: u64) -> fastrand::Rng {
 #[pymethods]
 impl Client {
     #[new]
-    #[pyo3(signature = (endpoint, pool, id, incarnation, policy, slot=None, size=None, url=None, methods=None, exclusive=false, coalesce_ms=50))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (endpoint, pool, slot, incarnation, url=None, methods=None, coalesce_ms=50))]
     fn new(
         endpoint: String,
         pool: String,
-        id: u64,
+        slot: u64,
         incarnation: u64,
-        policy: String,
-        slot: Option<u64>,
-        size: Option<u64>,
         url: Option<String>,
         methods: Option<Vec<String>>,
-        exclusive: bool,
         coalesce_ms: u64,
     ) -> PyResult<Self> {
         let shared = Arc::new(Shared::new(
             endpoint,
             pool,
-            id,
-            incarnation,
-            policy,
             slot,
-            size,
+            incarnation,
             url,
             methods.unwrap_or_default(),
-            exclusive,
             coalesce_ms,
         ));
         Ok(Self {
             shared,
-            rng: Mutex::new(selection_rng(id, incarnation)),
+            rng: Mutex::new(selection_rng(slot, incarnation)),
             rt: Mutex::new(None),
         })
     }
@@ -537,35 +489,17 @@ impl Client {
     /// nothing is nudged: republishing an unchanged state used to cancel the
     /// held beat and spend a request to tell the registry what it already had,
     /// and the registry would not even raise the pool's version for it.
-    fn set_state(&self, state_msgpack: &[u8], ready: bool) -> PyResult<bool> {
+    #[pyo3(signature = (state_msgpack, ready=None))]
+    fn set_state(&self, state_msgpack: &[u8], ready: Option<bool>) -> PyResult<bool> {
         let state = decode_state(state_msgpack)?;
         {
             let mut cur = self.shared.published.lock().unwrap();
+            let ready = ready.unwrap_or(cur.ready);
             if cur.state == state && cur.ready == ready {
                 return Ok(false);
             }
             cur.state = state;
             cur.ready = ready;
-            cur.version += 1;
-        }
-        self.shared.wake.notify_one();
-        Ok(true)
-    }
-
-    /// Publish `state` without touching readiness.
-    ///
-    /// `ready()` and `set_ready()` assert both at once, which is right for the
-    /// component that owns readiness and wrong for every other one: a progress
-    /// report had no way to avoid also declaring the member ready, so it would
-    /// silently lift a pause somebody else had just applied.
-    fn set_state_only(&self, state_msgpack: &[u8]) -> PyResult<bool> {
-        let state = decode_state(state_msgpack)?;
-        {
-            let mut cur = self.shared.published.lock().unwrap();
-            if cur.state == state {
-                return Ok(false);
-            }
-            cur.state = state;
             cur.version += 1;
         }
         self.shared.wake.notify_one();
@@ -596,7 +530,8 @@ impl Client {
         )
     }
 
-    fn is_ready(&self) -> bool {
+    #[getter]
+    fn ready(&self) -> bool {
         self.shared.published.lock().unwrap().ready
     }
 
@@ -681,65 +616,6 @@ impl Client {
         )
     }
 
-    fn departure_waiter(
-        &self,
-        py: Python<'_>,
-        pool: String,
-        identity: String,
-    ) -> PyResult<Py<NativeWait>> {
-        Py::new(
-            py,
-            NativeWait {
-                waiter: CacheWaiter::departure(self.shared.clone(), pool.clone(), identity),
-                pool,
-            },
-        )
-    }
-
-    #[pyo3(signature = (pool, slot, previous=None, capture=false))]
-    fn replacement_waiter(
-        &self,
-        py: Python<'_>,
-        pool: String,
-        slot: u64,
-        previous: Option<String>,
-        capture: bool,
-    ) -> PyResult<Py<NativeWait>> {
-        Py::new(
-            py,
-            NativeWait {
-                waiter: CacheWaiter::replacement(
-                    self.shared.clone(),
-                    pool.clone(),
-                    slot,
-                    previous,
-                    capture,
-                )
-                .map_err(PyValueError::new_err)?,
-                pool,
-            },
-        )
-    }
-
-    #[pyo3(signature = (pool, timeout_ms, minimum=None))]
-    fn wait_epoch(
-        &self,
-        py: Python<'_>,
-        pool: &str,
-        timeout_ms: u64,
-        minimum: Option<i128>,
-    ) -> PyResult<PyEpochWaitResult> {
-        let result = py.allow_threads(|| {
-            self.shared
-                .wait_epoch(pool, minimum, Duration::from_millis(timeout_ms))
-        });
-        epoch_result_to_py(py, pool, result)
-    }
-
-    fn epoch_valid(&self, pool: &str, roster: u64) -> bool {
-        self.shared.epoch_valid(pool, roster)
-    }
-
     /// Members of `pool` matching a MessagePack filter, as MessagePack bytes.
     #[pyo3(signature = (pool, filter_msgpack=None, require_ready=false))]
     fn lookup(
@@ -755,7 +631,7 @@ impl Client {
             return encode_bytes(py, &Vec::<Member>::new());
         };
         if filter.as_object().is_none_or(|f| f.is_empty()) {
-            let raw = c.serialized(require_ready).0;
+            let raw = c.serialized(require_ready);
             return Ok(PyBytes::new_bound(py, &raw).unbind());
         }
         let filtered = c.filtered(&filter, require_ready);
@@ -836,33 +712,6 @@ impl Client {
             .transpose()
     }
 
-    /// The members of `pool` matching `require_ready`, the fingerprint they
-    /// add up to, the fingerprint the registry holds for the whole pool, and
-    /// the observer's pool revision -- all read under one lock.
-    ///
-    /// epoch() has to compare the last two, and taking them through separate
-    /// calls let the beat loop land in between, so the list could come from
-    /// one set of occupants and the fingerprint from another. Computing the
-    /// members' own fingerprint here rather than in Python also keeps one
-    /// implementation of the hash: a second one would drift silently.
-    #[pyo3(signature = (pool, require_ready=true))]
-    fn frozen(
-        &self,
-        py: Python<'_>,
-        pool: &str,
-        require_ready: bool,
-    ) -> Option<(Py<PyBytes>, u64, u64, u64)> {
-        let cache = self.shared.cache.read().unwrap();
-        let c = cache.get(pool)?;
-        let (raw, mine) = c.serialized(require_ready);
-        Some((
-            PyBytes::new_bound(py, &raw).unbind(),
-            mine,
-            c.roster,
-            c.revision,
-        ))
-    }
-
     /// A hash over only the named fields of every member, plus who is present.
     ///
     /// A watcher that cares about two keys should not pay for a whole snapshot
@@ -899,7 +748,7 @@ impl Client {
     ) -> PyResult<Option<PyWatchResult>> {
         let cache = self.shared.cache.read().unwrap();
         let Some(cached) = cache.get(pool) else {
-            return Ok(baseline.then(|| (self.shared.unseen_revision(), None, None)));
+            return Ok(None);
         };
         let digest = fields.as_ref().map(|keys| cached.field_digest(keys));
         let view = if !baseline && (fields.is_none() || digest != previous) {
@@ -914,11 +763,11 @@ impl Client {
     }
 
     /// Observer revision and roster fingerprint of a cached pool, or None if unseen.
-    fn pool_info(&self, pool: &str) -> Option<(u64, u64, Option<u64>, Vec<String>)> {
+    fn pool_info(&self, pool: &str) -> Option<(u64, u64, Vec<String>)> {
         let cache = self.shared.cache.read().unwrap();
         cache
             .get(pool)
-            .map(|c| (c.revision, c.roster, c.size, c.methods.to_vec()))
+            .map(|c| (c.revision, c.roster, c.methods.to_vec()))
     }
 
     /// The local cache/lifecycle revision. Empty heartbeat acknowledgements do
@@ -1043,11 +892,6 @@ impl Client {
     #[getter]
     fn accepted(&self) -> bool {
         self.shared.accepted.load(Ordering::Relaxed)
-    }
-
-    /// Why the registry refused this member, if it was about the pool's shape.
-    fn refused(&self) -> String {
-        self.shared.refused.lock().unwrap().clone()
     }
 
     /// Why the last beat failed, or an empty string if none has.
@@ -1190,11 +1034,7 @@ fn _tinyray(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WAIT_TIMEOUT", WaitStatus::Timeout as u8)?;
     m.add("WAIT_FENCED", WaitStatus::Fenced as u8)?;
     m.add("WAIT_CLOSED", WaitStatus::Closed as u8)?;
-    m.add("WAIT_STALE", WaitStatus::Stale as u8)?;
-    m.add("WAIT_NO_SIZE", WaitStatus::NoSize as u8)?;
-    m.add("WAIT_MISMATCH", WaitStatus::Mismatch as u8)?;
     rpc::install(m)?;
-    blob::install(m)?;
     m.add_function(wrap_pyfunction!(serve_registry, m)?)?;
     Ok(())
 }

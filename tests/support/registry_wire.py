@@ -12,7 +12,7 @@ import msgspec
 LENGTH_PREFIX_BYTES = 4
 MAX_RESPONSE_FRAME_BYTES = 64 << 20
 
-OP_BEAT = "beat"
+OP_BEAT = "beat_v5"
 OP_BEAT_ACK = "beat_ack"
 OP_HEALTH = "health"
 OP_HEALTH_ACK = "health_ack"
@@ -172,6 +172,25 @@ def beat(endpoint: str, payload: dict[str, Any], *, timeout: float = 5.0) -> dic
     if not isinstance(reply, dict):
         raise RegistryWireError("malformed_beat_ack", f"BeatAck payload is {reply!r}")
     return reply
+
+
+def release_tenure(endpoint: str, pool: str, slot: int, incarnation: int) -> None:
+    """Deliver the owner's goodbye without shutting down its local waiters or RPC server."""
+    ack = beat(endpoint, dict(pool=pool, slot=slot, incarnation=incarnation, leaving=True))
+    assert ack["accepted"], ack
+
+
+def handoff(endpoint: str, member) -> None:
+    """Deliver a goodbye, then register a newer tenure; never preempt a live lease."""
+    release_tenure(endpoint, member.pool, member.slot, member.incarnation)
+    payload = dict(
+        pool=member.pool,
+        slot=member.slot,
+        incarnation=member.incarnation + 1,
+        ready=True,
+    )
+    ack = beat(endpoint, payload)
+    assert ack["accepted"], ack
 
 
 def health(endpoint: str, *, timeout: float = 5.0) -> dict[str, Any]:

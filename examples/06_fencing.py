@@ -1,16 +1,17 @@
 """Why every identity carries a tenure number.
 
-A machine stalls, gets declared dead, a replacement starts -- and then the old
-process wakes up still believing it owns the seat. Without tenure numbers both
-write their address into the phone book and callers get whichever one wrote
-last. The symptom is "occasional timeouts" and it takes days to find.
+A machine stalls long enough to lose its lease. A replacement starts, then
+the old process wakes up with the same address. TTL expiry did not kill it:
+it must hear back from the registry before it knows to refuse stale calls.
 
     python examples/06_fencing.py
 """
 
 from __future__ import annotations
 
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,77 +22,63 @@ from _harness import Fleet, role_main  # noqa: E402
 
 def run_worker(argv: list[str]) -> None:
     generation = argv[0]
+    shutdown = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: shutdown.set())
 
     class Worker:
         def whoami(self) -> str:
             return generation
 
-    with tinyray.join("worker", "stateful", slot=0, serves=Worker()) as me:
-        me.ready(generation=generation)
+    with tinyray.join("worker", slot=0, serves=Worker()) as me:
+        me.publish({"generation": generation}, ready=True)
         print(f"[{generation}] holding seat 0 as {me!r}", flush=True)
-        # Stays up and keeps listening for the whole run, on purpose. This is
-        # the process that "came back": nothing about it looks broken, its port
-        # is open, and it will answer anyone who still has its address. It only
-        # learns it is a ghost from the registry's reply to its own heartbeat.
-        announced = False
-        deadline = time.monotonic() + 14
-        while time.monotonic() < deadline:
-            if not announced and not me.accepted:
-                print(
-                    f"[{generation}] the seat moved on without me, still listening though",
-                    flush=True,
-                )
-                announced = True
-            time.sleep(0.05)
-
-
-def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
-        pool = tinyray.pool("worker")
-        first = pool.wait(count=1, timeout=20)[0]
-        print(f"[client] talking to {first.label}: {first.whoami()}", flush=True)
-
-        # Hold on to the stale handle while a replacement takes the seat.
-        deadline = time.monotonic() + 20
-        second = None
-        while time.monotonic() < deadline:
-            now = pool.all()
-            if now and now[0].incarnation != first.incarnation:
-                second = now[0]
-                break
-            time.sleep(0.05)
-        assert second is not None, "the replacement never took the seat"
-        print(f"[client] seat 0 is now {second.label}: {second.whoami()}", flush=True)
-
-        # The old handle still has a working address -- the old process is
-        # alive and listening. Only the tenure number tells them apart.
-        assert first.url != second.url or first.incarnation != second.incarnation
-        try:
-            first.whoami()
-        except tinyray.Fenced as exc:
-            print(f"[client] stale handle refused: {exc}", flush=True)
-        else:
-            raise AssertionError("a stale tenure was served, which is the bug")
-
-        # Fenced means "look it up again", not "give up".
-        print(f"[client] after re-lookup: {pool.slot(0).whoami()}", flush=True)
-        time.sleep(0.3)
+        if generation == "gen-1":
+            if not me.wait_fenced(timeout=30):
+                raise TimeoutError("the resumed worker never learned it lost its lease")
+            print("[gen-1] still listening, but no longer the holder", flush=True)
+        if not shutdown.wait(timeout=30):
+            raise TimeoutError("driver did not finish")
 
 
 def driver() -> int:
-    # The lease has to outlast the run so the old process is never merely
-    # expired -- we want it alive and wrong. But it also sets the beat interval
-    # (lease/4), and with it the time for a replacement to become visible, so
-    # "very long" makes the example look broken rather than safe.
-    with Fleet(ttl_ms=8000) as fleet:
-        fleet.spawn(__file__, "worker", "gen-1", label="gen1")
-        time.sleep(0.6)
-        fleet.spawn(__file__, "client", label="client")
-        time.sleep(0.8)
-        fleet.spawn(__file__, "worker", "gen-2", label="gen2")
-        return fleet.wait_all(timeout=90)
+    with Fleet(ttl_ms=1200) as fleet, tinyray.join("client", slot=0, registry_url=fleet.endpoint):
+        old = fleet.spawn(__file__, "worker", "gen-1", label="gen1")
+        pool = tinyray.pool("worker")
+        first = pool.wait(count=1, timeout=20)[0]
+        if first.whoami() != "gen-1":
+            raise AssertionError("the first handle did not reach the original worker")
+        print(f"[client] pausing {first.identity}, including its heartbeat", flush=True)
+        old.send_signal(signal.SIGSTOP)
+        pool.until(lambda s: s.get(first.identity) is None, timeout=15, describe="old lease expiry")
+
+        new = fleet.spawn(__file__, "worker", "gen-2", label="gen2")
+        second = pool.wait(count=1, timeout=20, generation="gen-2")[0]
+        if second.incarnation <= first.incarnation or second.whoami() != "gen-2":
+            raise AssertionError("the successor did not serve under a newer tenure")
+        print(f"[client] seat 0 is now {second.identity}; resuming its old holder", flush=True)
+        old.send_signal(signal.SIGCONT)
+
+        # The old listener can still answer until its heartbeat is refused.
+        # Probe with a read-only call: a timeout or a dead port is not fencing.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if first.whoami() != "gen-1":
+                    raise AssertionError("the old handle reached the wrong generation")
+            except tinyray.Fenced as exc:
+                print(f"[client] stale handle refused: {exc}", flush=True)
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the resumed worker kept serving its stale tenure")
+        resolved = pool.slot(0).whoami()
+        if resolved != "gen-2":
+            raise AssertionError(f"re-lookup reached {resolved!r}")
+        print(f"[client] after re-lookup: {resolved}", flush=True)
+        old.terminate()
+        new.terminate()
+        return fleet.wait_all(timeout=10)
 
 
 if __name__ == "__main__":
-    raise SystemExit(role_main({"worker": run_worker, "client": run_client}, driver))
+    raise SystemExit(role_main({"worker": run_worker}, driver))

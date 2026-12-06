@@ -208,11 +208,6 @@ pub(super) async fn post(
             let mut envelope: SyncReply<BeatAck> = decode_message(&bytes)
                 .map_err(|e| format!("the reply is not a BeatAck envelope: {e}"))?;
             connection.staged.accept(beat, &mut envelope)?;
-            if envelope.payload.accepted && !beat.leaving {
-                if let Some(size) = envelope.member_size {
-                    let _ = shared.learned_size.set(size);
-                }
-            }
             Ok((envelope.payload, connection))
         }
         OP_ERROR => {
@@ -234,22 +229,12 @@ fn retry_delay(failures: u32, interval_ms: u64) -> Duration {
     Duration::from_millis(fastrand::u64(cap / 2..=cap))
 }
 
-pub(super) fn record_ack(
-    s: &Shared,
-    ack: &BeatAck,
-    beat: &Beat,
-    showing: u64,
-    sent_ms: u64,
-) -> bool {
+pub(super) fn record_ack(s: &Shared, ack: &BeatAck, beat: &Beat, showing: u64) -> bool {
     s.interval_ms.store(ack.ttl_ms / 4, Ordering::Relaxed);
     s.hold_ms
         .store((ack.ttl_ms / 4).clamp(50, 30_000), Ordering::Relaxed);
     s.note_registry(ack);
     let (alive, changed) = s.apply(ack);
-    if alive && !beat.leaving {
-        s.lease_until_ms
-            .store(sent_ms.saturating_add(ack.ttl_ms), Ordering::Release);
-    }
     if changed {
         s.ring();
     }
@@ -283,7 +268,6 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
                 return;
             }
             let started = tokio::time::Instant::now();
-            let sent_ms = shared.started.elapsed().as_millis() as u64;
             let startup = shared.beats_ok.load(Ordering::Acquire) == 0;
             let (mut beat, showing) = shared.compose();
             let interval = shared.interval_ms.load(Ordering::Relaxed);
@@ -345,7 +329,7 @@ pub fn spawn(shared: Arc<Shared>) -> tokio::runtime::Runtime {
                     failures = 0;
                     let previous_epoch = shared.seen_epoch.load(Ordering::Relaxed);
                     let restarted = previous_epoch != 0 && previous_epoch != ack.epoch;
-                    let alive = record_ack(&shared, &ack, &beat, showing, sent_ms);
+                    let alive = record_ack(&shared, &ack, &beat, showing);
                     shared.acked.notify_one();
                     if !alive {
                         // Superseded. Beating on would only be waiting for the
@@ -416,7 +400,6 @@ pub fn beat_once(
             return true;
         }
         let (mut beat, showing) = s.compose();
-        let sent_ms = s.started.elapsed().as_millis() as u64;
         // One-shot, with a caller waiting: never parked, and given the
         // caller's budget rather than the loop's. A fixed five seconds here
         // meant join(timeout=) could not make the call shorter -- only longer.
@@ -440,7 +423,7 @@ pub fn beat_once(
         };
         let out = match landed {
             Ok((ack, _connection)) => {
-                record_ack(&s, &ack, &beat, showing, sent_ms);
+                record_ack(&s, &ack, &beat, showing);
                 if stop_when_registered {
                     s.negotiated.notify_one();
                 }

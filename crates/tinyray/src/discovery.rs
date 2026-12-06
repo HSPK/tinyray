@@ -67,18 +67,6 @@ impl Snapshot {
         self.frozen.revision
     }
 
-    pub fn fingerprint(&self) -> u64 {
-        self.frozen.members.roster()
-    }
-
-    pub fn roster(&self) -> u64 {
-        self.frozen.roster
-    }
-
-    pub fn size(&self) -> Option<u64> {
-        self.frozen.size
-    }
-
     pub fn methods(&self) -> &[String] {
         &self.frozen.methods
     }
@@ -113,31 +101,6 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone)]
-pub struct Epoch {
-    snapshot: Snapshot,
-    shared: Arc<Shared>,
-}
-
-impl Epoch {
-    pub fn valid(&self) -> bool {
-        self.shared
-            .epoch_valid(self.snapshot.pool(), self.snapshot.roster())
-    }
-
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
-    }
-}
-
-impl Deref for Epoch {
-    type Target = Snapshot;
-
-    fn deref(&self) -> &Self::Target {
-        &self.snapshot
-    }
-}
-
 /// A subscription tied to its observer. Once the observer leaves, in-flight
 /// and new waits return [`MemberError::Closed`]; previously frozen snapshots
 /// remain readable.
@@ -159,6 +122,29 @@ impl DiscoveryPool {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Return all ready matches. Waiting requires an explicit `minimum`.
+    pub fn all<T: Serialize>(
+        &self,
+        wait: bool,
+        minimum: Option<usize>,
+        timeout: Duration,
+        filter: &T,
+    ) -> Result<Vec<MemberRef>, MemberError> {
+        if wait {
+            let count =
+                minimum.ok_or_else(|| MemberError::Invalid("wait=true requires minimum".into()))?;
+            return Ok(self.wait_count(count, filter, timeout)?.members());
+        }
+        if minimum.is_some() {
+            return Err(MemberError::Invalid("minimum requires wait=true".into()));
+        }
+        let result = self.count_waiter(0, filter)?.check(true);
+        if result.status == WaitStatus::Pending {
+            return Ok(Vec::new());
+        }
+        Ok(snapshot_wait_result(self, result, timeout)?.members())
     }
 
     pub fn snapshot(&self, include_unready: bool) -> Option<Snapshot> {
@@ -237,11 +223,7 @@ impl DiscoveryPool {
         filter: &T,
         timeout: Duration,
     ) -> Result<Snapshot, MemberError> {
-        let filter = discovery_filter(filter)?;
-        let target =
-            i128::try_from(count).map_err(|_| MemberError::Invalid("count is too large".into()))?;
-        let waiter =
-            CacheWaiter::count(self.shared.clone(), self.name().to_owned(), filter, target);
+        let waiter = self.count_waiter(count, filter)?;
         snapshot_wait_result(self, waiter.wait(Some(timeout), true), timeout)
     }
 
@@ -251,112 +233,21 @@ impl DiscoveryPool {
         filter: &T,
         timeout: Duration,
     ) -> Result<Snapshot, MemberError> {
-        let filter = discovery_filter(filter)?;
-        let target =
-            i128::try_from(count).map_err(|_| MemberError::Invalid("count is too large".into()))?;
-        let waiter =
-            CacheWaiter::count(self.shared.clone(), self.name().to_owned(), filter, target);
+        let waiter = self.count_waiter(count, filter)?;
         snapshot_wait_result(self, waiter.wait_async(Some(timeout), true).await, timeout)
     }
 
-    pub fn wait_departure(&self, identity: &str, timeout: Duration) -> Result<bool, MemberError> {
-        let waiter = CacheWaiter::departure(
-            self.shared.clone(),
-            self.name().to_owned(),
-            identity.to_owned(),
-        );
-        bool_wait_result(self, waiter.wait(Some(timeout), true), timeout)
-    }
-
-    pub async fn wait_departure_async(
+    fn count_waiter<T: Serialize>(
         &self,
-        identity: &str,
-        timeout: Duration,
-    ) -> Result<bool, MemberError> {
-        let waiter = CacheWaiter::departure(
+        minimum: usize,
+        filter: &T,
+    ) -> Result<CacheWaiter, MemberError> {
+        Ok(CacheWaiter::count(
             self.shared.clone(),
             self.name().to_owned(),
-            identity.to_owned(),
-        );
-        bool_wait_result(self, waiter.wait_async(Some(timeout), true).await, timeout)
-    }
-
-    pub fn wait_replacement(
-        &self,
-        slot: u64,
-        previous: Option<&str>,
-        timeout: Duration,
-    ) -> Result<Option<MemberRef>, MemberError> {
-        let waiter = CacheWaiter::replacement(
-            self.shared.clone(),
-            self.name().to_owned(),
-            slot,
-            previous.map(str::to_owned),
-            previous.is_none(),
-        )
-        .map_err(MemberError::Invalid)?;
-        replacement_wait_result(self, slot, waiter.wait(Some(timeout), true), timeout)
-    }
-
-    pub async fn wait_replacement_async(
-        &self,
-        slot: u64,
-        previous: Option<&str>,
-        timeout: Duration,
-    ) -> Result<Option<MemberRef>, MemberError> {
-        let waiter = CacheWaiter::replacement(
-            self.shared.clone(),
-            self.name().to_owned(),
-            slot,
-            previous.map(str::to_owned),
-            previous.is_none(),
-        )
-        .map_err(MemberError::Invalid)?;
-        replacement_wait_result(
-            self,
-            slot,
-            waiter.wait_async(Some(timeout), true).await,
-            timeout,
-        )
-    }
-
-    pub fn epoch(&self, minimum: Option<usize>, timeout: Duration) -> Result<Epoch, MemberError> {
-        let minimum = minimum
-            .map(i128::try_from)
-            .transpose()
-            .map_err(|_| MemberError::Invalid("minimum is too large".into()))?;
-        let result = self.shared.wait_epoch(self.name(), minimum, timeout);
-        match (result.status, result.view) {
-            (WaitStatus::Closed, _) => Err(MemberError::Closed),
-            (WaitStatus::Ready, Some(view)) => Ok(Epoch {
-                snapshot: Snapshot::new(self.name.clone(), view),
-                shared: self.shared.clone(),
-            }),
-            (WaitStatus::Fenced, _) => Err(MemberError::Refused(format!(
-                "this member lost its seat while waiting for pool {:?}",
-                self.name()
-            ))),
-            (WaitStatus::Stale, _) => Err(MemberError::Registry(format!(
-                "registry contact for pool {:?} is stale by {}ms",
-                self.name(),
-                result.silence_ms
-            ))),
-            (WaitStatus::NoSize, _) => Err(MemberError::Invalid(format!(
-                "pool {:?} declares no size; pass minimum",
-                self.name()
-            ))),
-            (WaitStatus::Mismatch, _) => Err(MemberError::Timeout(format!(
-                "pool {:?} has {} ready member(s), but readiness does not match its roster",
-                self.name(),
-                result.found
-            ))),
-            _ => Err(MemberError::Timeout(format!(
-                "pool {:?} did not reach {} member(s) within {}ms",
-                self.name(),
-                result.target,
-                timeout.as_millis()
-            ))),
-        }
+            discovery_filter(filter)?,
+            minimum as i128,
+        ))
     }
 }
 
@@ -387,49 +278,6 @@ fn snapshot_wait_result(
             "pool {:?} matched {} of the requested members within {}ms",
             pool.name(),
             result.matched,
-            timeout.as_millis()
-        ))),
-    }
-}
-
-fn bool_wait_result(
-    pool: &DiscoveryPool,
-    result: WaitResult,
-    timeout: Duration,
-) -> Result<bool, MemberError> {
-    match result.status {
-        WaitStatus::Ready => Ok(true),
-        WaitStatus::Timeout => Ok(false),
-        WaitStatus::Fenced => Err(MemberError::Refused(format!(
-            "this member lost its seat while waiting for pool {:?}",
-            pool.name()
-        ))),
-        WaitStatus::Closed => Err(MemberError::Closed),
-        _ => Err(MemberError::Timeout(format!(
-            "wait for pool {:?} did not complete within {}ms",
-            pool.name(),
-            timeout.as_millis()
-        ))),
-    }
-}
-
-fn replacement_wait_result(
-    pool: &DiscoveryPool,
-    slot: u64,
-    result: WaitResult,
-    timeout: Duration,
-) -> Result<Option<MemberRef>, MemberError> {
-    match (result.status, result.view) {
-        (WaitStatus::Ready, Some(view)) => Ok(Snapshot::new(pool.name.clone(), view).slot(slot)),
-        (WaitStatus::Timeout, _) => Ok(None),
-        (WaitStatus::Fenced, _) => Err(MemberError::Refused(format!(
-            "this member lost its seat while waiting for pool {:?}",
-            pool.name()
-        ))),
-        (WaitStatus::Closed, _) => Err(MemberError::Closed),
-        _ => Err(MemberError::Timeout(format!(
-            "seat {slot} of pool {:?} was not replaced within {}ms",
-            pool.name(),
             timeout.as_millis()
         ))),
     }

@@ -46,11 +46,12 @@ async fn loadgen_counts_members_and_refusals_and_stops_with_a_beat_in_flight() {
                 json!({})
             } else {
                 json!({"load": {
-                    "version": i, "full": i == 1, "roster": 9, "policy": "churn",
-                    "changed": [{"id": 0, "incarnation": 1, "state": {"n": i}, "ready": true}]
+                    "version": i, "full": i == 1, "roster": 9,
+                    "changed": [{"id": 0, "slot": 0, "incarnation": 1, "state": {"n": i}, "ready": true}]
                 }})
             };
-            let ack = json!({"accepted": i != 3, "ttl_ms": 20000, "epoch": 1, "pools": pools});
+            let ack = json!({"protocol": tinyray_proto::PROTOCOL, "accepted": i != 3,
+                "ttl_ms": 20000, "epoch": 1, "pools": pools});
             write_frame(
                 &mut stream,
                 &RegistryEnvelope::new(header.request_id, OP_BEAT_ACK, ack),

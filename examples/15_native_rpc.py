@@ -34,8 +34,8 @@ def run_service(_: list[str]) -> None:
         def _private(self) -> str:
             return "not reachable"
 
-    with tinyray.join("dispatcher", "stateful", slot=0, serves=Dispatcher()) as me:
-        me.ready(dp_rank=0)
+    with tinyray.join("dispatcher", slot=0, serves=Dispatcher()) as me:
+        me.publish({"dp_rank": 0}, ready=True)
         print(f"ENDPOINT {tinyray.pool('dispatcher').slot(0).url}", flush=True)
         time.sleep(8)
 
@@ -71,8 +71,8 @@ def raw_call(endpoint: str, target: str, method: str, payload: dict, request_id:
 
 def run_client(argv: list[str]) -> None:
     endpoint, registry = argv[0], argv[1]
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         handle = tinyray.pool("dispatcher").wait(count=1, timeout=20)[0]
 
         print(f"[native] advertised endpoint: {endpoint}", flush=True)

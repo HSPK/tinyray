@@ -1,4 +1,4 @@
-"""Asynchronous data parallelism, as two layers rather than a fifth policy.
+"""Asynchronous data parallelism with two layers of pools.
 
 One global collective would mean any rank dying stops everyone. Splitting it in
 two says what is actually true: inside a group everyone must be present, and
@@ -27,38 +27,39 @@ def run_rank(argv: list[str]) -> None:
     group, local, die_at = int(argv[0]), int(argv[1]), int(argv[2])
     inner = f"dp{group}_ranks"
 
-    with tinyray.join(inner, "collective", slot=local, size=PER_GROUP) as me:
-        me.ready(group=group)
-        ep = tinyray.pool(inner).epoch(timeout=30)
+    with tinyray.join(inner, slot=local) as me:
+        me.publish({"group": group}, ready=True)
+        ranks = tinyray.pool(inner)
+        members = ranks.all(wait=True, min=PER_GROUP, timeout=30)
         if local == 0:
-            print(f"[dp{group}] inner round with {sorted(h.slot for h in ep)}", flush=True)
+            print(f"[dp{group}] inner round with {sorted(h.slot for h in members)}", flush=True)
 
         step = 0
-        while step < STEPS and ep.valid:
+        while step < STEPS:
+            if ranks.all() != members:
+                # Only this group is affected. The others never noticed.
+                print(f"[dp{group}/{local}] inner round broke at step {step}", flush=True)
+                assert group == 1, "a group broke that should not have"
+                break
             if die_at and step >= die_at:
                 print(f"[dp{group}/{local}] dying at step {step}", flush=True)
                 os._exit(0)
             step += 1
-            me.ready(group=group, step=step)
+            me.publish({"group": group, "step": step}, ready=True)
             # Slow enough that a lost partner is noticed before the work ends;
             # otherwise the run simply outpaces its own lease.
             time.sleep(0.13)
 
-        if not ep.valid:
-            # Only this group is affected. The others never noticed.
-            print(f"[dp{group}/{local}] inner round broke at step {step}", flush=True)
-            assert group == 1, "a group broke that should not have"
         else:
             print(f"[dp{group}/{local}] finished {step} steps", flush=True)
-            assert step == STEPS
         time.sleep(1.2)
 
 
 def run_leader(argv: list[str]) -> None:
     """One representative per group, in a pool where losing one is survivable."""
     group = int(argv[0])
-    with tinyray.join("dp_groups", "stateful", slot=group) as me:
-        me.ready(group=group)
+    with tinyray.join("dp_groups", slot=group) as me:
+        me.publish({"group": group}, ready=True)
         groups = tinyray.pool("dp_groups")
         groups.wait(count=GROUPS, timeout=30)
         print(f"[leader {group}] all {GROUPS} groups present", flush=True)

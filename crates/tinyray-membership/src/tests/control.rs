@@ -7,36 +7,11 @@ use tinyray_registry::{server::serve, state::Registry};
 use tokio::net::TcpListener;
 
 #[test]
-fn actual_lease_deadline_fences_only_new_epochs() {
-    let mut s = shared();
-    s.started = Instant::now() - Duration::from_millis(210);
-    let (beat, showing) = s.compose();
-    let mut ack = successful_ack(1);
-    ack.ttl_ms = 203;
-    ack.pools.insert(
-        "p".into(),
-        delta(1, true, vec![member(1, Some(1), true)], vec![]),
-    );
-    record_ack(&s, &ack, &beat, showing, 0);
-    let roster = ack.pools["p"].roster;
-    assert!(s.epoch_valid("p", roster));
-    assert_eq!(
-        s.wait_epoch("p", Some(1), Duration::ZERO).status,
-        WaitStatus::Stale
-    );
-    record_ack(&s, &ack, &beat, showing, 210);
-    assert_eq!(
-        s.wait_epoch("p", Some(1), Duration::ZERO).status,
-        WaitStatus::Ready
-    );
-}
-
-#[test]
 fn leave_wakes_flush_and_goodbye_cannot_confirm_unpublished_state() {
     let s = Arc::new(shared());
     let ack = successful_ack(1);
     let (beat, showing) = s.compose();
-    record_ack(&s, &ack, &beat, showing, 0);
+    record_ack(&s, &ack, &beat, showing);
     s.published.lock().unwrap().version += 1;
     let waiter = s.clone();
     let (result, waiting) = std::sync::mpsc::channel();
@@ -53,7 +28,7 @@ fn leave_wakes_flush_and_goodbye_cannot_confirm_unpublished_state() {
     thread.join().unwrap();
     let (goodbye, unpublished) = s.compose();
     assert!(goodbye.leaving);
-    record_ack(&s, &ack, &goodbye, unpublished, 0);
+    record_ack(&s, &ack, &goodbye, unpublished);
     assert_eq!(s.publication_status(unpublished), WaitStatus::Closed);
     assert_eq!(s.publication_status(showing), WaitStatus::Ready);
 }
@@ -62,38 +37,6 @@ async fn start_registry(reg: Arc<Registry>) -> (String, tokio::task::JoinHandle<
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     (addr, tokio::spawn(serve(listener, reg)))
-}
-
-#[tokio::test]
-async fn a_member_without_size_recovers_a_sized_pool_when_it_returns_first() {
-    let reg = Arc::new(Registry::new(Duration::from_secs(10)));
-    let mut founder = shared().compose().0;
-    founder.policy = "collective".into();
-    founder.id = 0;
-    founder.slot = Some(0);
-    founder.size = Some(2);
-    assert!(reg.beat(&founder).accepted);
-    let (address, server) = start_registry(reg).await;
-    let mut rank = shared();
-    rank.policy = "collective".into();
-    rank.slot = Some(1);
-    rank.endpoint = address;
-    let rank = Arc::new(rank);
-    // Admission conveys shape independently of whether a roster fits in this reply.
-    let (join, showing) = rank.compose();
-    let (ack, _) = post(rank.clone(), &join, Duration::from_secs(1), None)
-        .await
-        .unwrap();
-    assert!(ack.accepted && ack.pools.is_empty());
-    record_ack(&rank, &ack, &join, showing, 0);
-    server.abort();
-    let replacement = Registry::new(Duration::from_secs(10));
-    let rejoin = rank.compose().0;
-    assert_eq!(rejoin.size, Some(2));
-    assert!(replacement.beat(&rejoin).accepted);
-    assert!(replacement.beat(&founder).accepted);
-    founder.size = Some(3);
-    assert!(!replacement.beat(&founder).accepted);
 }
 
 #[tokio::test]
@@ -108,7 +51,7 @@ async fn pages_publish_immediately_but_install_only_complete_pinned_snapshots() 
     ] {
         record.pool = name.into();
         for id in 0..count {
-            record.id = id;
+            record.slot = id;
             record.state = json!({"value": "x".repeat(12_000)});
             assert!(reg.beat(&record).accepted);
         }
@@ -135,7 +78,7 @@ async fn pages_publish_immediately_but_install_only_complete_pinned_snapshots() 
         .await
         .unwrap();
         assert!(ack.accepted);
-        record_ack(&watcher, &ack, &beat, version, 0);
+        record_ack(&watcher, &ack, &beat, version);
         if round == 0 {
             assert_eq!(watcher.publication_status(1), WaitStatus::Ready);
             assert!(watcher.cache.read().unwrap().contains_key("small-a"));
@@ -144,7 +87,7 @@ async fn pages_publish_immediately_but_install_only_complete_pinned_snapshots() 
                 "aggregate budget"
             );
             record.pool = "large-a".into();
-            record.id = 1;
+            record.slot = 1;
             record.leaving = true;
             assert!(reg.beat(&record).accepted);
         }
@@ -192,7 +135,6 @@ fn incomplete_or_cross_epoch_pages_never_replace_a_roster() {
             request_id: 0,
             operation: OP_BEAT_ACK.into(),
             payload: successful_ack(epoch),
-            member_size: None,
             page: Some(PoolPage {
                 pool: "p".into(),
                 offset,

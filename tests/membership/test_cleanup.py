@@ -32,7 +32,6 @@ _KINDS = {
     "Handle": tinyray.Handle,
     "LoopBell": tinyray._LoopBell,
     "Snapshot": tinyray.Snapshot,
-    "Epoch": tinyray.Epoch,
 }
 
 
@@ -54,17 +53,17 @@ class Served:
 
 
 def test_retired_live_objects_cannot_report_success_after_rejoin(registry):
-    with tinyray.join("retired", "collective", slot=0, size=1) as old:
-        old.ready().flush()
+    with tinyray.join("retired", slot=0) as old:
+        old.publish(ready=True).flush()
         pool = tinyray.pool(old.pool)
         frozen = pool.snapshot()
-        epoch = pool.epoch(timeout=2)
-    with tinyray.join(old.pool, "collective", slot=0, size=1) as current:
-        current.ready().flush()
+        handles = pool.all(wait=True, min=1, timeout=2)
+    with tinyray.join(old.pool, slot=0) as current:
+        current.publish(ready=True).flush()
         assert [h.identity for h in tinyray.pool(old.pool).all()] == [current.identity]
         assert frozen.get(old.identity) is not None
-        assert not epoch.valid and epoch.members[0].identity == old.identity
-        for operation in (pool.all, pool.pick, pool.snapshot, old.ready, old.update, old.flush):
+        assert handles[0].identity == old.identity
+        for operation in (pool.all, pool.pick, pool.snapshot, old.publish, old.flush):
             with pytest.raises(RuntimeError, match="has left"):
                 operation()
 
@@ -91,7 +90,7 @@ def test_handler_cannot_leave_its_own_member(registry):
             name = "handler-leave"
             for _ in range(2):
                 with tinyray.join(name, slot=0, serves=service) as me:
-                    service.member = me.ready().flush()
+                    service.member = me.publish(ready=True).flush()
                     peer = tinyray.apool(name).slot(0)
                     for method in (peer.stop, peer.close):
                         try:
@@ -108,32 +107,32 @@ def test_handler_cannot_leave_its_own_member(registry):
 
 
 def _plain(name: str) -> None:
-    m = tinyray.join(name, "churn")
-    m.ready()
+    m = tinyray.join(name, slot=0)
+    m.publish(ready=True)
     m.leave()
 
 
 def _with_call(name: str) -> None:
-    m = tinyray.join(name, "stateful", slot=0, size=1, serves=Served())
-    m.ready()
+    m = tinyray.join(name, slot=0, serves=Served())
+    m.publish(ready=True)
     assert tinyray.pool(name).slot(0).echo(1) == 1
     m.leave()
 
 
 def _with_watch(name: str) -> None:
-    m = tinyray.join(name, "churn")
-    m.ready()
-    for _ in tinyray.pool(name).changes(timeout=0.02):
+    m = tinyray.join(name, slot=0)
+    m.publish(ready=True)
+    for _ in tinyray.pool(name).watch(timeout=0.02):
         pass
     m.leave()
 
 
 def _with_loop(name: str) -> None:
-    m = tinyray.join(name, "churn")
-    m.ready()
+    m = tinyray.join(name, slot=0)
+    m.publish(ready=True)
 
     async def go() -> None:
-        async for _ in tinyray.apool(name).achanges(timeout=0.02):
+        async for _ in tinyray.apool(name).awatch(timeout=0.02):
             pass
 
     asyncio.run(go())
@@ -141,12 +140,13 @@ def _with_loop(name: str) -> None:
 
 
 def _with_views(name: str) -> None:
-    m = tinyray.join(name, "collective", slot=0, size=1)
-    m.ready()
+    m = tinyray.join(name, slot=0)
+    m.publish(ready=True)
     pool = tinyray.pool(name)
     snapshot = pool.snapshot()
-    epoch = pool.epoch(timeout=5)
-    assert len(snapshot.members) == len(epoch.members) == len(pool.all()) == 1
+    assert (
+        len(snapshot.members) == len(pool.all(wait=True, min=1, timeout=5)) == len(pool.all()) == 1
+    )
     assert snapshot.members[0].state == {}
     m.leave()
 

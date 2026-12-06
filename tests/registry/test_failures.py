@@ -18,7 +18,7 @@ PROBE = textwrap.dedent(
     """
     import tinyray
     try:
-        me = tinyray.join("c", "churn")
+        me = tinyray.join("c", slot=0)
         print("JOINED")
         me.leave()
     except tinyray.Unreachable as e:
@@ -118,8 +118,8 @@ def test_last_error_describes_the_break_and_silence_says_if_it_is_current(regist
     """两个一起读才有意义：silence_ms 说现在健康与否，last_error 说最近一次
     断裂长什么样。断言"健康时它必须是空的"是错的 —— 首拍在负载下偶尔失败
     再重试成功，本来就该留下记录（全量跑时这条断言挂过一次）。"""
-    with tinyray.join("c", "churn") as me:
-        me.ready()
+    with tinyray.join("c", slot=0) as me:
+        me.publish(ready=True)
         # 静默值在每拍之前天然会摸到一个完整间隔，所以阈值要从间隔推出来，
         # 不能写死一个正好等于间隔的数。
         healthy = me.stats()["interval_ms"] * 2

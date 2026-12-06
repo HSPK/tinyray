@@ -17,7 +17,6 @@ python bench.py --check               # compare against bench-baseline.json,
 python bench.py --only point_lookup rpc_batch
 python bench.py --only rpc_models     # dict, dataclass, typed containers, manual codecs
 python bench.py --only rust_service   # Rust handler versus Python/GIL handler
-python bench.py --only blobref        # bytes versus same-host sealed memfd references
 python bench.py --only filter_index   # cold/warm scalar-filter indexing at 100/1,000/5,000
 python bench.py --only registry_connections  # persistent vs per-beat reconnect, 1,000 members
 python bench.py --only idle_waiters    # whether heartbeats wake 1,000 quiet watchers
@@ -25,9 +24,10 @@ python bench.py --only discovery watch_wakeup --coalesce-ms 1
 ```
 
 Every scenario feature-detects within one wire generation, reporting `n/a`
-for what it cannot do rather than crashing. The 0.18 native registry and
-method transports are hard cutovers with no HTTP fallback; older wheels need
-their matching historical benchmark script.
+for what it cannot do rather than crashing. Use the script, wheel, registry,
+Rust SDK binaries and load generator from the same checkout: registry v5 does
+not support older clients. To reproduce a historical row, use the matching
+historical script and binaries, not a mixed deployment.
 
 Known unsupported features are labeled `unsupported`; execution failures are
 errors and exit non-zero. `--check` also refuses missing metrics, empty
@@ -51,7 +51,8 @@ not 32 requests against one logical operation. `point_lookup` uses stable
 seated rosters up to 5,000 members and separates `snapshot_ms` (creating only
 the frozen native view) from `snapshot_materialize_ms` (first creation of all
 Handles). It also reports frozen-view len/slot/get, an already-satisfied
-`wait(count)`, epoch creation, and epoch materialization. State measurements
+`wait(count)`, and `all_wait_ms`: a satisfied `all(wait=True, min=size)` that
+returns the whole list. State measurements
 separate the first batched decode (`all_state_ms` / `snapshot_state_ms`) from
 direct slot reads on the same Handles (`cached_all_state_ms` /
 `cached_snapshot_state_ms`). At 5,000 members, five-run medians are
@@ -133,21 +134,6 @@ ranged from 0.94 to 1.18 ms with a 1.02 ms median. The public `RpcRuntime`
 also lets applications explicitly share a worker pool across clients and
 servers.
 
-`blobref` reports creation separately from reused-reference calls and direct
-mapped access. Three-run medians:
-
-| 16 MiB topology | Ordinary bytes call | Reused BlobRef call | Blob wire |
-|---|---:|---:|---:|
-| Python same process | 24.446 ms | **0.329 ms** | 166 B |
-| Python separate process | 24.630 ms | **0.311 ms** | 167 B |
-| Rust same process | 160.679 ms | **0.150 ms** | 165 B |
-| Rust separate process | 63.360 ms | **0.179 ms** | 168 B |
-
-The ordinary MessagePack argument is 16,777,236 bytes. BlobRef creation is a
-separate one-time copy (about 7 ms in Python and 12.8 ms in the Rust
-same-process calibration); reused calls and mapped access are nearly
-size-independent.
-
 For registry-only work, build and run the portable
 `crates/tinyray-registry/examples/perf_registry.rs` example. Its output
 distinguishes owned acknowledgment assembly from native framed
@@ -180,8 +166,7 @@ After all three extraction boundaries moved to `PyBackedBytes`, the three-run
 median is 0.3758 ms. Three isolated runs after the resource/protocol fixes had
 a 0.4470 ms median with the final MemberRef/Pydantic-free build, still 56.2%
 faster than 0.17 and within the existing regression
-gate. The 1 MiB warning remains advisory;
-data-plane payloads should still travel by reference.
+gate. Data-plane payloads should still travel by reference.
 
 0.18 no longer has a Pydantic benchmark or extra. The refreshed three-run
 `rpc_models` medians cover plain values, standard dataclasses,
@@ -192,16 +177,13 @@ dataclass and typed container took 0.772/1.052 us. Full RPC p50 was
 Pydantic workload and the new dataclass batch do not have directly comparable
 payload sizes.
 
-A later full audit found that BlobRef hardening made ordinary values with no
-BlobRef unconditionally create thread-local encode/decode scopes. The codec
-now takes an extension-free fast path and retries under the bounded scope only
-when it encounters a MessagePack extension. Five-run medians are
+A later five-run measurement recorded medians of
 0.681/0.781/0.911 us for plain/dataclass/typed encoding and 0.862/1.142 us for
-dataclass/typed restoration; complete RPC p50 is
-0.2535/0.2605/0.2629 ms. All five fixed-cost codec metrics are now benchmark
+dataclass/typed restoration; complete RPC p50 was
+0.2535/0.2605/0.2629 ms. All five fixed-cost codec metrics are benchmark
 gates.
 
-### Native Snapshot/Epoch view measurements
+### Native snapshot view measurements
 
 Measurements on the same shared 24-vCPU host with the same 0.18 native RPC
 code. The original architecture results are three-run medians; the final
@@ -216,8 +198,6 @@ first Handle materialization separately.
 | 5,000-member `all()` | 4.0622 ms | **1.3480 ms** | -66.8% |
 | Frozen-view `len()` at 5,000 | - | **0.000230 ms** | new metric |
 | Frozen-view `slot()` / `get()` at 5,000 | - | **0.000712 / 0.000611 ms** | new metrics |
-| Create 5,000-member `epoch()` | - | **0.001664 ms** | new metric |
-| Create 1,000-member `epoch()` | 0.7953 ms | **0.001648 ms** | -99.8% |
 | 5,000-member `pool.slot()` / `pick()` | 0.002144 / 0.002214 ms | **0.001353 / 0.001373 ms** | faster |
 
 Handle materialization does not copy state. On first access to all 5,000 state
@@ -234,11 +214,21 @@ eight-caller throughput 12,552 calls/s on four connections.
 
 ## The baseline
 
-The current format-2 baseline is the per-metric median of three 0.18 release
+The original format-2 baseline used per-metric medians from 0.18 release
 runs on the shared host described above. Its calibration metadata records
 `host_idle: false` and the observed load range. A final independent run passed
 all 60 watched metrics. Relative tolerance remains 20%, combined with
 calibrated absolute floors; the sub-millisecond `flush()` floor is 0.1 ms.
+
+`all_wait_ms` was measured separately on the updated 0.19.0 extension with
+Python 3.13.18. Each run times 50 warm calls to `all(wait=True, min=size)`
+with the count already satisfied, including creation of the returned list.
+The other baseline values remain historical.
+
+| Median time (ms) | 100 members | 1,000 members | 5,000 members |
+|---|---:|---:|---:|
+| `lookup_scaling` (3 runs) | 0.024681 | 0.225491 | 1.372011 |
+| `point_lookup` (5 runs) | 0.025097 | 0.223528 | 1.388232 |
 
 ### Earlier measured optimization results (0.16)
 
@@ -394,7 +384,6 @@ self: suspect the method before suspecting the code.
 | `update()` (µs) | 3.0 | 3.0 | 3.0 | 4.0 | 3.0 |
 | `flush()` p50 (ms) | 584 | 660 | 689 | 645 | 702 |
 | `all()` @1000 members (ms) | 1.543 | 1.521 | 1.566 | 1.562 | 1.557 |
-| `epoch()` @1000 (ms) | 1.567 | 1.572 | 1.670 | 1.607 | 1.615 |
 | `field_digest` @1000 (ms) | n/a | n/a | 0.102 | 0.108 | **0.097** |
 | `changes()` wakeup p50 (ms) | n/a | 50.99 | 51.18 | 51.02 | 50.98 |
 | `fields=` suppressed 10 unrelated changes | n/a | n/a | 0 | 0 | 0 |
@@ -411,18 +400,16 @@ to know: **on loopback the async API buys threads, not time.**
 
 **The scale curve (HEAD):**
 
-| Members | `all()` | `snapshot()` | `all(shard=)` | `field_digest` | `epoch()` |
-|---|---|---|---|---|---|
-| 10 | 0.018 | 0.017 | 0.006 | 0.001 | 0.020 |
-| 100 | 0.140 | 0.142 | 0.026 | 0.009 | 0.148 |
-| 1000 | 1.496 | 1.513 | 0.207 | 0.102 | 1.548 |
+| Members | `all()` | `snapshot()` | `all(shard=)` | `field_digest` |
+|---|---|---|---|---|
+| 10 | 0.018 | 0.017 | 0.006 | 0.001 |
+| 100 | 0.140 | 0.142 | 0.026 | 0.009 |
+| 1000 | 1.496 | 1.513 | 0.207 | 0.102 |
 
 These historical bulk paths grew with N. Two ratios are worth remembering: at 1000 members `field_digest`
 is **15x** cheaper than a full snapshot (0.102 against 1.513), and a filter
 matching one in eight is **7x** cheaper than `all()` (0.207 against 1.496) --
 the latter because the match happens before serialisation, on the Rust side.
-`epoch()` costs barely more than `snapshot()`: freezing a round is the price
-of taking the list once.
 
 The `changes()` wakeup at 51.0 ms equals the polled discovery latency of
 50.9 ms, which says all the time on this path goes into getting the change

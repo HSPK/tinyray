@@ -31,15 +31,17 @@ tinyray --listen 0.0.0.0:8760
 
 **座位不是人。人会走，座位还在。** 进程挂了，替补接的是同一个座位。
 
-有些东西必须认座位 —— trainer 的 3 号找错人，NCCL 直接死。
-有些完全不用 —— **根本没有「3 号 env worker」这回事**，谁都行。
+登记时人人都有座位，但找人时不一定按座位。trainer 的 3 号找错人，NCCL 直接死；
+env worker 则可以随便挑一个，不必关心它坐几号。
 
 **座位号 tinyray 不发，只登记。** 号是 launcher 早就给好的：
 `RANK`、DP 编号、shard 编号、K8s StatefulSet 的序号。
+同池并发的 worker 用不同的号，编号不要求连续；登记不涉及池子的人数。
 
-**为什么还要「第几任」？** 一台机器卡了 30 秒被当成死了，替补坐上 3 号，
+**为什么还要「第几任」？** 一台机器卡到租约过期，替补坐上 3 号，
 然后老进程又缓过来 —— **它也觉得自己坐在 3 号**。有了任期号，
-收消息的一方能分清：`#6` 发来的东西，在 `#7` 上任之后**直接拒收**。
+发给 `#6` 的 RPC 不会被 `#7` 当成自己的调用；旧进程恢复联系、得知自己已被替换后，
+也会拒绝通过旧地址发给 `#6` 的调用。
 
 ### 它不做什么
 
@@ -54,62 +56,52 @@ tinyray 知道「engine/17 说自己没准备好」，但不知道 model version
 
 ## 2. 全部 API 和数据结构
 
-### 要记的名字：19 个 + 几个异常
+### 要记的名字
 
 | 在哪 | 名字 | 干什么 |
 |---|---|---|
 | 模块 | `join` | 报到，拿到自己的身份 |
 | | `pool` / `apool` | 拿到一群人的视图（后者是 async 版） |
 | | `request_id` | 一段调用共用一个幂等键，重试时不变 |
-| Member | `ready` | 挂个牌子：我能接活了，顺带写上状态 |
+| Member | `publish` | 更新状态；传 `ready=True` 表示我能接活了 |
 | | `leave` | 主动走人，替补不用等租约过期 |
 | | `stats` | 心跳和服务端的计数，好拿数字说话而不是拍脑袋 |
 | Pool | `pick` | 要一个能用的 |
 | | `slot` | 要 3 号座位那个 |
-| | `all` | 要全部能用的 |
-| | `epoch` | 把名单冻住 |
-| 等条件 | `until` | 等到快照满足你给的判断为止，别的等待都建在它上面 |
-| | `wait_departure` | 等某一任期离场（不是等谁来接手） |
-| | `wait_replacement` | 等某个座位换人，拿到新任期 |
+| | `all` | 要全部 ready 匹配者；`all(wait=True, min=n)` 先等至少 n 人匹配 |
+| 等条件 | `until` | 等到快照满足你给的判断为止 |
 | Handle | `url` | 逃生口：流式、大包、长任务自己发 |
 | | `label` | 短身份，给日志看（`identity` 是精确的 fencing 令牌） |
 | | `timeout` | 改这一次调用的超时 |
-| Epoch | `members` | 冻住的那份名单 |
-| | `valid` | 这份名单还作不作数 |
 | `join()` | `timeout=` | 等注册中心多久，默认 30 秒 |
 
-`apool` 上每个等待都有 async 双胞胎（`auntil` / `await_ready` /
-`await_departure` / `await_replacement`）—— 阻塞版在事件循环上不只是难看，它会
+`apool` 提供 `auntil` / `await_ready` —— 阻塞版在事件循环上不只是难看，它会
 **停住整个循环**：实测 `pool.wait()` 一秒钟只放过 5 个 10ms 的 tick，本该有一百个。
 | 异常 | `Unreachable` / `Fenced` / `RemoteError` / `TypeError` | 见 §5 |
-| | `Stale` / `SeatTaken` / `NotFound` | 断线开轮 / 座位被占 / 找不到人 |
+| | `SeatTaken` / `NotFound` | 座位被占 / 找不到人 |
 
 ```python
 import tinyray
 
 # ── 报到 ───────────────────────────────────────────
-me = tinyray.join("engine", policy="serving", slot=3, serves=svc)
-me.ready(model_version=17)
-me.leave()                        # 或者 with tinyray.join(...) as me
-
-# join() 会等注册中心 —— launcher 常常比它先起来。等多久你说了算：
-tinyray.join("engine", timeout=120)   # 注册中心起得慢，或者链路差
-tinyray.join("engine", timeout=2)     # 地址写错了要立刻知道
+me = tinyray.join("engine", slot=3, serves=svc, timeout=120)
+me.publish({"model_version": 17}, ready=True)
 
 # ── 找人 ───────────────────────────────────────────
 p = tinyray.pool("engine")
 p.pick(model_version=17)          # 要一个活着的、装了 17 的
 p.slot(3)
 p.all(model_version=17)
-p.epoch(min=6)                    # min 不写就等齐 size 个
 
 # ── 调用 ───────────────────────────────────────────
 h = p.slot(3)
 h.assign(task)
 h.assign.timeout(5)(task)
 h.url
+me.leave()                        # 或者 with tinyray.join(...) as me
 ```
 
+`join(timeout=120)` 会等较慢的注册中心；也可设 `timeout=2` 尽快发现地址写错了。
 注册中心的地址从 `TINYRAY_REGISTRY=host:port` 读，或者 `join(registry_url=)`。
 只接受一个地址 —— 给一串会被明确拒绝，理由见后面「为什么不做副本」。
 
@@ -120,14 +112,13 @@ h.url
 ```python
 Beat:                             # 我发出去的
     pool, slot, incarnation       # 我是谁
-    policy, size                  # 第一个报到的人定下，后面不一样就报错
     url, state, ready, leaving    # 我的牌子上写了什么
     watch: list[str]              # 我想看哪几群人
     seen:  dict[str, int]         # 我手上这几份名单是第几版
 
 BeatAck:                          # 回给我的
     ttl_ms
-    accepted: bool                # false = 你的座位被别人接了，退出吧
+    accepted: bool                # false = 此次登记或续租被拒绝
     pools:    dict[str, PoolDelta]
 ```
 
@@ -135,22 +126,24 @@ BeatAck:                          # 回给我的
 PoolDelta:
     version: int                  # 第几版：用来算你落后了哪些
     roster:  int                  # 名单指纹：用来看还是不是这批人
-    policy, methods, size
+    methods
     changed: list[Member]         # 只回你还没见过的
     removed: list[int]
     full:    bool                 # true = 你落后太多了，这是全量
 ```
 
 它们外面统一套 registry envelope，并用 `u32` 大端长度前缀加 MessagePack。
+v5 的请求操作是 `beat_v5`，回复是 `beat_ack`。注册中心拒绝旧 `beat`，
+客户端拒绝自报 `protocol < 5` 的应答；`health` 和 `debug_pools` 不变。
 方法 RPC 是另一组 request/reply envelope，但复用同一个 framing helper；应用参数
 在 `body` 里是 opaque MessagePack bytes，transport 不解释 Python 类型。
 
 ```python
 Member:                           # 你看得到的
-    slot, incarnation, url, state, ready
+    id, slot, incarnation, url, state, ready   # id == slot
 ```
 
-在名单里就说明它活着，所以没有 `alive` 字段。
+名单记录的是注册中心上次报告的成员，不是实时的进程存活证明，所以没有 `alive` 字段。
 
 **服务端自己多存一个到期时间，你永远看不到它。**
 它要是也算进版本号，那每个人每次心跳都会让版本号涨，
@@ -165,18 +158,15 @@ Handle:    NativeMember(Arc<Member>) + 可写覆盖
            <方法名> → 调用代理
 Snapshot:  Arc<Member> 名单 + 原生 id/slot 索引
            members: tuple[Handle]   # 第一次访问/迭代时才物化一次
-Epoch:     同一份冻结原生视图
-           members: tuple[Handle]   # 同样懒物化
-           valid:   bool            # 现在的名单指纹 == 冻住时的指纹
 ```
 
 每个缓存 pool 最多保留 all/ready 两份原生视图。成员更新时换一个 `Arc<Member>` 并
-同时失效序列化快照、摘要和原生视图；已经交出去的 Snapshot/Epoch 继续持有旧 Arc，
+同时失效序列化快照、摘要和原生视图；已经交出去的 Snapshot 和 Handle 继续持有旧 Arc，
 所以 state 很大时也不复制，缓存变化或注册中心重启也改不动冻结值。
 
 ### 为什么要两个数字
 
-举个具体的：**trainer 那群人有 128 个，5 号报了一句 `ready(step=100)`。**
+举个具体的：**trainer 那群人有 128 个，5 号报了一句 `publish({"step": 100})`。**
 
 现在两个地方要判断「变了没有」：
 
@@ -199,13 +189,13 @@ Epoch:     同一份冻结原生视图
 
 以后加多少字段都不会算错，因为它们根本没参与计算。
 XOR 是自反的，所以进来和出去是同一个 O(1) 操作，不用重算整份名单。
-**只有认座位的 pool 才需要维护它**，`churn` 和 `serving` 从来不冻名单。
+这是注册中心的名单元数据；应用判断所见成员是否变化，可以直接比较 Handle 列表。
 
 ### 几条说死的行为
 
 - `pick()` 找不到人**报错**，不返回 `None`。
 - `slot(k)` 的人不在**报错**，绝不悄悄换一个人给你。
-- `ready()` **不给任何人发消息**，只写在自己身上，随下一次心跳捎过去。
+- `publish()` **不给任何人发消息**，只写在自己身上，随下一次心跳捎过去。
   想让某个人马上知道，就直接调他的方法。
 - 不给 `size()` / `count()`。要数数就 `len(p.all())`。
 
@@ -223,7 +213,7 @@ tinyray-proto
 
 tinyray-membership
   ├─ cache.rs       roster、索引、冻结视图
-  ├─ wait.rs        count/departure/replacement waiter
+  ├─ wait.rs        count waiter
   ├─ shared.rs      publication、revision、通知域
   └─ heartbeat.rs   persistent registry connection + long poll
 
@@ -234,8 +224,7 @@ tinyray
   ├─ Member / DiscoveryPool
   ├─ transport/client.rs
   ├─ transport/server.rs
-  ├─ Router / Service
-  └─ BlobRef
+  └─ Router / Service
 
 tinyray-client
   └─ PyO3 adapter；不再维护第二套 RPC transport
@@ -268,7 +257,7 @@ Rust 内核交给 Python，并把 registry binary 一起装进 wheel。
 
 旧实现只有 heartbeat 在 Rust，方法 listener、连接和 framing 在 Python。现在凡是
 **必须在 GIL 被占住时继续推进的状态机**都在 Rust：heartbeat、long poll、cache、
-RPC reader/writer、timeout、cancel、fencing、backpressure 和 Blob ACK。
+RPC reader/writer、timeout、cancel、fencing 和 backpressure。
 
 Python 只保留必须知道动态语言语义的部分：签名绑定、dataclass/TypedDict 恢复、
 Python exception 和真正的应用 handler。Rust `Service` 则从 listener 直接在 Tokio
@@ -285,7 +274,7 @@ Python 线程要跑任何一行代码，都得先拿到 GIL。假设主线程正
 `dist.all_reduce()` 里 —— Megatron **通常**会把 GIL 放开，心跳线程能跑。
 但碰上一次长时间垃圾回收，或者一段纯 Python 的重活，**心跳就是跑不了**。
 
-停的时间超过租约，这个 rank 被当成死了。它是 `collective` 的成员，
+停的时间超过租约，这个 rank 被当成死了。它正在参与集体通信，
 **后果是整轮训练作废**。
 
 Rust 起的是系统线程，**只要它不去调 Python，主线程在干嘛跟它没关系**。
@@ -321,11 +310,11 @@ Python 发起的慢 **49 倍**。
 > **「它还干活吗」由调用超时回答 —— 那是应用的事。**
 
 想证明「业务真的在推进」只有一个办法：**应用自己报**，
-比如每步调一次 `me.ready(step=N)`。没有任何自动机制能替它做这件事。
+比如每步调一次 `me.publish({"step": N}, ready=True)`。没有任何自动机制能替它做这件事。
 
 **但绝不能拿它当 barrier 用 —— 不是慢，是做不对。**
 `state` 是「此刻的值」，不是「到过哪些地方的日志」。实测：三个 rank 各自
-`ready(step=N)` 然后等所有人到齐，rank1 看到人齐了、通过、离开；
+`publish({"step": N}, ready=True)` 然后等所有人到齐，rank1 看到人齐了、通过、离开；
 rank0 再去看时只剩两个人，**rank1 曾经到过 step 2 的证据已经蒸发了**，
 于是它永远等不到。
 
@@ -360,13 +349,12 @@ barrier 要的是单调的证据（「到过至少 N」），通讯录给的是�
 - **走的时候发一条带 `leaving` 的心跳**，替补马上能上，不用等租约过期。
   被 `SIGKILL` 就没这一步，靠租约兜底。
 
-## 4. 四种人，四套管法
+## 4. 一种登记方式，不同的故障处理
 
 ### 先拆成三个问题
 
-一开始只有三种，但 Dispatcher 没地方放 —— 它挂了不用叫停全场（像 serving），
-可你必须找到 DP 3 那一个（像 collective）。**「谁受影响」和「怎么找人」
-是两件事，得分开问。**
+Dispatcher 挂了不用叫停全场，但你必须找到 DP 3 那一个。
+**「谁受影响」和「怎么找人」是两件事，得分开问。**
 
 | 问题 | 几种答案 |
 |---|---|
@@ -374,19 +362,20 @@ barrier 要的是单调的证据（「到过至少 N」），通讯录给的是�
 | **少一个，别人受影响吗？** | 不受 / 记一笔 / **全体停** |
 | **怎么算「能用」？** | 心跳还在 / 还得自己报状态 / **得全员到齐** |
 
-| 预设 | 换人 | 少一个 | 能用 | 谁是这样 |
-|---|---|---|---|---|
-| `churn` | 谁都行 | 不受影响 | 心跳还在 | env worker |
-| `serving` | 谁都行 | 记一笔 | 自己报状态 | SGLang engine |
-| `stateful` | 认座位 | 记一笔 | 自己报状态 | dispatcher / replay buffer |
-| `collective` | 认座位 | **全体停** | **全员到齐** | trainer rank |
+| 应用角色 | 怎么找人 | 少一个怎么办 |
+|---|---|---|
+| env worker | 空闲者主动领活 | 其他 worker 照跑 |
+| SGLang engine | `pick(model_version=...)` 选就绪者 | 余下的继续接请求 |
+| dispatcher / replay buffer | `slot(k)` 指定分片 | 暂停这个分片，不必叫停全场 |
+| trainer rank | `all(wait=True, min=WORLD_SIZE)` 按应用指定的 ready 人数等待 | 集体通信需要重建这一轮 |
 
-`stateful` 就是原来漏掉的那一族：**认座位，但不用叫停全场。**
+这不是四种注册策略。成员按 `(pool, slot)` 占座，报什么状态、如何找人、失去谁该停，
+都是应用的选择。
 
-**「只能有一个」不用第五个预设**，但要注意默认语义是**后来者居上**：
-一个重启的 rank 必须能抢回自己的座位，哪怕死掉那个的租约还没过期。
-选主要的恰好相反，所以它得显式要 `exclusive=True` —— 座位有人就拒绝，
-等租约过期再来。
+**只要租约有效，原任期就能续租，别的任期一律不能抢占。** 重启的 rank 和候补
+leader 用同一条规则：等注册中心收到原任期的告别，或租约确实已经到期，再用较新的
+任期接手。注册时就检查到期时间，不必等下一轮清扫。到期只说明没有收到续租，
+不能分辨进程已死还是网络分区。
 
 ### 两条不能破的规矩
 
@@ -397,35 +386,37 @@ barrier 要的是单调的证据（「到过至少 N」），通讯录给的是�
 里面跑成千上万个 sandbox。**登记 worker（几千到几万），
 不登记 sandbox（几十万）**，不然通讯录直接被淹。
 
-### 为什么要「把名单冻住」
+### 为什么点完名还要核对身份
 
 **主要原因跟故障没关系，是每次启动都会遇到的问题。**
 
-`p.all()` 给的是「此刻还活着的人」。两个 rank 隔 50 毫秒调用它，
+`p.all()` 给的是本地名单中标为就绪的成员。两个 rank 隔 50 毫秒调用它，
 中间刚好有人租约到期 —— 3 号看到 128 个人，5 号看到 127 个。
 **两边拿着不同的名单去建 process group，NCCL 当场死锁。**
 
 collective 要的不是「一份活人名单」，是**所有人手上是同一份**。
 
 ```python
-me = tinyray.join("trainer", policy="collective", slot=RANK, size=WORLD_SIZE)
+me = tinyray.join("trainer", slot=RANK)
+me.publish(ready=True)
 
-ep = tinyray.pool("trainer").epoch()   # 等，直到人齐
-require_agreed_roster(round_id, RANK, ep.roster, WORLD_SIZE)  # 启动器的独立协商
-build_process_group(ep.members)
+trainers = tinyray.pool("trainer")
+members = trainers.all(wait=True, min=WORLD_SIZE)
+require_agreed_roster(round_id, RANK, [h.identity for h in members], WORLD_SIZE)
+pg = build_process_group(members)
 ```
 
-每个客户端独立冻结当前看到的完整名单；是否跨 rank 一致，要在建组前核对这一轮的指纹。
-这也就是 `collective` 那条「全员到齐」的意思 —— 不是「我活着」，是「人齐了」。
+`all(wait=True, min=n)` 只看本地缓存里有多少匹配的 ready 成员，返回普通列表。
+`require_agreed_roster` 是启动器的独立协商：建组前让各 rank 核对完整身份（包括任期号）。
 
 ### 附带一个好处：有人没了你能知道。但用法极容易写错
 
-**在训练循环里查 `ep.valid` 是没用的。** 走一遍时间线：
+**只在训练循环里比较名单是不够的。** 走一遍时间线：
 
 ```
 t=0    7 号被 SIGKILL
 t=0+   其余 127 个进入 all_reduce，卡住 —— 等不到 7 号
-t=5s   租约到期，ep.valid 变成 False
+t=5s   假设租约到期，缓存随后收到 7 号离场的消息
        但没人读得到，他们全卡在 NCCL 里
 ```
 
@@ -433,9 +424,11 @@ t=5s   租约到期，ep.valid 变成 False
 
 ```python
 def watchdog():
-    while ep.valid:
-        time.sleep(0.5)
-    pg._abort()          # 主线程的 all_reduce 会抛出来
+    try:
+        while trainers.all() == members:
+            time.sleep(0.5)
+    finally:
+        pg._abort()      # 主线程的 all_reduce 会抛出来
 
 threading.Thread(target=watchdog, daemon=True).start()
 ```
@@ -444,8 +437,8 @@ threading.Thread(target=watchdog, daemon=True).start()
 
 它比 NCCL 自带超时多的不是「更快」，是**一个 NCCL 拿不到的信号**：
 NCCL 只知道「这次通信超时了」，分不清对方是死了还是就是慢，
-所以超时必须长过最慢的正常操作；tinyray 看的是**进程在不在**，
-跟通信多久无关，所以 5 秒是安全的。
+所以超时必须长过最慢的正常操作；这里比较的是**缓存中 ready 成员的身份**，
+跟通信多久无关。如果失联时缓存没变，这个检查也看不出故障。
 
 **但要诚实：你也可以直接把 NCCL 超时调小。** 所以这个好处有多大，
 **取决于你的超时被迫设多长** —— collective 路径里有存 checkpoint 的价值就大，
@@ -453,37 +446,30 @@ NCCL 只知道「这次通信超时了」，分不清对方是死了还是就是
 
 ### 联系不上注册中心的时候
 
-**不让你判断，让危险的操作自己失败：**
+`pick()`、`all()` 继续读本地缓存。`all(wait=True, min=n)` 也不检查缓存的新鲜度：
+已知的匹配人数足够就可以返回，否则等人数达标或超时。两次查询名单相同，
+不等于那段时间所有人都活着。通信组需要自己的超时和故障处理。
 
-| 操作 | 断了的时候 |
-|---|---|
-| `pick()` / `all()` | **照常用缓存** —— 这是说好的降级 |
-| 已经冻住的 `ep.valid` | **保持 True** —— 128 个人都活着，group 好好的，凭什么杀它 |
-| **`epoch()`** | **报错** —— 拿过期名单建新 group，各家可能对不上 |
-
-**已经建好的不动，要新建的拒绝。**
-
-想知道自己是不是断着，看 metric `tinyray_last_beat_age_seconds`，
-**不给 API** —— 一个要求十五个地方记得先查的标志位，会被十四个忘掉。
-
-### 异步 DP：两层 pool，不用加预设
+### 异步 DP：两层 pool
 
 一个全局的 collective 池表达不了异步 DP —— 那意味着任何一个 rank 挂了全场停。
 拆成两层就行：
 
 ```python
-tinyray.join(f"dp{d}_ranks", policy="collective", slot=local_rank, size=tp*pp)
-tinyray.join("dp_groups",    policy="stateful",   slot=d)   # 每组派 rank 0 代表
+# 每个 rank 在自己的组内报到
+tinyray.join(f"dp{d}_ranks", slot=local_rank)
+# 每组另起一个代表进程，在组间报到
+tinyray.join("dp_groups", slot=d)
 ```
 
-| 层 | 预设 | 少一个的后果 |
+| 层 | 寻址方式 | 少一个的后果 |
 |---|---|---|
-| 组内 `dp3_ranks` | `collective` | **这一组**作废 |
-| 组间 `dp_groups` | `stateful` | 少个座位，**别的组照跑** |
+| 组内 `dp3_ranks` | `all(wait=True, min=tp*pp)` 等到本组 ready 人数达标 | **这一组**作废 |
+| 组间 `dp_groups` | `slot(d)` 找指定组的代表 | 少个座位，**别的组照跑** |
 
 **「整轮作废」还是「用剩下的人接着跑」，不是 tinyray 的区别，是你的选择** ——
-它只翻一个布尔值，你看到 `valid=False` 之后是退出还是重新 `epoch(min=6)`，随你。
-所以不用第五个预设，只要 `epoch()` 上那一个可选参数。
+新的 `all()` 与原列表不同，就表示所见 ready 成员变了。可以退出，也可以重新
+`all(wait=True, min=6)`，按至少六人重新协商建组；他们的座位不必连续。
 
 ### push 还是 pull：你自己定
 
@@ -515,7 +501,7 @@ class CollectorService:
     def assign(self, task: TaskAssignment) -> TaskData: ...
     def _internal(self): ...            # 下划线开头的不对外
 
-me = tinyray.join("collector", policy="stateful", slot=k,
+me = tinyray.join("collector", slot=k,
                   serves=CollectorService())
 ```
 
@@ -526,7 +512,7 @@ me = tinyray.join("collector", policy="stateful", slot=k,
 
 ```
 你这边   查方法名单 → 没这个名字当场报错
-         application value 打包成 MessagePack → 超过 1 MB 出一句警告，照发
+         application value 打包成 MessagePack
          写一帧 call envelope，target=collector/3#7
 对方     对一下任期号 → 对不上返回 fenced status
          查方法表 → 按类型标注检查参数 → 调你写的那个方法
@@ -537,12 +523,8 @@ me = tinyray.join("collector", policy="stateful", slot=k,
 - **`hasattr(h, "assign")` 查池公布的方法名单，不探测单个成员。**
   这样拼错未公布的方法名会在本地报错；滚动升级时，即使名字在名单里，
   也不能据此断定选中的成员实现了它。
-- **1 MB 是「控制面不搬大数据」的提示线，不是闸门。** 光写在文档里没人看，
-  所以超了要**出声**；但它不拦 —— 一次调用是点对点的，超了只是两端慢，
-  不波及第三方。在阈值上硬失败，会把一个从 900 KB 长到 1.1 MB 的返回值
-  变成一次停机，那比它要防的慢更糟。用 `tinyray.OversizeWarning` 可以静默。
-  （注册中心的 state 预算相反，是硬限：state 要复制给每一个订阅者，
-  实测 6 MB 到 20 个订阅者变成 120 MB，它保护的是别人。）
+- **方法 RPC 的请求和响应各有 32 MiB 的帧上限**，按编码后的整帧计算。
+  注册中心的 state 有独立的大小预算，因为它要复制给每一个订阅者。
 - **认任期号在库里拦掉，不在你的代码里。** 一个要十五个调用点记得的检查，会被十四个忘掉。
 
 ### 分得清「一定没跑」「可能跑了」「跑了但抛了」和「你写错了」
@@ -599,13 +581,12 @@ await tinyray.apool("collector").slot(3).assign(task)   # 异步
 同步方法走 blocking worker。**不自己新建 Python 循环** —— 应用已有的 client、
 锁和 task 都可能绑定在原来的循环上。
 
-### 边界：30 秒、1 MB
+### 边界：默认 30 秒，单帧最多 32 MiB
 
 这条线是量出来的。一个真实框架的十二条超时策略里，控制面是 2–30 秒，
 数据面是 1800–3600 秒，**中间完全是空的**。
 
-1 MB 那条是警告线不是上限：超了会出声，但东西照送。
-超出的建议用 `.url` 自己发。**永远不会被替代的**：那个假装成 OpenAI 的代理端点、
+大块数据建议传引用，或用 `.url` 自己发。**永远不会被替代的**：那个假装成 OpenAI 的代理端点、
 SGLang 自己的端点、权重同步 —— 这些都是数据面。
 
 ### ttl 只管失联判定和流量，不管变化多久可见
@@ -623,7 +604,7 @@ tinyray 走的是 Consul 那条路，因为**它的协议里本来就有那个�
 
 ```text
 客户端                      注册中心
-  │── beat(seen={pub:7}) ──▶│
+  │── beat_v5(seen={pub:7}) ▶│
   │                          │ 续租 ✅（请求一到就做，不等）
   │                          │ 版本还是 7 → 不回，挂起
   │         （等待中）        │
@@ -662,13 +643,13 @@ tinyray 走的是 Consul 那条路，因为**它的协议里本来就有那个�
 - **每个池子一个等待者列表，不是一个全局的铃。** 原型阶段实测：一个共享的铃
   在 4 万挂起下是 70.8% CPU，改成只唤醒真正变化的那个池子降到 10.3%。
 - **发布要能取消在途的挂起请求。** 心跳循环现在的休息姿势就是挂在请求里，
-  如果发布只能等它结束，`ready()` 的延迟就从即时退化到一个 hold —— 等于用一条
+  如果发布只能等它结束，`publish()` 的延迟就从即时退化到一个 hold —— 等于用一条
   即时通道换来另一条，净收益为零。心跳是幂等的，丢掉一个在途请求无害。
   实测发布延迟 0.6 毫秒。
 
 代价是**惊群**：今天 5,000 个订阅方各自在自己的拍上收到变化，天然摊开在一个
 间隔里；长轮询下它们会同时醒。实测 4 万人同时被唤醒共 1.75 核秒（约 44 微秒
-一个）。注册中心按调用方 id 加抖动摊开，「大池子只该被少数人订阅」这条原则在
+一个）。注册中心按调用方 slot 加抖动摊开，「大池子只该被少数人订阅」这条原则在
 长轮询下变得更硬。
 
 0.18 以后方法调用与注册中心统一为 `u32` 大端长度加 MessagePack。方法连接持久
@@ -684,14 +665,14 @@ tinyray 走的是 Consul 那条路，因为**它的协议里本来就有那个�
 没有 HTTP/JSON listener。手工排障时用 socket 读写 frame，完整例子见
 `examples/15_native_rpc.py`。两个 listener 都用 socket2 请求内核的 SOMAXCONN，
 不再把 accept queue 固定在 128。方法 frame 在分配前受 32 MiB 硬上限、连接数/
-在途 frame 数和 global/per-server 字节预算约束；大 frame 与普通控制消息分预算。
+在途 frame 数约束，不按并发 frame 的累计字节数限流。
 方法客户端池的 10 秒复用窗口短于方法服务端 15 秒 idle deadline；注册中心连接
 另有 35 秒 idle deadline，覆盖客户端最多 30 秒的合并间隔，同时让沉默连接必然
 收场。
 
 方法 client 与 listener 的 framing、连接池、admission、multiplexing、fencing、
 stats、fork 和 shutdown 现在都位于不依赖 PyO3 的公开 `tinyray` crate。Python
-同步/异步调用只把参数、取消句柄和带 Blob ACK guard 的 reply 适配到这一个
+同步/异步调用只把参数、取消句柄和 reply 适配到这一个
 `Client`；不会再维护第二份 socket/writer/reader 状态机。listener 接
 `Arc<dyn Service>`：Rust router future 直接在 Tokio worker 上 await，不拿 GIL、
 不经过 `spawn_blocking`；Python `serves=` 只在应用 handler adapter 内进入
@@ -699,23 +680,11 @@ blocking pool 并拿 GIL。因此 mixed Python/Rust pool 的连接语义、方�
 request ID、错误分类与 batch 语义完全一致，差别只在应用 handler 从哪里执行。
 
 连接 reader 的首字节边界只竞争 `readable()` readiness，不把 consuming `read()`
-future 放进可能被 request completion、Blob activity 或 shutdown 取消的 `select!`。
+future 放进可能被 request completion 或 shutdown 取消的 `select!`。
 readiness 分支胜出后再用 `try_read` 取首字节，`WouldBlock` 回到事件循环。这样即使
 handler 完成和下一 frame 同时到达，也不会丢 prefix 的第一个 byte。
 
-大 payload 另有显式 `BlobRef` 路径，但只承诺 Linux 同机。descriptor 不带任意
-路径，只带 boot fingerprint、pid/fd、size、device/inode 和 sealed header token；
-接收端按这个顺序先验证再只读 mmap。发送端的 memfd 没有 `/dev/shm` 名字，最后
-一个 fd/mapping 消失时由内核回收，进程 SIGKILL 也一样。跨 boot、没有 `/proc`、
-权限不符或未 seal 都直接失败，不会偷换成复制 bytes 或网络传输。普通 bytes 路径
-仍走原 MessagePack frame。每条消息限制 64 个 BlobRef 和 512 MiB 不重复映射，
-重复 descriptor 共享同一 `Arc<BlobInner>`；进程级兜底准入继续限制直接 serde 与
-公开 descriptor 打开。调用参数 owner 随 pending/abandoned RPC 保留到迟到 reply
-或断连，响应 owner 则先通过 reply/connection/server/process 四层准入，再由
-request-ID 相关的 `blob_ack` 在接收方完成解码后释放。Rust raw API 返回带 ACK
-guard 的 `ReceivedRawReply` / `ReceivedRpcReply`，不在调用方解码前提前释放；
-guard 存活期间 client/server 都暂停普通 idle eviction，server 仍用 60 秒硬上限
-约束恶意不确认连接。client connect 在 await 前创建并登记非阻塞 socket，fork
+客户端在 await 连接前创建并登记非阻塞 socket，fork
 child 因而能连同 established socket 一起关闭正在连接的 fd。
 
 ## 6. 撑得住吗，靠谱吗
@@ -817,8 +786,6 @@ child 因而能连同 established socket 一起关闭正在连接的 fd。
 
 | 拒绝 | 不拒会怎样 |
 |---|---|
-| `WORLD_SIZE=0` | 声明零个座位的池子会让 `epoch()` **冻结在"此刻在场的人"**身上 —— 实测一个孤零零的成员 82ms 就冻结了一整轮 |
-| `slot >= size` | 4 个座位的世界里报 9 号，之后每一次凑齐判断都不可能成立 |
 | 负数或超大的 `RANK` | 原来会漏出 `OverflowError: can't convert negative int to unsigned` |
 | 非 ASCII 的池名、方法名、request id | 它们是 protocol identity/metadata；统一限制为可打印 ASCII，避免各语言构造出不同字节 |
 
@@ -831,28 +798,31 @@ child 因而能连同 established socket 一起关闭正在连接的 fd。
 | 注册中心**挂了**，已经连上的照常工作 | **实测**：杀掉它，查询和调用照走缓存；`stats()` 里的 `silence_ms` 和 `beats_failed` 让你**知道**手上的数据已经陈旧 |
 | 它回来之后不会留下幻影 | **实测**：断线期间死掉的成员，注册中心一恢复 **0.00s** 就从缓存清掉 |
 | 重启不会让活着的池子看起来是空的 | **实测**：3 次重启共采样 1180 次，**0 次**读到空池子 |
-| 不会分裂成两派，不会抢着当老大 | 只有一份，没有共识，没有日志，没得可分裂 |
-| 不会有两个进程冒充同一个座位 | 认任期号，而且在 transport 层强制。**注册中心重启会抹掉"这个座位最后归谁"的记忆，挡住越权的其实是客户端**：`accepted` 一旦为假就永不回真 —— 实测把它改成可恢复，一个冻住的旧主人醒来就把座位抢了回去 |
+| 同一注册中心不会把未到期的租约发给另一个任期 | 只认当前持有者的续租。租约到期不意味着旧进程已经停止工作 |
+| 旧进程确认自己失去座位后不会再接单 | `accepted` 一旦为假就永不回真。注册中心重启会忘记任期水位，但不会让已经确认失去座位的进程恢复接单 |
 | 绝不无限期卡住 | 每次等待都有期限。挂起一个心跳最长半个租约 —— **实测**要求挂 60 秒、租约 2 秒，实际 1057ms |
 | 走一趟不留东西 | **实测**：join、干活、leave 之后，线程、文件描述符和对象计数都回到起点；四种形态（普通、带调用、带 watch、带事件循环）各 12 轮 |
 | 数据丢光了会自己长回来 | 各人每个周期重新说一遍 |
 
 | 不保证 | 为什么能接受 |
 |---|---|
-| 强一致 —— 会读到过期地址 | 认任期号让它是安全的。但不白拿：调用会失败，得重查再试 |
+| 强一致 —— 会读到过期地址 | 新任期拒绝发给旧任期的调用。分区中的旧进程没收到拒绝前仍可能服务；外部副作用需要应用自己的围栏 |
 | 广播一定全都到 | 要求全都到，等于要求失败（单次 99.9999%，做 500 万次全对的概率是 0.67%） |
 | 一件事只做一次 | 重复做会出问题的操作，不重试 |
 | 拦住两个进程抢同一张卡 | 没有账本就拦不住，那该调度器管 |
 
-### 多久发现有人没了：按 pool 定
+### 多久发现有人没了：不同负载的取舍
 
 trainer 挂了每多等一秒就在烧全组 128 张卡，env 挂了等一分钟也没人在乎。
 
-| pool | 心跳 | 租约 |
+如果为不同负载分别部署注册中心，可以考虑下面的取舍；这不是注册参数，也不是按
+pool 自动选择的默认值：
+
+| 负载 | 心跳 | 租约 |
 |---|---|---|
-| `churn` | 10 秒 | 60 秒 |
-| `serving` / `stateful` | 5 秒 | 20 秒 |
-| `collective` | 1 秒 | 5 秒 |
+| env worker | 10 秒 | 60 秒 |
+| 推理引擎 / 分片服务 | 5 秒 | 20 秒 |
+| 集体训练 | 1 秒 | 5 秒 |
 
 **这张表自己跟自己有矛盾**：collective 想早点发现，但它的动作是叫停全场，
 一次长时间垃圾回收就可能误判，代价是整轮作废。

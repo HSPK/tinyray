@@ -6,15 +6,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
-use tinyray::{
-    BlobError, BlobRef, CallError, Client, ClientRequestCancellation, MemberBuilder, Router,
-    ServiceError,
-};
+use tinyray::{CallError, Client, ClientRequestCancellation, MemberBuilder, Router, ServiceError};
 use tinyray_proto::rpc::{RpcReply, RpcRequest};
-use tinyray_proto::wire::{decode_message, encode_message, read_frame, write_frame_bytes};
+use tinyray_proto::wire::{decode_message, encode_message};
 use tinyray_registry::state::Registry;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -52,21 +48,10 @@ fn router() -> Router {
             }
         })
         .unwrap()
-        .typed_arg("delayed_blob", |_context, millis: u64| async move {
-            tokio::time::sleep(Duration::from_millis(millis)).await;
-            BlobRef::from_bytes(b"late-blob")
-                .map_err(|error| ServiceError::Internal(error.to_string()))
-        })
-        .unwrap()
         .raw(
             "raw",
             |_context, payload| async move { Ok(payload.to_vec()) },
         )
-        .unwrap()
-        .typed_no_args("make_blob", |_context| async move {
-            BlobRef::from_bytes(b"made-by-rust")
-                .map_err(|error| ServiceError::Internal(error.to_string()))
-        })
         .unwrap()
         .typed_no_args::<(), _, _>("fail", |_context| async move {
             Err(ServiceError::remote("RustError", "expected"))
@@ -89,13 +74,13 @@ async fn membership_rejects_invalid_publications_without_losing_the_last_good_st
 
     let (registry, task) = registry().await;
     let timeout = Duration::from_secs(3);
-    let member = MemberBuilder::new(registry, "valid-publication")
+    let member = MemberBuilder::new(registry, "valid-publication", 0)
         .join_async(timeout)
         .await
         .unwrap();
     // Escaping doubles each quote, with two more bytes for the delimiters.
     let good = "\"".repeat((MAX_STATE - 2) / 2);
-    assert!(member.ready(&good).unwrap());
+    assert!(member.publish(Some(&good), true, Some(true)).unwrap());
     member.flush_async(timeout).await.unwrap();
     let version = member.stats().published_version;
     let nested = (0..=MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
@@ -106,16 +91,59 @@ async fn membership_rejects_invalid_publications_without_losing_the_last_good_st
         (nested, "depth"),
     ] {
         assert!(matches!(
-            member.publish(&invalid, Some(false)),
+            member.publish(Some(&invalid), true, Some(false)),
             Err(tinyray::MemberError::Invalid(message)) if message.contains(reason)
         ));
         assert_eq!(member.stats().published_version, version);
-        assert!(!member.ready(&good).unwrap());
+        assert!(!member.publish(Some(&good), true, Some(true)).unwrap());
         assert_eq!(member.members("valid-publication", true)[0].state, good);
     }
-    assert!(member.ready(&"new").unwrap());
+    assert!(member.publish(Some(&"new"), true, Some(true)).unwrap());
     member.flush_async(timeout).await.unwrap();
     assert_eq!(member.members("valid-publication", true)[0].state, "new");
+    member.leave_async().await.unwrap();
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_merges_replaces_and_toggles_readiness_independently() {
+    use serde_json::json;
+    let (registry, task) = registry().await;
+    let timeout = Duration::from_secs(3);
+    let member = MemberBuilder::new(registry, "publisher", 0)
+        .join_async(timeout)
+        .await
+        .unwrap();
+    member
+        .publish(
+            Some(&json!({"cfg": {"old": 1}, "ready": false})),
+            false,
+            Some(true),
+        )
+        .unwrap();
+    member
+        .publish(Some(&json!({"cfg": {"new": 2}})), false, None)
+        .unwrap();
+    member.flush_async(timeout).await.unwrap();
+    assert_eq!(
+        member.members("publisher", true)[0].state,
+        json!({"cfg": {"new": 2}, "ready": false})
+    );
+    member
+        .publish(Some(&json!({"paused": true})), true, Some(false))
+        .unwrap();
+    member.flush_async(timeout).await.unwrap();
+    assert!(member.members("publisher", true).is_empty());
+    assert_eq!(
+        member.members("publisher", false)[0].state,
+        json!({"paused": true})
+    );
+    member.publish::<()>(None, false, Some(true)).unwrap();
+    member.flush_async(timeout).await.unwrap();
+    assert_eq!(
+        member.members("publisher", true)[0].state,
+        json!({"paused": true})
+    );
     member.leave_async().await.unwrap();
     task.abort();
 }
@@ -126,7 +154,7 @@ async fn membership_watch_batches_are_atomic_and_names_are_bounded_in_bytes() {
 
     let (registry, task) = registry().await;
     let timeout = Duration::from_secs(3);
-    let member = MemberBuilder::new(registry, "watcher")
+    let member = MemberBuilder::new(registry, "watcher", 0)
         .join_async(timeout)
         .await
         .unwrap();
@@ -150,7 +178,7 @@ async fn membership_watch_batches_are_atomic_and_names_are_bounded_in_bytes() {
         .unwrap();
     member.watch([boundary, "watcher".into()]).unwrap();
     assert!(member.pool("one-too-many").is_err());
-    member.ready(&"healthy").unwrap();
+    member.publish(Some(&"healthy"), true, Some(true)).unwrap();
     member.flush_async(timeout).await.unwrap();
     assert_eq!(member.members("watcher", true)[0].state, "healthy");
     member.leave_async().await.unwrap();
@@ -161,7 +189,7 @@ async fn membership_watch_batches_are_atomic_and_names_are_bounded_in_bytes() {
 fn membership_registration_cannot_spend_its_join_budget_twice() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // The TCP handshake succeeds, but nothing replies on these connections.
-    let builder = MemberBuilder::new(listener.local_addr().unwrap().to_string(), "silent");
+    let builder = MemberBuilder::new(listener.local_addr().unwrap().to_string(), "silent", 0);
     let started = Instant::now();
     let budget = Duration::from_secs(1);
     assert!(matches!(
@@ -188,56 +216,13 @@ async fn membership_registration_retries_with_the_remaining_join_budget() {
         tinyray_registry::server::serve(listener, Arc::new(Registry::new(Duration::from_secs(4))))
             .await;
     });
-    let member = MemberBuilder::new(endpoint, "retry")
+    let member = MemberBuilder::new(endpoint, "retry", 0)
         .join_async(Duration::from_secs(3))
         .await
         .unwrap();
     assert!(member.stats().accepted);
     member.leave_async().await.unwrap();
     task.abort();
-}
-
-#[derive(Deserialize)]
-struct BlobArgument {
-    args: Vec<BlobRef>,
-    kwargs: HashMap<String, ()>,
-}
-
-async fn delayed_blob_peer() -> (
-    String,
-    oneshot::Receiver<()>,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<Vec<u8>>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap().to_string();
-    let (received_tx, received_rx) = oneshot::channel();
-    let (release_tx, release_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let (mut connection, _) = listener.accept().await.unwrap();
-        let frame = read_frame(&mut connection, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES)
-            .await
-            .unwrap()
-            .unwrap();
-        let request: RpcRequest = decode_message(&frame).unwrap();
-        let _ = received_tx.send(());
-        let _ = release_rx.await;
-        let mut decoded: BlobArgument = tinyray::decode_msgpack(&request.payload).unwrap();
-        assert!(decoded.kwargs.is_empty());
-        let bytes = decoded.args[0].as_slice().unwrap().to_vec();
-        decoded.args[0].close();
-        let reply = RpcReply::success(request.request_id, rmp_serde::to_vec_named(&()).unwrap());
-        let frame = encode_message(&reply, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES).unwrap();
-        write_frame_bytes(
-            &mut connection,
-            &frame,
-            tinyray_proto::rpc::MAX_RPC_FRAME_BYTES,
-        )
-        .await
-        .unwrap();
-        bytes
-    });
-    (endpoint, received_rx, release_tx, task)
 }
 
 #[cfg(target_os = "linux")]
@@ -249,26 +234,11 @@ fn socket_links(fds: &[i32]) -> Vec<String> {
         .collect()
 }
 
-async fn raw_rpc(stream: &mut tokio::net::TcpStream, request: RpcRequest) -> RpcReply {
-    let frame = encode_message(&request, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES).unwrap();
-    write_frame_bytes(stream, &frame, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES)
-        .await
-        .unwrap();
-    let reply = read_frame(stream, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES)
-        .await
-        .unwrap()
-        .unwrap();
-    decode_message(&reply).unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn member_calls_distinguish_seat_zero_from_member_id_zero() {
+async fn member_calls_preserve_the_callers_seat_including_zero() {
     let (registry, task) = registry().await;
-    for seated in [false, true] {
-        let builder = MemberBuilder::new(&registry, "jobs/blue")
-            .id(0)
-            .router(router());
-        let builder = if seated { builder.slot(0) } else { builder };
+    for slot in [0, 3] {
+        let builder = MemberBuilder::new(&registry, "jobs/blue", slot).router(router());
         let member = builder.join_async(Duration::from_secs(5)).await.unwrap();
         let target = member
             .rpc()
@@ -281,7 +251,7 @@ async fn member_calls_distinguish_seat_zero_from_member_id_zero() {
             who,
             ContextSeen {
                 caller: member.identity().into(),
-                caller_seated: Some(seated),
+                caller_seated: Some(true),
                 request_id: "same-attempt".into(),
             }
         );
@@ -294,17 +264,20 @@ async fn member_calls_distinguish_seat_zero_from_member_id_zero() {
 async fn rust_member_serves_typed_raw_context_errors_and_batches() {
     let (registry, registry_task) = registry().await;
     let member = tokio::task::spawn_blocking(move || {
-        MemberBuilder::new(registry, "rust-sdk")
-            .policy("stateful")
-            .slot(0)
-            .size(1)
+        MemberBuilder::new(registry, "rust-sdk", 0)
             .router(router())
             .join(Duration::from_secs(5))
             .unwrap()
     })
     .await
     .unwrap();
-    member.ready(&serde_json::json!({"kind": "rust"})).unwrap();
+    member
+        .publish(
+            Some(&serde_json::json!({"kind": "rust"})),
+            false,
+            Some(true),
+        )
+        .unwrap();
     member.flush(Duration::from_secs(5)).unwrap();
 
     let client = Client::default();
@@ -326,19 +299,6 @@ async fn rust_member_serves_typed_raw_context_errors_and_batches() {
         )
         .unwrap();
     assert_eq!(echoed, job);
-    let mut made: BlobRef = client
-        .call_no_args(
-            &endpoint,
-            &target,
-            "make_blob",
-            "caller/3#9",
-            "blob-response",
-            Duration::from_secs(2),
-        )
-        .unwrap();
-    assert_eq!(made.as_slice().unwrap(), b"made-by-rust");
-    made.close();
-
     let context: ContextSeen = client
         .call_no_args(
             &endpoint,
@@ -487,15 +447,7 @@ async fn rust_member_serves_typed_raw_context_errors_and_batches() {
         if members.len() == 1 {
             assert_eq!(
                 member.pool_methods("rust-sdk"),
-                vec![
-                    "context",
-                    "delayed_blob",
-                    "echo",
-                    "fail",
-                    "make_blob",
-                    "raw",
-                    "sleep",
-                ]
+                vec!["context", "echo", "fail", "raw", "sleep"]
             );
             break;
         }
@@ -680,11 +632,10 @@ async fn external_client_cancellation_removes_the_waiter_synchronously() {
     let request_cancellation = cancellation.clone();
     let pending = tokio::spawn(async move {
         calling
-            .request_with_blob_owners_cancellable_async(
+            .request_cancellable_async(
                 request,
                 endpoint,
                 Duration::from_secs(2),
-                Vec::new(),
                 request_cancellation,
             )
             .await
@@ -714,7 +665,7 @@ async fn external_client_cancellation_removes_the_waiter_synchronously() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn blob_capable_rust_transport_preserves_128_concurrent_raw_calls() {
+async fn rust_transport_preserves_128_concurrent_raw_calls() {
     const CALLERS: usize = 128;
     const CALLS_PER_CALLER: usize = 64;
     const MAX_CONNECTIONS_PER_ENDPOINT: usize = 4;
@@ -726,25 +677,6 @@ async fn blob_capable_rust_transport_preserves_128_concurrent_raw_calls() {
     )
     .unwrap();
     let client = Client::from_current().unwrap();
-
-    let mut blob: BlobRef = client
-        .call_no_args_async(
-            server.endpoint(),
-            "stress/0#1",
-            "make_blob",
-            "caller",
-            "blob-before-raw-stress",
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-    assert_eq!(blob.as_slice().unwrap(), b"made-by-rust");
-    blob.close();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
 
     let endpoint = server.endpoint().to_owned();
     let gate = Arc::new(tokio::sync::Barrier::new(CALLERS + 1));
@@ -874,145 +806,6 @@ async fn ordinary_raw_128_way_multiplexing_keeps_frame_boundaries() {
         caller.await.unwrap();
     }
     assert!(client.stats().connections <= 4);
-    server.close();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timed_out_rust_call_retains_blob_until_delayed_decode() {
-    let (endpoint, received, release, server) = delayed_blob_peer().await;
-    let source = BlobRef::from_bytes(b"delayed-owner").unwrap();
-    let descriptor = source.descriptor_bytes().unwrap();
-    let client = Client::default();
-    let calling_client = client.clone();
-    let call = tokio::task::spawn_blocking(move || {
-        let outcome = calling_client.call_arg::<_, ()>(
-            endpoint,
-            "service/0#1",
-            "consume",
-            "caller",
-            "blob-timeout",
-            &source,
-            Duration::from_millis(50),
-        );
-        drop(source);
-        outcome
-    });
-    received.await.unwrap();
-    assert!(matches!(
-        call.await.unwrap(),
-        Err(CallError::OutcomeUnknown(_))
-    ));
-    release.send(()).unwrap();
-    assert_eq!(server.await.unwrap(), b"delayed-owner");
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match BlobRef::open_descriptor(&descriptor) {
-            Err(BlobError::Stale(_)) => break,
-            Ok(mut opened) => opened.close(),
-            Err(error) => panic!("unexpected descriptor error: {error}"),
-        }
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_rust_call_retains_blob_until_delayed_decode() {
-    let (endpoint, received, release, server) = delayed_blob_peer().await;
-    let client = Client::from_current().unwrap();
-    let calling_client = client.clone();
-    let call = tokio::spawn(async move {
-        let source = BlobRef::from_bytes(b"delayed-owner").unwrap();
-        calling_client
-            .call_arg_async::<_, ()>(
-                endpoint,
-                "service/0#1",
-                "consume",
-                "caller",
-                "blob-cancel",
-                &source,
-                Duration::from_secs(5),
-            )
-            .await
-    });
-    received.await.unwrap();
-    call.abort();
-    assert!(call.await.unwrap_err().is_cancelled());
-    release.send(()).unwrap();
-    assert_eq!(server.await.unwrap(), b"delayed-owner");
-    assert_eq!(client.stats().in_flight, 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_abandoned_blob_replies_are_acked_and_connection_stays_reusable() {
-    let mut server = tinyray::Server::start(
-        tinyray::ServerConfig::new("127.0.0.1:0", "late-blob/0#1"),
-        Arc::new(router()),
-    )
-    .unwrap();
-    let client = Client::from_current().unwrap();
-    for index in 0..130 {
-        let result = client
-            .call_arg_async::<_, BlobRef>(
-                server.endpoint(),
-                "late-blob/0#1",
-                "delayed_blob",
-                "caller",
-                format!("timeout-blob-{index}"),
-                &50u64,
-                Duration::from_millis(20),
-            )
-            .await;
-        assert!(matches!(result, Err(CallError::OutcomeUnknown(_))));
-        tokio::time::sleep(Duration::from_millis(55)).await;
-    }
-
-    for index in 0..130 {
-        let calling = client.clone();
-        let endpoint = server.endpoint().to_owned();
-        let pending = tokio::spawn(async move {
-            calling
-                .call_arg_async::<_, BlobRef>(
-                    endpoint,
-                    "late-blob/0#1",
-                    "delayed_blob",
-                    "caller",
-                    format!("cancel-blob-{index}"),
-                    &50u64,
-                    Duration::from_secs(2),
-                )
-                .await
-        });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while server.stats().in_flight == 0 {
-            assert!(Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        pending.abort();
-        assert!(pending.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(Duration::from_millis(55)).await;
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pong: String = client
-        .call_no_args_async(
-            server.endpoint(),
-            "late-blob/0#1",
-            "context",
-            "caller",
-            "after-late-blobs",
-            Duration::from_secs(2),
-        )
-        .await
-        .map(|context: ContextSeen| context.request_id)
-        .unwrap();
-    assert_eq!(pong, "after-late-blobs");
-    assert_eq!(client.stats().connections, 1);
     server.close();
 }
 
@@ -1157,387 +950,6 @@ fn fork_closes_a_connect_in_progress_rust_client_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rust_service_rejects_blob_count_before_handler() {
-    let called = Arc::new(AtomicBool::new(false));
-    let mut router = Router::new();
-    router
-        .typed_arg("many", {
-            let called = called.clone();
-            move |_context, values: Vec<BlobRef>| {
-                let called = called.clone();
-                async move {
-                    called.store(true, Ordering::Release);
-                    Ok(values.len())
-                }
-            }
-        })
-        .unwrap();
-    let mut server = tinyray::Server::start(
-        tinyray::ServerConfig::new("127.0.0.1:0", "budget/0#1"),
-        Arc::new(router),
-    )
-    .unwrap();
-    let client = Client::from_current().unwrap();
-    let source = BlobRef::from_bytes(b"bounded").unwrap();
-    let values = vec![source; tinyray::MAX_BLOB_REFS_PER_MESSAGE + 1];
-    let result = client
-        .call_arg_async::<_, usize>(
-            server.endpoint(),
-            "budget/0#1",
-            "many",
-            "caller",
-            "too-many-blobs",
-            &values,
-            Duration::from_secs(2),
-        )
-        .await;
-    assert!(matches!(result, Err(CallError::CallerFault(_))));
-    assert!(!called.load(Ordering::Acquire));
-    server.close();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unacknowledged_blob_replies_are_bounded_and_release_on_close() {
-    let mut router = Router::new();
-    router
-        .typed_no_args("fresh", |_context| async move {
-            BlobRef::from_bytes(b"x").map_err(|error| ServiceError::Internal(error.to_string()))
-        })
-        .unwrap()
-        .typed_no_args("duplicate", |_context| async move {
-            let blob = BlobRef::from_bytes(b"x")
-                .map_err(|error| ServiceError::Internal(error.to_string()))?;
-            Ok(vec![blob.clone(), blob])
-        })
-        .unwrap()
-        .typed_no_args("distinct", |_context| async move {
-            Ok(vec![
-                BlobRef::from_bytes(b"x")
-                    .map_err(|error| ServiceError::Internal(error.to_string()))?,
-                BlobRef::from_bytes(b"y")
-                    .map_err(|error| ServiceError::Internal(error.to_string()))?,
-            ])
-        })
-        .unwrap()
-        .typed_no_args("large", |_context| async move {
-            BlobRef::from_bytes(b"123456789")
-                .map_err(|error| ServiceError::Internal(error.to_string()))
-        })
-        .unwrap()
-        .typed_no_args("ping", |_context| async move { Ok("pong") })
-        .unwrap();
-    let mut config = tinyray::ServerConfig::new("127.0.0.1:0", "budget/0#1");
-    config.max_blob_refs_per_reply = 1;
-    config.max_blob_bytes_per_reply = 40;
-    config.max_unacked_blob_refs_per_connection = 2;
-    config.max_unacked_blob_bytes_per_connection = 80;
-    config.max_unacked_blob_refs = 3;
-    config.max_unacked_blob_bytes = 120;
-    let mut server =
-        tinyray::Server::start_on(&tokio::runtime::Handle::current(), config, Arc::new(router))
-            .unwrap();
-    let payload = rmp_serde::to_vec_named(&serde_json::json!({
-        "args": [],
-        "kwargs": {},
-    }))
-    .unwrap();
-    let request = |id: &str, method: &str| {
-        RpcRequest::call(id, "malicious/0#1", "budget/0#1", method, payload.clone())
-    };
-    let mut first = tokio::net::TcpStream::connect(server.endpoint())
-        .await
-        .unwrap();
-    let duplicate = raw_rpc(&mut first, request("duplicate", "duplicate")).await;
-    assert_eq!(duplicate.status, tinyray::RpcStatus::Success);
-    assert!(duplicate.blob_refs);
-    assert_eq!(server.stats().unacked_blob_refs, 1);
-    let distinct = raw_rpc(&mut first, request("distinct", "distinct")).await;
-    assert_eq!(distinct.status, tinyray::RpcStatus::Internal);
-    assert!(distinct.error.unwrap().message.contains("unique BlobRefs"));
-    let large = raw_rpc(&mut first, request("large", "large")).await;
-    assert_eq!(large.status, tinyray::RpcStatus::Internal);
-    assert!(large.error.unwrap().message.contains("BlobRef bytes"));
-
-    assert!(
-        raw_rpc(&mut first, request("first-1", "fresh"))
-            .await
-            .blob_refs
-    );
-    let connection_full = raw_rpc(&mut first, request("first-2", "fresh")).await;
-    assert_eq!(connection_full.status, tinyray::RpcStatus::Internal);
-    assert!(connection_full
-        .error
-        .unwrap()
-        .message
-        .contains("connection BlobRef reply budget"));
-    assert_eq!(
-        raw_rpc(&mut first, request("ping-1", "ping")).await.status,
-        tinyray::RpcStatus::Success
-    );
-
-    let mut second = tokio::net::TcpStream::connect(server.endpoint())
-        .await
-        .unwrap();
-    assert!(
-        raw_rpc(&mut second, request("second-1", "fresh"))
-            .await
-            .blob_refs
-    );
-    let server_full = raw_rpc(&mut second, request("second-2", "fresh")).await;
-    assert_eq!(server_full.status, tinyray::RpcStatus::Internal);
-    assert!(server_full
-        .error
-        .unwrap()
-        .message
-        .contains("server BlobRef reply budget"));
-    assert_eq!(
-        raw_rpc(&mut second, request("ping-2", "ping")).await.status,
-        tinyray::RpcStatus::Success
-    );
-    assert_eq!(server.stats().unacked_blob_refs, 3);
-
-    drop(first);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 1 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        raw_rpc(&mut second, request("second-3", "fresh"))
-            .await
-            .blob_refs
-    );
-    drop(second);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    server.close();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_reply_guard_holds_blob_owner_until_decode_or_drop() {
-    let mut router = Router::new();
-    router
-        .typed_no_args("fresh", |_context| async move {
-            BlobRef::from_bytes(b"guarded")
-                .map_err(|error| ServiceError::Internal(error.to_string()))
-        })
-        .unwrap();
-    let mut server = tinyray::Server::start_on(
-        &tokio::runtime::Handle::current(),
-        tinyray::ServerConfig::new("127.0.0.1:0", "raw-blob/0#1"),
-        Arc::new(router),
-    )
-    .unwrap();
-    let client = Client::from_current().unwrap();
-    let no_args = rmp_serde::to_vec_named(&serde_json::json!({
-        "args": [],
-        "kwargs": {},
-    }))
-    .unwrap();
-
-    let raw = client
-        .call_raw_async(
-            server.endpoint(),
-            "raw-blob/0#1",
-            "fresh",
-            "caller",
-            "raw-blob-1",
-            no_args.clone(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(server.stats().unacked_blob_refs, 1);
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    if client.stats().connections != 1 {
-        drop(raw);
-        server.close();
-        panic!("a live raw reply guard did not keep its client connection active");
-    }
-    let mut decoded: BlobRef = match raw.decode() {
-        Ok(decoded) => decoded,
-        Err(error) => {
-            server.close();
-            panic!("guarded BlobRef response became stale: {error}");
-        }
-    };
-    assert_eq!(decoded.as_slice().unwrap(), b"guarded");
-    decoded.close();
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while client.stats().connections != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let guarded_reply = client
-        .request_async(
-            RpcRequest::call(
-                "raw-request",
-                "caller",
-                "raw-blob/0#1",
-                "fresh",
-                no_args.clone(),
-            ),
-            server.endpoint().to_owned(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(server.stats().unacked_blob_refs, 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut request_decoded: BlobRef = guarded_reply.decode().unwrap();
-    assert_eq!(request_decoded.as_slice().unwrap(), b"guarded");
-    request_decoded.close();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-
-    let sync_client = Client::default();
-    let calling_client = sync_client.clone();
-    let endpoint = server.endpoint().to_owned();
-    let sync_raw = tokio::task::spawn_blocking(move || {
-        calling_client.call_raw(
-            endpoint,
-            "raw-blob/0#1",
-            "fresh",
-            "caller",
-            "raw-blob-sync",
-            rmp_serde::to_vec_named(&serde_json::json!({
-                "args": [],
-                "kwargs": {},
-            }))
-            .unwrap(),
-            Duration::from_secs(2),
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(server.stats().unacked_blob_refs, 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut sync_decoded: BlobRef = sync_raw.decode().unwrap();
-    assert_eq!(sync_decoded.as_slice().unwrap(), b"guarded");
-    sync_decoded.close();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-
-    let dropped = client
-        .call_raw_async(
-            server.endpoint(),
-            "raw-blob/0#1",
-            "fresh",
-            "caller",
-            "raw-blob-2",
-            no_args,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(server.stats().unacked_blob_refs, 1);
-    drop(dropped);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.stats().unacked_blob_refs != 0 {
-        assert!(Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
-    server.close();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_success_errors_hold_partial_blob_payload_until_error_drop() {
-    for (index, status) in [
-        tinyray::RpcStatus::RemoteError,
-        tinyray::RpcStatus::MethodNotFound,
-        tinyray::RpcStatus::Fenced,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap().to_string();
-        let server = tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.unwrap();
-            let frame = read_frame(&mut connection, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES)
-                .await
-                .unwrap()
-                .unwrap();
-            let request: RpcRequest = decode_message(&frame).unwrap();
-            let blob = BlobRef::from_bytes(b"partial-result").unwrap();
-            let mut reply = RpcReply::error(
-                request.request_id.clone(),
-                status,
-                "Expected",
-                "expected failure",
-            );
-            reply.batch_index = Some(1);
-            reply.completed = Some(1);
-            reply.blob_refs = true;
-            reply.payload = rmp_serde::to_vec_named(&vec![blob.clone()]).unwrap();
-            let frame = encode_message(&reply, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES).unwrap();
-            write_frame_bytes(
-                &mut connection,
-                &frame,
-                tinyray_proto::rpc::MAX_RPC_FRAME_BYTES,
-            )
-            .await
-            .unwrap();
-            let ack = read_frame(&mut connection, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES)
-                .await
-                .unwrap()
-                .unwrap();
-            let ack: RpcRequest = decode_message(&ack).unwrap();
-            assert_eq!(ack.operation, tinyray::RpcOperation::BlobAck);
-            assert_eq!(ack.request_id, request.request_id);
-        });
-
-        let client = Client::from_current().unwrap();
-        let reply = client
-            .request_async(
-                RpcRequest::batch(
-                    format!("partial-{index}"),
-                    "caller",
-                    "service/0#1",
-                    2,
-                    vec![0x80],
-                ),
-                endpoint,
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-        let error = reply.decode::<Vec<BlobRef>>().unwrap_err();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!server.is_finished());
-        let failure = match &error {
-            CallError::Remote(failure)
-            | CallError::MethodNotFound(failure)
-            | CallError::Fenced(failure) => failure,
-            other => panic!("unexpected error: {other}"),
-        };
-        let mut completed: Vec<BlobRef> = failure.decode_payload().unwrap();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].as_slice().unwrap(), b"partial-result");
-        completed[0].close();
-        drop(error);
-        server.await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_service_shutdown_cancels_handlers_and_client_reconnects_after_restart() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut router = Router::new();
@@ -1677,7 +1089,7 @@ fn concurrent_member_leaves_wait_for_handler_cleanup() {
             })
             .unwrap();
         let member = Arc::new(
-            MemberBuilder::new(&registry, "concurrent-leave")
+            MemberBuilder::new(&registry, "concurrent-leave", 0)
                 .router(router)
                 .join(budget)
                 .unwrap(),

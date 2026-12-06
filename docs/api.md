@@ -25,13 +25,10 @@
 ```python
 tinyray.join(
     pool: str,
-    policy: str = "churn",
     *,
     slot: int | None = None,
-    size: int | None = None,
     url: str | None = None,
     serves: Any = None,
-    exclusive: bool = False,
     max_concurrency: int | None = None,
     timeout: float = FIRST_BEAT_S,
     registry_url: str | None = None,
@@ -39,38 +36,34 @@ tinyray.join(
 ) -> Member
 ```
 
-阻塞到第一拍落地。联系不上抛 `Unreachable`，座位被更晚的任期占着抛 `SeatTaken`，
-池子形状对不上抛 `PolicyError`。**一个进程只能加入一个 pool。**
+阻塞到第一拍落地。联系不上抛 `Unreachable`，座位被占用或任期太旧抛 `SeatTaken`，
+未提供座位号或座位号越界抛 `PolicyError`。**一个进程只能加入一个 pool。**
 
 加入失败会先关闭已创建的心跳和方法服务器，再抛出错误；同一进程可重试，不会留下
 未注册但仍能接收调用的服务。另一个线程正在加入或离开时，`join()` 会抛
 `RuntimeError`，不会再启动一个成员。`timeout` 以秒计，必须是非负有限数。
 
-### policy
+### 选择座位
 
-| policy | 有座位号 | 用在哪 |
-|---|---|---|
-| `churn` | 否 | 可互换的一群，随时进出 |
-| `serving` | 否 | 可互换，但对外提供服务 |
-| `stateful` | **是** | 分片持有者，座位不可互换 |
-| `collective` | **是** | 要一起点名的一组（默认 `epoch()` 需要池声明 `size`） |
+每个成员都需要一个非负整数座位号。显式传 `slot=`，或由 Python 依次读
+`TINYRAY_SLOT`、`RANK`、`SLURM_PROCID`、`OMPI_COMM_WORLD_RANK` 中第一个已设置的变量；
+都没有就抛 `PolicyError`。同池并发运行的 worker 各用不同的 slot。编号可以不连续：
+2 和 9 是两个合法座位，并不表示池里有十个人。谁都行时用 `pick()`，找指定座位用 `slot(k)`。
+TinyRay 不从启动器读取进程数。要等指定数量的就绪成员，由调用方传 `pool.all(wait=True, min=n)`。
 
-有座位的策略下 `slot=` 必填，或者从 `TINYRAY_SLOT` / `RANK` / `SLURM_PROCID` /
-`OMPI_COMM_WORLD_RANK` 里读；`size=` 同理，来自 `TINYRAY_SIZE` / `WORLD_SIZE` 等。
-已有成员的池声明了 `size` 后，后来者可以省略它，但座位号仍须小于该值。
-池子空了，下一个作业可以重新声明大小。
+租约有效期间，只有原任期能给这个 `(pool, slot)` 续租。即使持有者还没 ready，
+任期更新的进程来报到也会收到 `SeatTaken`。注册中心收到原任期的告别，或 TTL
+已经到期后，较新的任期就能接手，不必等下一次清扫。
 
-无席位、未声明 `size` 的池连续一个租约没有成员也没有订阅者后，注册中心可以回收
-池名及其方法列表。同名池以后可以重新建立。已声明的大小和席位任期水位不按此规则回收；
-后者用于拒绝迟到的旧成员。
+只要有成员登记过，即使池已空，注册中心仍按座位保留任期水位，用于拒绝迟到的旧成员。
+只有被观察、从未有成员登记的名字，才可以在订阅过期后回收。
 
 ### 其余参数
 
 - **`serves=`** —— 交一个对象，它的公开方法（不以 `_` 开头）成为接口，
-  类型标注即校验表。地址自动登记。服务发现公布的是整个池的方法列表，
+  类型标注即校验表，可以省略。已写的参数或返回类型注解如果无法解析，`join()` 会在登记服务前
+  抛出 `TypeError`，指出出错的方法。地址自动登记。服务发现公布的是整个池的方法列表，
   不是每个成员各自的列表（见 [`Handle`](#handle)）。
-- **`exclusive=True`** —— 座位有人就拒绝，抛 `SeatTaken`。选主要的是这个；
-  默认相反，因为重启的 rank 必须能在旧租约还没过期时拿回座位。
 - **`max_concurrency=`** —— 同时执行的调用数上限。超了返回 `NotDelivered`
   给调用方，不排队。默认无限制。
 - **`coalesce_ms=`** —— 持续变化时成员通信的合并等待预算，单位毫秒，默认仍为 50。
@@ -106,8 +99,8 @@ tinyray.join(
 | `identity` | `"pool/座位#任期"`，和别人手里 Handle 上的那串一致 |
 | `pool` / `slot` / `incarnation` | 分解开的同一件事 |
 | `state` | 当前发布出去的 state（副本） |
-| `is_ready` | 此刻对外宣称的就绪状态 |
-| `accepted` | `False` 表示座位已被更晚的任期拿走 |
+| `ready` | 本地只读布尔值。`publish(ready=...)` 后立即可读，不代表注册中心已确认 |
+| `accepted` | `False` 表示注册中心已拒绝本任期 |
 | `silence_ms` | 距离上一次成功心跳多久。它涨的时候一切照常，只是失效检测变慢 |
 | `last_error` | 最近一次心跳失败的原因，恢复后仍保留 |
 | `stats()` | 计数器，见下 |
@@ -143,40 +136,26 @@ tinyray.join(
 ### 发布状态
 
 ```python
-# 同时声明就绪 —— 属于决定"这个成员能不能用"的那部分代码
-me.ready(**state) -> Member          # 合并进已有 state，并标记 ready
-me.set_ready(state: dict) -> Member  # 整体替换，并标记 ready
-me.unready() -> Member               # 保留 state，但标记为不可用
-
-# 只发布状态，不碰就绪 —— 属于其余所有代码
-me.update(**state) -> Member         # 合并
-me.replace(state: dict) -> Member    # 整体替换
-
+me.publish(state=None, *, replace=False, ready=None) -> Member
 me.flush(timeout=10.0) -> Member     # 阻塞到注册中心确实收下
 ```
 
-`ready()` 和 `update()` 都是**合并**，发出去的 key 拿不回来 —— 要清掉用
-`set_ready()` 或 `replace()`。
+默认按顶层键合并，不深度合并嵌套字典。`replace=True` 整体替换，没传的键会被删除；
+`publish(replace=True)` 清空状态。省略 `ready` 或传 `None` 保留就绪状态。
 
-!!! warning "上报进度请用 `update()`，不要用 `ready()`"
-    `ready()` 一次断言两件事：这是我的状态，而且我可用。对于决定就绪的那部分
-    代码这正合适；对别的代码就是越权。
-
-    只报进度却调用 `ready(step=n)`，会把另一处刚下的暂停静默掀掉 ——
-    `unready()` 之后一句 `ready(step=1)`，对端看到的 ready 就从 `False` 变回
-    `True`，而调用者根本没打算表达这个意思。
-
-    分开之后，"每个 Member 只有一个 readiness owner" 不再是一条要靠自觉遵守的
-    约定：其余代码调用 `update()`，结构上就碰不到就绪位。
+```python
+me.publish({"step": 5})                         # 只报进度，不会取消暂停
+me.publish(ready=False)                         # 暂停，保留状态和座位
+me.publish({"model": "v2"}, replace=True, ready=True)  # 换状态并就绪，一次生效
+```
 
 同值发布不花任何代价：state 和就绪位**都**没变时，既不会敲醒心跳，也不会抬高
 池子版本。比的是解析后的值，不是字节 —— `{"b": 2, "a": 1}` 和 `{"a": 1, "b": 2}`
 是同一件事，按字节比反而会当成两次改动白跑一趟。就绪位算在里面，所以
-`unready()` 之后用同一份 state 再 `ready()` 一定会发出去。
+暂停后用同一份 state 再声明 `ready=True` 也会发出去。
 
 !!! note "并发发布的顺序保证来自锁，不是 GIL"
-    所有发布路径（`ready` / `set_ready` / `unready` / `update` / `replace`）都在
-    同一把 `Member` 锁下完成"读旧值—合并—写入"，写入本身又在 Rust 侧的一把锁下
+    `publish()` 在同一把 `Member` 锁下完成"读旧值—合并—写入"，写入本身又在 Rust 侧的一把锁下
     完成。所以两个线程的发布是串行的，先拿到锁的那个先生效。
 
     GIL 保证不了这件事：它只让单条字节码不并行，管不到网络发送和完成的顺序。
@@ -187,9 +166,7 @@ me.flush(timeout=10.0) -> Member     # 阻塞到注册中心确实收下
     那是数据面的事。
 
 `flush()` 等待的是最新本地发布的确认，而不只是又一拍。联系不上会抛 `TimeoutError`，
-座位被抢会抛 `SeatTaken`。防止确认后的回滚需要
-`me.registry.supports("publication_ordering")`；注册中心能用当前传输协议应答、
-但不支持发布排序时，客户端会发出 `OldRegistryWarning`。
+座位被抢会抛 `SeatTaken`。v5 注册中心执行发布排序，晚到的请求不能回滚已确认的状态。
 
 !!! note "state 是硬上限"
     按注册中心的紧凑 UTF-8 JSON 编码计，最多 16 KiB（`tinyray.MAX_STATE` 字节），
@@ -206,11 +183,13 @@ me.wait_fenced(timeout: float | None = None) -> bool
 await me.await_fenced(timeout=None) -> bool
 ```
 
-阻塞到有更晚的任期拿走这个座位，返回 `True`；超时返回 `False`。事件驱动，不轮询。
+阻塞到本进程得知自己已不再持有座位，返回 `True`；超时返回 `False`。事件驱动，不轮询。
 本地 `leave()` 不是被顶替：它会唤醒等待者，同步和异步等待都会抛 `RuntimeError`。
+一旦确认失去座位，发布状态、`flush()` 或重新查询名单（包括 `pool.snapshot()`）都会抛
+`SeatTaken`。之前取得的快照仍可作为历史记录读取。SDK 不会终止进程；应用负责清理并退出。
 
-**需要联系得上注册中心。** 网络分区时它会一直等 —— 联系不上就无从得知自己被
-换了。所以它防的是"被替换"，不是"脑裂"。
+**需要联系得上注册中心。** TTL 到期只说明没有收到续租，不代表进程已死。
+分区期间，旧进程无从得知自己是否已被替换；不设超时的等待可能永远不会返回。
 
 ### 离开
 
@@ -219,8 +198,10 @@ me.leave() -> None
 with tinyray.join(...) as me: ...   # 等价
 ```
 
-正常退出会自动调用。座位立刻空出来，不必等租约。
-`leave()` 会等待在途 RPC 处理函数结束。从该成员自己的处理函数（包括异步方法）调用它，
+正常退出会自动调用。告别是尽力通知：注册中心收到后立刻释放座位，没收到则等租约到期。
+`leave()` 的返回值不是释放确认。发起退出的调用会等待在途 RPC 处理函数结束；
+并发的重复调用可能先返回，需要等待清理完成时应等待发起退出的那个调用。
+从该成员自己的处理函数（包括异步方法）调用它，
 会立即抛出 `RuntimeError`，成员状态不变。请通知外部所有者执行退出，然后从处理函数返回，
 不要在回调内等待退出完成。
 如果外部所有者也运行在服务的 asyncio 事件循环上，请用
@@ -233,10 +214,10 @@ with tinyray.join(...) as me: ...   # 等价
 
 ```python
 pool = tinyray.pool("engine")
-apool = tinyray.apool("engine")     # 同样的查询，方法返回 awaitable
+apool = tinyray.apool("engine")     # 返回异步句柄，并提供异步等待
 ```
 
-**所有查询读本地缓存，不走网络** —— 没有超时，也不给注册中心加压。缓存落后真相
+**查询读本地缓存**，不会每次都向注册中心发请求。缓存落后真相
 约一个 RTT（默认配置实测 21 毫秒），因为注册中心是在变化发生时把答复送回来的，
 而不是等你下一拍来问。第一次查某个 pool 会等第一次答复到达（构造 `Pool` 就是订阅，
 所以在启动时把要用的 pool 都建出来，这一次等待就没了）。
@@ -244,12 +225,28 @@ apool = tinyray.apool("engine")     # 同样的查询，方法返回 awaitable
 ### 查询
 
 ```python
-pool.all(**filt) -> list[Handle]              # 只给 ready 的
+pool.all(wait=False, min=None, timeout=60, **filt) -> list[Handle]
 pool.pick(**filt) -> Handle                   # ready 的里面随机一个，没有则 NotFound
 pool.slot(k, require_ready=False) -> Handle   # 按座位号，空座 NotFound
 pool.wait(count=1, timeout=30.0, **filt) -> list[Handle]
 len(pool)                                      # ready 的人数
 ```
+
+`slot(k, require_ready=True)` 只匹配当前 ready 的成员；空座或成员未就绪都会抛
+`NotFound`，不会等它变为 ready。
+
+`all()` 返回普通 Python 列表，包含所有符合过滤条件的 ready 成员，默认不等人数。
+`wait=True` 时等到**至少** `min` 个匹配者才返回全部匹配者，超时抛 `TimeoutError`。
+`wait=True` 时必须显式传 `min`，否则立即抛 `TypeError`。不等待时不能指定人数。
+例如 `pool.all(wait=True, min=2, shard=3)`
+等的是两个 ready 且上报 `shard=3` 的成员，不是池子里任意两个成员。
+`wait`、`min` 和 `timeout` 是 `all()` 的保留参数，不是 state 过滤条件；若要
+筛选同名的 state 字段，可在结果上检查 `h.state`。
+
+这只检查本地缓存里的人数，不检查座位是否连续、缓存是否新鲜或其他 rank 是否看到
+同一份名单。列表不会自行更新，也不报告有效性。用同一过滤条件再次调用 `all()`，
+比较两份列表就能发现所见身份的变化（Handle 相等性包括任期号）。建通信组前，
+应用仍需通过独立的 rendezvous 核对各 rank 看到的完整身份列表。
 
 `**filt` 按 state 的键值**相等**匹配。数字按值比（`shard=6/2` 找得到发布
 `shard=3` 的人），布尔严格（`free=1` 不匹配 `free=True`）。
@@ -263,7 +260,7 @@ len(pool)                                      # ready 的人数
 不存 Handle，也不复制 state。
 
 `slot()` 使用原生座位索引，`pick()` 在序列化之前选出一个匹配者，不再为了返回
-一个句柄构造整份 Python 名单。`all()`、`snapshot()`、`epoch()` 和内置等待则直接
+一个句柄构造整份 Python 名单。`all()`、`snapshot()` 和内置等待则直接
 拿 Rust 的不可变名单视图，不再把整份 roster 编成 MessagePack、交给 Python 解码。
 每个 pool 最多缓存 all/ready 两份视图，里面只有 `Arc<Member>` 和索引，不复制
 可能很大的 state。整份名单第一次读取 state 时，Rust 只编码一份有界
@@ -279,12 +276,12 @@ Handle；小于 1 MiB 的编码结果随不可变名单视图缓存，成员变�
 
 ```python
 pool.snapshot(include_unready=True) -> Snapshot
-pool.changes(since=None, timeout=None) -> Watch        # 迭代产出 Snapshot
-apool.achanges(since=None, timeout=None) -> AsyncWatch # 异步迭代
+pool.watch(since=None, timeout=None, fields=None) -> Watch        # 迭代产出 Snapshot
+apool.awatch(since=None, timeout=None, fields=None) -> AsyncWatch # 异步迭代
 ```
 
-`changes()` 阻塞在事件上，**不轮询**。池子不动就不返回。
-超时限制整个流的生命周期，即使变化持续到来也会按时结束。
+创建 watch 不等网络。省略 `since` 时，以缓存中的名单为基线；若没有缓存，迭代时观察到的首份名单只作基线，不产出快照。之后只在发生变化时产出，**不轮询**。
+超时从创建 watch 时开始，包括等待首份名单的时间；到期后迭代正常结束。
 在同一客户端上观察同一池子时，可以用 `since=snapshot.revision` 接着读，注册表重启后也可以。
 这个游标属于本地观察者，不是注册表的版本号，不能传给另一个观察者或池子。
 
@@ -303,10 +300,11 @@ apool.achanges(since=None, timeout=None) -> AsyncWatch # 异步迭代
 ### 只盯几个字段
 
 ```python
-pool.changes(fields=["role", "ready"])
-apool.achanges(fields=["role", "ready"])
+pool.watch(fields=["role", "ready"])
+apool.awatch(fields=["role", "ready"])
 ```
 
+单个字段可以写成 `fields="step"`，等价于 `fields=["step"]`。
 给了 `fields` 之后，只有这些字段（或成员进出、座位换人）真的动了才产出快照。
 `ready` 和 `url` 是成员自己的一部分，也能点名；其余名字在 state 里找。
 
@@ -316,18 +314,18 @@ apool.achanges(fields=["role", "ready"])
 名单的物化成本。
 
 **身份永远算数。** 座位换人即使新任期发布的字段和前任一模一样，也会产出 ——
-否则你会继续对着一个已经死掉的 incarnation 说话。
+否则你会继续对着一个已经失去座位的 incarnation 说话。
 
 ### `Watch` / `AsyncWatch`
 
-`changes()` 和 `achanges()` 返回的对象，可迭代、可关闭、也是上下文管理器：
+`watch()` 和 `awatch()` 返回的对象，可迭代、可关闭、也是上下文管理器：
 
 ```python
-with pool.changes() as w:          # 离开 with 即关闭
+with pool.watch() as w:          # 离开 with 即关闭
     for snap in w:
         ...
 
-w = pool.changes()
+w = pool.watch()
 w.close()                          # 也可以从另一个线程/任务关掉
 ```
 
@@ -339,7 +337,7 @@ w.close()                          # 也可以从另一个线程/任务关掉
 让进程再也退不出去。
 
 !!! note "异步侧不占用线程"
-    `achanges()` 等在一个 cache/lifecycle 变化才会写入的管道上，由事件循环
+    `awatch()` 等在一个 cache/lifecycle 变化才会写入的管道上，由事件循环
     select，**不借用 executor 线程**。空 heartbeat ack 不写管道，所以安静池不会
     按心跳频率反复唤醒。取消是即时的，取消多少个都不会影响别处。
 
@@ -360,7 +358,10 @@ await apool.auntil(predicate, since=None, timeout=None, describe="")
 ```
 
 阻塞到 `predicate(snapshot)` 为真，返回那个快照；超时抛 `TimeoutError`，
-`describe` 是错误里说"在等什么"的那句话。
+`describe` 是错误里说"在等什么"的那句话。首份名单也要在同一超时内收到；
+还没有名单时不会调用 `predicate`，已确认的空名单则会。
+观察者自己调用 `leave()` 中断等待时，抛 `RuntimeError`，不是超时。
+不需要先关闭 `until()` 的内部 watch；直接迭代 `watch()` 时，退出仍会正常结束迭代。
 
 **每个手写的等待循环都要做对同样四件事**，所以只写一遍：先看已经成立没有、把
 revision 无缝交接过去、被 `close()` 时停下、`Fenced` 放出去而不是当成"条件还没
@@ -368,8 +369,8 @@ revision 无缝交接过去、被 `close()` 时停下、`Fenced` 放出去而不
 一个立刻成立的条件白等满整个超时。
 
 任意 Python predicate 仍走这条通用路径；predicate 不能搬进 Rust。下面几个内置
-条件不再是它的 Python 特例：`wait()`、`wait_departure()`、
-`wait_replacement()` 和 `epoch()` 把计数、身份、指纹与超时交给 Rust，在同一把
+条件不再是它的 Python 特例：`all(wait=True, min=n)` 和 `wait()`
+把计数与超时交给 Rust，在同一把
 revision/condvar 上无缝检查并等待。异步版本复用事件循环管道，不借 executor
 线程，也没有 sleep/poll 循环。
 
@@ -385,7 +386,8 @@ await apool.await_ready(count=1, timeout=30.0, **filt) -> list[Handle]
 
 `Pool.wait()` 的事件循环版。
 
-!!! warning "不要在事件循环上调用继承来的 `wait()`"
+!!! warning "不要在事件循环上阻塞等待人数"
+    `all(wait=True, min=n)` 也会阻塞；在 loop 上用 `await_ready(count=...)`。
     `AsyncPool` 继承了同步的 `wait()`，它在 loop 上不是"不够优雅"，是**停掉整个
     loop**：实测一秒的 `apool.wait()` 只放过 5 次 10ms 的 tick，本该有一百次。
 
@@ -395,48 +397,16 @@ await apool.await_ready(count=1, timeout=30.0, **filt) -> list[Handle]
 ### 等指定任期离场
 
 ```python
-pool.wait_departure(identity, timeout=None) -> bool
-await apool.await_departure(identity, timeout=None) -> bool
+pool.until(lambda s: s.get(identity) is None, timeout=15)
+await apool.auntil(lambda s: s.get(identity) is None, timeout=15)
 ```
 
-阻塞到这个**任期**不在池子里了，返回 `True`；超时返回 `False`。离开、租约过期、
-座位换人都算。
+等到名单中不再有这个**任期**，返回该快照；超时抛 `TimeoutError`。离开、租约过期、
+座位换人都算；仅变为未就绪不算。
 
-和 `wait_replacement()` 是两个问题：后者只在有人接任时才回答，前任只是走了、没人
-接手的话，它会等满超时返回 `None`。要接手工作的一方通常只需要知道前任不在了。
-
-### 等待座位换人
-
-```python
-pool.wait_replacement(slot=None, identity=None, timeout=None) -> Handle | None
-await apool.await_replacement(slot=None, identity=None, timeout=None)
-```
-
-阻塞到这个座位由**另一个任期**接管，返回接任者的 `Handle`；超时返回 `None`。
-`slot=` 和 `identity=` 二选一。传身份时，用本池前任的完整 `identity`；
-传入其他池的身份会抛 `ValueError`。
-
-`Member.wait_fenced()` 是同一个问题的自视角，给必须放手的那个进程用；这个是
-旁观视角，给正在跟它说话的人用。座位空着、座位换人、成员只是不再 ready 是三件
-不同的事，只有 incarnation 分得清。
-
-### 点名
-
-```python
-pool.epoch(min=None, timeout=60.0) -> Epoch
-```
-
-等到人齐（默认按池子的 `size`，或 `min=`）然后冻住。**只有当指纹恰好是它自己
-那份名单算出来的时候，这一轮才会被交出去** —— 所以各 rank 指纹相同就意味着名单
-相同。`epoch()` 不替各 rank 比对指纹，建组前要由自己的 rendezvous 完成核对。
-距上次联系超过注册中心租约才拒绝开启新轮并抛 `Stale`；失联本身不会让旧轮次失效。
-
-`collective` 的成员 ID 必须等于其 slot。默认 `epoch()` 必须看到从 0 到
-`size-1` 的每个 rank 各一人；显式 `min=` 允许部分席位，不要求连续，但也不允许
-缺失 slot、重复 rank 或 rank 越界。
-
-确认自己被顶替后，已有 `Epoch.valid` 变为 `False`，再调用 `epoch()` 抛 `Fenced`。
-仅仅失联不会中断已经运行的一轮。
+前任离开不代表有人接手。要等某个座位的接任者，可用 `until()`（异步用
+`auntil()`），在快照上判断该座位有人且身份与前任不同。如果还要求接任者已
+ready，也在同一个判断里检查。
 
 ---
 
@@ -446,7 +416,7 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 
 | 成员 | 说明 |
 |---|---|
-| `revision` | 同一观察者所见的同一池子的游标，注册表重启后仍单调递增。传回该池的 `changes(since=)` 可以接着往下看 |
+| `revision` | 同一观察者所见的同一池子的游标，注册表重启后仍单调递增。传回该池的 `watch(since=)` 可以接着往下看 |
 | `members` | 全部占位者 |
 | `ready()` | 其中 ready 的那些 |
 | `slot(k)` | 座位 k 的占用者，空座返回 `None` |
@@ -476,7 +446,7 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
     `assign` 也可能返回 `True`；只有新成员实现的方法则可能查不到。
 
     滚动升级时，应让提供服务的新旧成员兼容已公布的接口。如果只需区分同一方法
-    背后的能力，可以用 `me.ready(api_version=2)` 在成员状态中公布版本，
+    背后的能力，可以用 `me.publish({"api_version": 2}, ready=True)` 在成员状态中公布版本，
     再用 `pool.pick(api_version=2)` 筛选。这不会给句柄增加方法名；
     接口不兼容时，请使用按版本分开的池。
 
@@ -486,7 +456,7 @@ pool.epoch(min=None, timeout=60.0) -> Epoch
 | `label` | 给人看的短形式 |
 | `pool` / `id` / `slot` / `incarnation` / `url` / `state` / `ready` | 记录本身 |
 
-从 Pool/Snapshot/Epoch 返回的 Handle 内部持有 `Arc<Member>` 的原生引用。构造几千个
+从 Pool/Snapshot 返回的 Handle 内部持有 `Arc<Member>` 的原生引用。构造几千个
 Handle 时不会复制 state；`pool`、身份、座位、任期、URL、ready、identity、label
 和方法代理都直接读原生引用。第一次访问 `state` 才解码发布的值。Python 成员发布
 对象；Rust 成员发布的 `false`、`0`、空数组、`null` 等也保留原类型。
@@ -525,8 +495,7 @@ status 是 `success`、`method_not_found`、`fenced`、`caller_fault`、
 写出给所有剩余调用分类。完整写出后超时或取消只移除自己的 waiter；已知 request ID
 的迟到回复会被丢弃，不会毒掉别的调用。没有 HTTP/JSON listener 或兼容 fallback。
 方法 frame 的硬上限是 32 MiB，长度前缀会在分配 body 之前检查；连接数、在途
-frame 数及大小 frame 的字节数同时受 process-global 和 per-server 准入预算限制，
-小于等于 1 MiB 的控制消息使用独立预算，不会被少数最大 frame 挤掉。
+frame 数仍有进程和服务级别的上限。请求和响应都不按并发 frame 的累计字节数限流。
 `max_concurrency` 仍在进入 Python 方法前逐请求限流；batch 只占一个槽，内部仍串行。
 
 客户端池里的连接最多空闲复用 10 秒。服务端只在没有活跃调用时按 15 秒 idle
@@ -579,7 +548,7 @@ MessagePack array 不保留普通输入原本是 list、tuple 还是 set。`.ret
 NaN/Infinity 仍是 float。超出 MessagePack 64-bit 有符号/无符号范围的 Python int
 使用保留 ext code 121；122、123、125、126 保留大整数 map/set 与复合
 tuple/frozenset key。这些 code 不携带 Python 类名；应用不要直接使用这些 code 的
-`msgspec.msgpack.Ext`。
+`msgspec.msgpack.Ext`。未知的扩展码保留为不透明的 `msgspec.msgpack.Ext` 值。
 
 ```python
 class AgentJob(NamedTuple):
@@ -608,42 +577,24 @@ h.pull_job.returns(AgentJob).timeout(5)()
 
 ---
 
-## `Epoch`
-
-冻住的一轮。
-
-| 成员 | 说明 |
-|---|---|
-| `members` | 名单，冻结那一刻的 |
-| `roster` | 指纹。各 rank 相同即名单相同 |
-| `valid` | 占用者一变就是 `False` |
-| `slot(k)` | 这一轮里的第 k 号 |
-
-和 `Snapshot` 一样，`members` 是懒物化并缓存的不可变 tuple；`len()`、`slot()`、
-`valid` 和 repr 直接读原生冻结视图。
-
-`valid` 在训练循环里查是没用的：卡住的 rank 根本到不了那一行。用后台线程 ——
-NCCL 阻塞时会放开 GIL。
-
----
-
 ## `RegistryInfo`
 
-注册中心是**另一个进程**，可以和 Python 包分开升级。`tinyray.__version__` 说的是
-本地这一侧，对面能做什么得单独问：
+注册中心是**另一个进程**。`tinyray.__version__` 说的是本地包；`me.registry`
+描述的是接受本成员登记的注册中心：
 
 ```python
 me.registry            # -> RegistryInfo
-me.registry.protocol   # 只增不减的整数；老到不报的读作 0
+me.registry.protocol   # 成功登记时至少为 5
 me.registry.version    # 对面的版本号，用来写进日志
 me.registry.supports("long_poll") -> bool
 me.registry.supports("publication_ordering") -> bool
 me.registry.supports("native_registry") -> bool
+me.registry.supports("paged_rosters") -> bool
+me.registry.supports("slotted_membership") -> bool
 ```
 
-`RegistryInfo.FEATURES` 是功能名到所需 protocol 的对照表，放在依赖它的这一侧，
-所以老客户端不需要认识将来的功能。功能名写错会抛 `ValueError` 而不是返回
-`False` —— 后者会让一个笔误安静地走进降级分支。
+`RegistryInfo.FEATURES` 记录每项功能首次出现的协议版本；功能名写错会抛
+`ValueError`。保留这张历史表不表示可以降级注册。
 
 不加入也能看：部署探针连到 `host:port`，发一帧 `health` 操作。每帧都是
 `u32` 大端长度加一张 MessagePack map：
@@ -651,7 +602,7 @@ me.registry.supports("native_registry") -> bool
 ```text
 request  = {request_id: 7, operation: "health", payload: nil}
 response = {request_id: 7, operation: "health_ack",
-            payload: {status: "ok", version: "0.19.0", protocol: 4}}
+            payload: {status: "ok", version: "<软件包版本>", protocol: 5}}
 ```
 
 这不是 HTTP 端点，也没有 curl 兼容层。
@@ -663,21 +614,11 @@ response = {request_id: 7, operation: "health_ack",
 | 2 | 认 `publication`：旧请求不能覆盖新的 state、就绪位和 URL |
 | 3 | 注册中心改用原生长度前缀 MessagePack 传输 |
 | 4 | 支持 `paged_rosters`：完整名单可以跨心跳分页同步 |
+| 5 | `slotted_membership`：每次登记都有座位；心跳操作为 `beat_v5` |
 
-0.18 对两条传输都是硬切换：注册中心和方法 RPC 都不再监听 HTTP/JSON，客户端
-也不会回退到旧 wire。
-
-!!! warning "先区分传输不兼容，再看功能是否齐全"
-    0.18 客户端无法加入只支持 HTTP 的注册中心（例如 0.6.1）。注册中心与客户端
-    要配套升级；关闭警告不会让两种传输协议互通。
-
-    只有原生注册中心成功应答后，`join()` 才能针对缺失的能力发出 `OldRegistryWarning`。
-    缺少长轮询，发现变化要等下一拍；缺少发布排序，迟到的旧更新可能覆盖新状态。
-    若接受这些限制，可以关闭这条能力警告：
-
-    ```python
-    warnings.filterwarnings("ignore", category=tinyray.OldRegistryWarning)
-    ```
+!!! warning "注册中心和客户端要一起升级"
+    v5 注册中心拒绝旧 `beat` 操作，即使它带了 slot。v5 客户端也拒绝
+    `protocol < 5` 的 `beat_ack`，不会降级运行。`health` 与 `debug_pools` 探针不变。
 
 ---
 
@@ -689,14 +630,13 @@ response = {request_id: 7, operation: "health_ack",
 def pull_job(self, ctx: tinyray.CallContext) -> dict:
     ctx.identity      # "worker/3#1874..."
     ctx.pool          # "worker"
-    ctx.slot          # 3，无座位则 None
+    ctx.slot          # 此登记成员的座位：3
     ctx.incarnation   # 任期号
     ctx.request_id    # 调用方给这一次尝试起的名字
 ```
 
-`ctx.pool` 保留完整池名（如 `jobs/blue`）。RPC 信封用可选的 `caller_seated`
-区分座位与成员 ID，不改身份字符串和请求 ID。旧发送端或只传字符串的调用方
-没有这个标记，两种数字无法区分，Python 为兼容仍解释为座位。旧接收端会忽略标记。
+`ctx.pool` 保留完整池名（如 `jobs/blue`）。登记成员的身份是 `pool/slot#incarnation`；
+请求 ID 标识一次调用，不是成员 ID。
 
 Context 可以是普通参数、位置专用参数或关键字专用参数。其余参数保留 Python 的
 绑定规则，包括 `*args`、`**kwargs`、默认值和重复参数检查。
@@ -764,10 +704,11 @@ results = await tinyray.abatch(handle, calls)
 
 公开 workspace crate `tinyray` 不依赖 Python/PyO3，主要类型：
 
-- `MemberBuilder` / `Member`：join、发布 state/readiness、watch、flush、leave。
-- `DiscoveryPool` / `Snapshot` / `MemberRef` / `Epoch`：直接读取 Arc-backed roster，
-  提供 filter/count/pick/slot/get、冻结视图、有效性检查，以及同步/异步
-  count/departure/replacement wait，不复制成员 state。
+- `MemberBuilder::new(registry, pool, slot)` / `Member`：join、发布 state/readiness、watch、flush、leave。
+- `DiscoveryPool` / `Snapshot` / `MemberRef`：直接读取 Arc-backed roster，不复制成员
+  state，支持按人数等待。`all(wait: bool, minimum: Option<usize>, timeout: Duration,
+  filter: &T) -> Result<Vec<MemberRef>, MemberError>` 返回全部 ready 匹配者；
+  等待时必须传 `Some(n)`，不等待时传 `None`。
 - `Service` / `Router`：发布具名方法并分派 opaque MessagePack payload。
 - `CallContext`：caller identity、request ID、fencing target，以及连接/服务关闭时
   触发的 cancellation token。
@@ -775,8 +716,8 @@ results = await tinyray.abatch(handle, calls)
   完全由调用方控制。
 - `RpcRuntime`：让多个 `Client` / `Server` 共用一套 Tokio worker；高层
   `MemberBuilder` 默认把 client/server 放在同一个 4-worker runtime。
-- `ReceivedRawReply` / `ReceivedRpcReply`：持有 response 的 BlobRef ACK guard；
-  用 `decode<T>()` 完成映射，或在不再需要 raw bytes 时 drop。
+- `ReceivedRawReply`：用 `as_bytes()` 读取原始 payload，或用 `decode<T>()`
+  反序列化。低层请求返回 `ReceivedRpcReply`。
 - `Server` / `ServerConfig`：独立 listener 生命周期、准入上限、计数和显式关闭。
 
 `Router::raw` 不反序列化应用 payload；`typed` 显式解整个 payload，
@@ -787,56 +728,6 @@ results = await tinyray.abatch(handle, calls)
 通用 listener 与 Python 共用。Rust `Service` future 直接在 Tokio 上运行，不拿 GIL，
 也不进 `spawn_blocking`；Python `serves=` 在同一 listener 上安装
 `PythonService` adapter，只有 adapter 会进 `spawn_blocking` 并获取 GIL。
-
-## BlobRef
-
-```python
-with tinyray.blob(data) as blob:
-    result = handle.consume(blob)
-    view = blob.view()       # 只读 memoryview，不复制 payload
-    copied = bytes(blob)     # 显式复制
-```
-
-`BlobRef` 是显式的同机传输，不是跨机器 fallback。Linux 创建端只把输入复制一次到
-`memfd`，设置 0600/CLOEXEC，并封住 write/grow/shrink/继续修改 seals，随后只读
-映射。`MAX_BLOB_BYTES` 是 Python 默认的 256 MiB 创建/接收上限；Rust 对应
-`DEFAULT_MAX_BLOB_BYTES`，两端都可以按操作指定更小上限。MessagePack extension
-**124** 只携带有界 descriptor。每个解码消息最多包含
-`MAX_BLOB_REFS_PER_MESSAGE`（64）个 BlobRef 和
-`MAX_BLOB_MAPPED_BYTES_PER_MESSAGE`（512 MiB）不重复映射；相同 descriptor
-在消息内共享同一映射。原生兜底准入还把直接 serde/
-`from_descriptor` 的存活 handle 限为 128、映射限为 64、总映射字节限为
-512 MiB。descriptor 包含协议版本、Linux boot fingerprint、owner pid/fd、payload
-大小、device/inode，以及由 Linux `getrandom` 产生并同时写在 sealed header 里的
-随机 token。
-
-接收端先检查默认 256 MiB 大小上限、boot identity 和数值 pid/fd，然后只按代码
-构造并只读打开 `/proc/<pid>/fd/<fd>`；映射前核对 device、inode、文件总长、全部
-必需 seals、header magic、token 和 size。过期、fd 复用、跨 boot、未封口、超限
-或畸形 descriptor 都在调用方法前抛 `BlobError`。未知 MessagePack extension 仍是
-普通 `msgspec.msgpack.Ext`，不能伪造 BlobRef。
-
-调用参数的 owner 会移入原生 pending 状态；完整写出后即使 timeout/cancel，也要等
-迟到 reply 或连接关闭才释放。服务端 response owner 则一直保留到调用方完成解码并
-回送相关的 BlobRef acknowledgement。每个 reply 最多 64 个不重复 owner、512 MiB；
-未确认 reply 还受 connection（128/512 MiB）、server（512/1 GiB）和 process
-（2,048/2 GiB）总预算限制，重复 owner 只计一次，连接关闭会释放全部占用。raw
-reply guard 存活时，两端不会触发通常的 10/15 秒 idle 回收；未确认 response
-仍有 60 秒 server 硬截止时间。
-
-每次公开序列化都写当前进程 PID 和本地 fd，因此 fork 子进程中仍有效的映射不会发送
-父进程 descriptor。映射成功后，即使发送方 close、正常退出或 SIGKILL，接收方的
-`BlobRef` 仍有效。最后一个 fd/mapping 关闭后匿名对象由内核自动删除。已有
-memoryview 时普通 close 会被拒绝；fork 子进程会在遗忘继承 runtime 前关闭所有原生
-登记 BlobRef 和仅由 pending/abandoned RPC 持有的 owner。
-
-`BlobRef.from_descriptor(...)` 为显式协议集成与测试保留，但不接受路径，也不能绕过
-identity、seal、完整 MessagePack 消费、size、count 或 mapped-byte 准入。Rust
-`BlobRef::from_file` 使用位置读取，不改变调用方文件游标，并拒绝读取期间的截断或
-增长。
-
-非 Linux、没有 `/proc`、权限不符或跨机器时绝不悄悄退回普通 bytes。原有 bytes
-编码与传输完全不变。
 
 ## 异常
 
@@ -849,13 +740,12 @@ TinyrayError
 ├── RemoteError          送到了，对方的方法抛了（.type/.message/.traceback）
 ├── BatchError           某项失败，携带下标、此前结果及原因
 ├── Stale                和注册中心失联，名单不可信
-└── SeatTaken            座位被人占着（exclusive）或被更晚的任期拿走
+└── SeatTaken            其他任期持有租约，或自己的任期太旧
 
 NotFound(LookupError)    没人匹配
 TypeError                执行前参数不匹配，或成功执行后 .returns(T) 转换失败
-PolicyError(ValueError)  策略、座位、size 组合不成立
-OversizeWarning(UserWarning)     超过 1 MB 提示线（只是提示，东西照送）
-OldRegistryWarning(UserWarning)  注册中心比本包旧，某个功能不可用
+PolicyError(ValueError)  座位号缺失或越界
+OversizeWarning(UserWarning)     为兼容已有过滤器而保留；RPC 不再发出此警告
 ```
 
 **只有 `NotDelivered` 可以盲目重试。** `OutcomeUnknown` 意味着对面可能已经做过
@@ -882,7 +772,6 @@ OldRegistryWarning(UserWarning)  注册中心比本包旧，某个功能不可�
 | `TINYRAY_REGISTRY` | 注册中心地址，默认 `127.0.0.1:8760`。只接受**一个**地址；`join(registry_url=)` 可以压过它 |
 | `TINYRAY_ADVERTISE` | 对外**主机名或 IP**，只写这一个东西。多网卡机器上必须指定，否则可能登记错网卡 |
 | `TINYRAY_SLOT` / `RANK` / `SLURM_PROCID` / `OMPI_COMM_WORLD_RANK` | 座位号 |
-| `TINYRAY_SIZE` / `WORLD_SIZE` / `SLURM_NTASKS` / `OMPI_COMM_WORLD_SIZE` | 规模 |
 
 ---
 
@@ -913,7 +802,7 @@ tinyray --listen 127.0.0.1:8760 --ttl-ms 20000
 
 不要求挂起的调用方照旧立刻得到答复。
 
-生产心跳连接持久复用，但严格串行：一条连接同一时刻只有一个 `beat` 在途，收到
+生产心跳连接持久复用，但严格串行：一条连接同一时刻只有一个 `beat_v5` 在途，收到
 完整且 request ID 匹配的 `beat_ack` 之后才能发下一项。发布取消长轮询、timeout、
 EOF、坏帧、错 request ID、注册中心重启或拒绝都会丢弃连接，下一拍再懒连接，所以
 迟到的回复不可能被下一拍读走。静默 35 秒的连接由服务端关闭。`health` /
@@ -924,13 +813,18 @@ EOF、坏帧、错 request ID、注册中心重启或拒绝都会丢弃连接，
 
 新版客户端和 registry 都支持分页时，完整名单可以跨同一条心跳连接分多次传输。
 每次传输固定一个名单版本；客户端收齐所有页才更新该池的可见名单，中途断线会丢弃未完成的快照。
-只升级一端时仍受单帧上限约束。分页限制的是帧大小，不是完整名单的内存占用。
+分页限制的是帧大小，不是完整名单的内存占用。
 
 | operation | reply | 用途 |
 |---|---|---|
 | `health` | `health_ack` | 存活、版本和 protocol 探针 |
 | `debug_pools` | `debug_pools_ack` | 每个池子的 version / roster / 人数 |
-| `beat` | `beat_ack` | 心跳、长轮询和 `leaving=true` 告别 |
+| `beat_v5` | `beat_ack` | 心跳、长轮询和 `leaving=true` 告别 |
 
-未知操作和坏帧返回 `operation="error"` 的结构化错误；座位或池形状拒绝仍是正常
-`beat_ack`，只是 `accepted=false`。
+例如 `{request_id: 8, operation: "beat_v5", payload: {pool: "jobs", slot: 7,
+incarnation: 1}}` 登记一个座位。`Beat` 必填 `slot`，不含 `id` 或 `policy`；
+池增量也不含 `policy`。返回名单里的每条成员记录仍同时含 `id` 和 `slot`，且 `id == slot`。
+
+未知操作和坏帧返回 `operation="error"` 的结构化错误；座位被拒绝时仍返回正常的
+`beat_ack`，只是 `accepted=false`。其他任期的 `beat_v5` 既不能替持有者续租，
+也不能释放它尚未到期的座位。

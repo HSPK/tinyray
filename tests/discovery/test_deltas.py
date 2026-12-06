@@ -16,8 +16,8 @@ def _version(pool_name: str) -> int:
 
 
 def test_idle_heartbeats_do_not_bump_the_version(registry):
-    me = tinyray.join("env", "churn")
-    me.ready(role="driver")
+    me = tinyray.join("env", slot=0)
+    me.publish({"role": "driver"}, ready=True)
     tinyray.pool("env").wait(count=1, timeout=10)
 
     # Let the join-and-ready sequence finish landing. wait() returns on the
@@ -44,18 +44,18 @@ def test_state_changes_bump_the_version_but_not_the_roster(registry):
     Publishing progress must reach other processes, and must not invalidate a
     frozen round: the same event has to count as changed and unchanged.
     """
-    me = tinyray.join("engine", "serving")
-    me.ready(model_version=17)
+    me = tinyray.join("engine", slot=0)
+    me.publish({"model_version": 17}, ready=True)
     tinyray.pool("engine").wait(count=1, timeout=10)
 
-    v0, roster0, _, _ = tinyray.pool("engine")._c.pool_info("engine")
+    v0, roster0, _ = tinyray.pool("engine")._c.pool_info("engine")
 
-    me.ready(model_version=18)
+    me.publish({"model_version": 18}, ready=True)
     deadline = time.monotonic() + 5
     while tinyray.pool("engine")._c.pool_info("engine")[0] == v0 and time.monotonic() < deadline:
         time.sleep(0.02)
 
-    v1, roster1, _, _ = tinyray.pool("engine")._c.pool_info("engine")
+    v1, roster1, _ = tinyray.pool("engine")._c.pool_info("engine")
     assert v1 > v0, "peers must learn about the new model version"
     assert roster1 == roster0, "the same people are still here; a round must not be voided"
     me.leave()
@@ -66,10 +66,10 @@ def test_roster_changes_when_someone_arrives(registry):
     import sys
     import textwrap
 
-    me = tinyray.join("env", "churn")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     tinyray.pool("env").wait(count=1, timeout=10)
-    _, roster0, _, _ = tinyray.pool("env")._c.pool_info("env")
+    _, roster0, _ = tinyray.pool("env")._c.pool_info("env")
 
     peer = subprocess.Popen(
         [
@@ -78,7 +78,7 @@ def test_roster_changes_when_someone_arrives(registry):
             textwrap.dedent(
                 """
                 import sys, tinyray
-                me = tinyray.join("env", "churn"); me.ready()
+                me = tinyray.join("env", slot=1); me.publish(ready=True)
                 print("READY", flush=True); sys.stdin.readline()
                 """
             ),
@@ -90,7 +90,7 @@ def test_roster_changes_when_someone_arrives(registry):
     try:
         assert peer.stdout.readline().strip() == "READY"
         tinyray.pool("env").wait(count=2, timeout=10)
-        _, roster1, _, _ = tinyray.pool("env")._c.pool_info("env")
+        _, roster1, _ = tinyray.pool("env")._c.pool_info("env")
         assert roster1 != roster0, "a new occupant must change the fingerprint"
     finally:
         peer.stdin.write("\n")

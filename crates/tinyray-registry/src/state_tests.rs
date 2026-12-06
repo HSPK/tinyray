@@ -7,8 +7,8 @@ use std::task::{Context, Poll, Wake, Waker};
 
 fn beat(pool: &str, id: u64) -> Beat {
     serde_json::from_value(json!({
-        "pool": pool, "id": id, "incarnation": 1,
-        "publication": 0, "policy": "churn",
+        "pool": pool, "slot": id, "incarnation": 1,
+        "publication": 0,
     }))
     .unwrap()
 }
@@ -24,6 +24,29 @@ fn watch(pool: &str, seen: Option<u64>) -> Beat {
         b.seen.insert(pool.into(), seen);
     }
     b
+}
+
+#[test]
+fn a_renewed_lease_blocks_replacement_until_its_exact_deadline_without_a_sweep() {
+    let ttl = Duration::from_secs(2);
+    let reg = Registry::new(ttl);
+    let start = Instant::now();
+    let at = |b: &Beat, offset| reg.beat_with_clock(b, || start + offset).accepted;
+    let mut old = beat("p", 0);
+    let mut new = old.clone();
+    new.incarnation += 1;
+    assert!(at(&old, Duration::ZERO));
+    assert!(at(&old, ttl / 2));
+    let deadline = ttl + ttl / 2;
+    assert!(!at(&new, deadline - Duration::from_nanos(1)));
+    assert!(at(&new, deadline));
+    assert_eq!(
+        delta(&reg, "p", None).changed[0].incarnation,
+        new.incarnation
+    );
+    assert!(!at(&old, deadline));
+    old.leaving = true;
+    assert!(!at(&old, deadline));
 }
 
 fn delta(reg: &Registry, pool: &str, seen: Option<u64>) -> Arc<PoolDelta> {
@@ -56,9 +79,7 @@ fn reference_delta(pool: &Pool, seen: Option<u64>) -> Option<PoolDelta> {
     let mut d = PoolDelta {
         version: pool.version,
         roster: pool.roster,
-        policy: pool.policy.clone(),
         methods: pool.methods.clone(),
-        size: pool.size,
         changed: Vec::new(),
         removed: Vec::new(),
         full: false,
@@ -162,7 +183,7 @@ fn paged_sync_counts_repeated_publications_as_one_changed_member() {
     b.state = json!("x".repeat(16_000));
     assert!(reg.beat_shared(&b).accepted);
     let mut other = b.clone();
-    other.id = 2;
+    other.slot = 2;
     assert!(reg.beat_shared(&other).accepted);
     let seen = reg.snapshot()["p"].0;
     for step in 0..8 {
@@ -179,7 +200,7 @@ fn paged_sync_counts_repeated_publications_as_one_changed_member() {
     let delta = &pools["p"];
     assert!(!delta.full);
     assert_eq!(delta.changed.len(), 1);
-    assert_eq!(delta.changed[0].id, b.id);
+    assert_eq!(delta.changed[0].id, b.slot);
     assert_eq!(delta.changed[0].state, b.state);
     assert!(delta.removed.is_empty());
 }
@@ -242,14 +263,9 @@ fn cache_invalidation_preserves_publications_metadata_and_snapshot_ownership() {
     assert_eq!(delta(&reg, "p", Some(version)).removed, vec![1]);
     b.leaving = false;
     b.incarnation += 1;
-    b.policy = "collective".into();
-    b.slot = Some(b.id);
-    b.size = Some(4);
     b.methods = vec!["train".into()];
     assert!(reg.beat_shared(&b).accepted);
     let relaunched = delta(&reg, "p", None);
-    assert_eq!(relaunched.policy, "collective");
-    assert_eq!(relaunched.size, Some(4));
     assert_eq!(relaunched.methods, vec!["train"]);
     assert!(!Arc::ptr_eq(&empty, &relaunched));
 
@@ -269,7 +285,6 @@ fn cache_invalidation_preserves_publications_metadata_and_snapshot_ownership() {
 fn snapshot_size_estimates_cover_escaping_and_caches_stay_bounded() {
     let reg = registry();
     let mut b = beat("p", u64::MAX);
-    b.policy = "\u{0000}\n\"".repeat(100);
     b.methods = vec!["\u{0000}\\".repeat(100); MAX_METHODS];
     b.url = Some("\u{0000}\\".repeat(100));
     b.state = json!({"nested": ["☃", "\n\u{0000}", u64::MAX]});
@@ -317,14 +332,13 @@ fn escaped_state_over_the_limit_is_refused_before_creating_a_pool() {
 }
 
 #[test]
-fn idle_service_jobs_retire_but_active_empty_watches_keep_their_shape() {
+fn subscribers_keep_their_cursor_when_empty_pools_go_dormant() {
     let reg = registry();
     let start = Instant::now();
     let tick = reg.ttl / 4;
     let send = |b: &Beat, n| reg.beat_with_clock(b, || start + tick * n);
-    for (name, policy) in [("job-a", "churn"), ("job-b", "serving")] {
+    for name in ["job-a", "job-b"] {
         let mut b = beat(name, 1);
-        b.policy = policy.into();
         b.methods.push("infer".into());
         assert!(send(&b, 0).accepted);
         let old = reg.snapshot()[name].0;
@@ -337,17 +351,19 @@ fn idle_service_jobs_retire_but_active_empty_watches_keep_their_shape() {
         assert_eq!(removed.pools[name].version, old + 1);
     }
 
+    let before_idle = reg.snapshot()["job-b"].0;
     reg.sweep_at(start + tick * 4);
     assert_eq!(delta(&reg, "job-b", None).methods, ["infer"]);
     reg.sweep_at(start + tick * 7);
-    assert!(!reg.snapshot().contains_key("job-a"));
-    assert!(!reg.snapshot().contains_key("job-b"));
+    assert!(reg.directory.read().unwrap().dormant.contains_key("job-a"));
+    assert!(reg.directory.read().unwrap().dormant.contains_key("job-b"));
 
     // This observer missed both departures and has live members cached.
     let clear = send(&watch("job-b", Some(1)), 8);
     let empty = &clear.pools["job-b"];
-    assert!(empty.full && empty.changed.is_empty() && empty.methods.is_empty());
-    assert!(empty.version > 2);
+    assert!(empty.full && empty.changed.is_empty());
+    assert_eq!(empty.methods, ["infer"]);
+    assert_eq!(empty.version, before_idle);
     let idle = watch("job-b", Some(empty.version));
 
     let mut other = beat("other-job", 5);
@@ -356,16 +372,21 @@ fn idle_service_jobs_retire_but_active_empty_watches_keep_their_shape() {
     assert!(send(&other, 8).accepted);
     assert!(send(&idle, 10).pools.is_empty());
     reg.sweep_at(start + tick * 12);
-    assert!(!reg.snapshot().contains_key("other-job"));
+    assert!(reg
+        .directory
+        .read()
+        .unwrap()
+        .dormant
+        .contains_key("other-job"));
     assert!(send(&idle, 12).pools.is_empty(), "unrelated GC is quiet");
 
     let mut next = beat("job-b", 2);
     next.methods.push("predict".into());
     assert!(send(&next, 13).accepted);
     // Includes clients that did and did not receive the absent snapshot.
-    for seen in [1, 2, empty.version] {
+    for seen in [1, empty.version] {
         let fresh = delta(&reg, "job-b", Some(seen));
-        assert!(fresh.full && fresh.version > seen);
+        assert!(fresh.version > seen);
         assert_eq!(fresh.changed.len(), 1);
         assert_eq!(fresh.changed[0].id, 2);
         assert_eq!(fresh.methods, ["predict"]);
@@ -373,7 +394,7 @@ fn idle_service_jobs_retire_but_active_empty_watches_keep_their_shape() {
 }
 
 #[test]
-fn lease_expiry_delivers_the_removal_then_allows_the_same_tenure_after_collection() {
+fn a_member_can_renew_after_lease_expiry_if_no_new_tenure_took_its_seat() {
     let reg = registry();
     let start = Instant::now();
     let b = beat("job", 1);
@@ -383,7 +404,7 @@ fn lease_expiry_delivers_the_removal_then_allows_the_same_tenure_after_collectio
     let gone = delta(&reg, "job", Some(seen));
     assert_eq!(gone.removed, [1]);
     reg.sweep_at(start + 2 * reg.ttl);
-    assert!(reg.snapshot().is_empty());
+    assert!(reg.directory.read().unwrap().dormant.contains_key("job"));
     assert!(reg.beat_with_clock(&b, || start + 2 * reg.ttl).accepted);
     let fresh = delta(&reg, "job", Some(seen));
     assert!(fresh.full && fresh.version > gone.version);
@@ -391,16 +412,14 @@ fn lease_expiry_delivers_the_removal_then_allows_the_same_tenure_after_collectio
 }
 
 #[test]
-fn dormant_pools_keep_declared_shape_and_fencing_outside_the_sweep_set() {
+fn dormant_pools_keep_methods_and_fencing_outside_the_sweep_set() {
     let reg = registry();
     let start = Instant::now();
     let mut seat = beat("rank", 0);
-    seat.slot = Some(0);
     seat.incarnation = 8;
-    let mut sized = beat("sized", 1);
-    sized.size = Some(12);
-    sized.methods.push("train".into());
-    for b in [&mut seat, &mut sized] {
+    let mut trainer = beat("trainer", 1);
+    trainer.methods.push("train".into());
+    for b in [&mut seat, &mut trainer] {
         assert!(reg.beat_with_clock(b, || start).accepted);
         b.leaving = true;
         assert!(reg.beat_with_clock(b, || start).accepted);
@@ -409,9 +428,8 @@ fn dormant_pools_keep_declared_shape_and_fencing_outside_the_sweep_set() {
     reg.park(&["rank".into()], &bell);
     reg.sweep_at(start + reg.ttl * 10);
     assert!(reg.directory.read().unwrap().pools.is_empty());
-    let declared = delta(&reg, "sized", Some(1));
+    let declared = delta(&reg, "trainer", Some(1));
     assert!(declared.full && declared.changed.is_empty());
-    assert_eq!(declared.size, Some(12));
     assert_eq!(declared.methods, ["train"]);
 
     seat.leaving = false;

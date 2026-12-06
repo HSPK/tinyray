@@ -27,8 +27,8 @@ class Slow:
 
 
 def test_stats_counts_what_was_served(registry):
-    with tinyray.join("svc", "stateful", slot=0, serves=Slow()) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=Slow()) as me:
+        me.publish(ready=True)
         h = tinyray.pool("svc").slot(0)
         before = me.stats()
         assert before["calls"] == 0
@@ -45,8 +45,8 @@ def test_stats_counts_what_was_served(registry):
 
 def test_stats_shows_saturation_rather_than_leaving_it_to_guesswork(registry):
     """槽位被占满时，control 调用同样会吃 503 —— 这正是要能看见的东西。"""
-    with tinyray.join("svc", "stateful", slot=0, serves=Slow(), max_concurrency=2) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=Slow(), max_concurrency=2) as me:
+        me.publish(ready=True)
         h = tinyray.pool("svc").slot(0)
         assert me.stats()["concurrency_limit"] == 2
 
@@ -77,11 +77,11 @@ def test_stats_shows_saturation_rather_than_leaving_it_to_guesswork(registry):
 
 
 def test_stats_reports_what_this_member_publishes(registry):
-    with tinyray.join("p", "churn") as me:
-        me.ready()
+    with tinyray.join("p", slot=0) as me:
+        me.publish(ready=True)
         me.flush()
         small = me.stats()["state_bytes"]
-        me.update(blob="x" * 4096)
+        me.publish({"blob": "x" * 4096})
         me.flush()
         big = me.stats()["state_bytes"]
         assert big > small + 4000, f"state_bytes 没跟着走: {small} -> {big}"
@@ -89,13 +89,13 @@ def test_stats_reports_what_this_member_publishes(registry):
 
 
 def test_stats_counts_the_wakeups_watching_costs(registry):
-    with tinyray.join("p", "churn") as me:
-        me.ready()
+    with tinyray.join("p", slot=0) as me:
+        me.publish(ready=True)
         pool = tinyray.pool("p")
         pool.snapshot()
         before = me.stats()["watch_wakeups"]
         for i in range(5):
-            me.update(step=i)
+            me.publish({"step": i})
             time.sleep(0.05)
         me.flush()
         after = me.stats()["watch_wakeups"]
@@ -104,8 +104,8 @@ def test_stats_counts_the_wakeups_watching_costs(registry):
 
 def test_a_member_without_serves_has_no_serving_counters(registry):
     """不提供服务的成员不该凭空多出一堆恒为零的键 —— 那会让人以为量过了。"""
-    with tinyray.join("p", "churn") as me:
-        me.ready()
+    with tinyray.join("p", slot=0) as me:
+        me.publish(ready=True)
         got = me.stats()
         assert "calls" not in got
         assert "beats_ok" in got
@@ -128,8 +128,8 @@ def test_a_call_you_have_the_answer_to_is_already_counted(registry):
     把它压到千分之几，代价是 1.29 秒。**会飘的门禁条目和没牙的测试一样糟**：两者
     都会在你需要它说话的时候保持沉默。
     """
-    with tinyray.join("svc", "stateful", slot=0, serves=Slow()) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=Slow()) as me:
+        me.publish(ready=True)
         h = tinyray.pool("svc").slot(0)
         rounds, late = 900, []
         for i in range(rounds):

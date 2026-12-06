@@ -41,8 +41,8 @@ def run_collector(argv: list[str]) -> None:
     async def main() -> None:
         svc = Collector()
         svc.loop_id = id(asyncio.get_running_loop())
-        with tinyray.join("collector", "churn", serves=svc) as me:
-            me.ready(index=index, loop=svc.loop_id)
+        with tinyray.join("collector", slot=index, serves=svc) as me:
+            me.publish({"index": index, "loop": svc.loop_id}, ready=True)
             drivers = tinyray.pool("driver")
             met = False
             while True:
@@ -62,8 +62,8 @@ def run_collector(argv: list[str]) -> None:
 
 def run_driver(_: list[str]) -> None:
     async def main() -> None:
-        with tinyray.join("driver", "churn") as me:
-            me.ready()
+        with tinyray.join("driver", slot=0) as me:
+            me.publish(ready=True)
             # apool gives handles whose methods are awaitable. Same lookups --
             # they read the local cache and never block.
             collectors = tinyray.apool("collector")
@@ -84,7 +84,7 @@ def run_driver(_: list[str]) -> None:
             # A synchronous caller talks to the same async methods.
             sync = tinyray.pool("collector").pick()
             print(f"[driver] blocking call works too: {sync.rollout('sync')['text']}", flush=True)
-            me.ready(done=True)
+            me.publish({"done": True}, ready=True)
             await asyncio.sleep(0.4)
 
     asyncio.run(main())

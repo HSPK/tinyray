@@ -21,15 +21,15 @@ def run_greeter(_: list[str]) -> None:
 
     # serves= is what makes this process callable. Without it the member is
     # present and findable but advertises no address.
-    with tinyray.join("greeter", "serving", serves=Greeter()) as me:
-        me.ready()
+    with tinyray.join("greeter", slot=0, serves=Greeter()) as me:
+        me.publish(ready=True)
         print("[greeter] up", flush=True)
         time.sleep(3)
 
 
 def run_caller(_: list[str]) -> None:
-    with tinyray.join("caller", "churn") as me:
-        me.ready()
+    with tinyray.join("caller", slot=0) as me:
+        me.publish(ready=True)
         # pick() blocks for nobody: wait() is the one that waits, and its
         # failure names who it was waiting for.
         greeter = tinyray.pool("greeter").wait(count=1, timeout=15)[0]

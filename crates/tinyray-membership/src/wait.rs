@@ -1,4 +1,3 @@
-use super::cache::{identity_matches, identity_parts, member_identity};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,9 +8,6 @@ pub enum WaitStatus {
     Timeout = 2,
     Fenced = 3,
     Closed = 4,
-    Stale = 5,
-    NoSize = 6,
-    Mismatch = 7,
 }
 
 #[derive(Debug)]
@@ -23,29 +19,11 @@ pub struct WaitResult {
     pub version: u64,
 }
 
-enum WaitCondition {
-    Count {
-        filter: serde_json::Value,
-        target: i128,
-    },
-    Departure {
-        identity: String,
-    },
-    Replacement {
-        slot: u64,
-        baseline: Mutex<ReplacementBaseline>,
-    },
-}
-
-enum ReplacementBaseline {
-    Capture,
-    Watching(Option<String>),
-}
-
 pub struct CacheWaiter {
     shared: Arc<Shared>,
     pool: String,
-    condition: WaitCondition,
+    filter: serde_json::Value,
+    target: i128,
     closed: AtomicBool,
 }
 
@@ -59,48 +37,10 @@ impl CacheWaiter {
         Self {
             shared,
             pool,
-            condition: WaitCondition::Count { filter, target },
+            filter,
+            target,
             closed: AtomicBool::new(false),
         }
-    }
-
-    pub fn departure(shared: Arc<Shared>, pool: String, identity: String) -> Self {
-        Self {
-            shared,
-            pool,
-            condition: WaitCondition::Departure { identity },
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    pub fn replacement(
-        shared: Arc<Shared>,
-        pool: String,
-        slot: u64,
-        previous: Option<String>,
-        capture: bool,
-    ) -> Result<Self, String> {
-        if let Some(identity) = &previous {
-            if !matches!(identity_parts(identity), Some((name, seat, _)) if name == pool && seat == slot)
-            {
-                return Err(format!(
-                    "{identity:?} is not a canonical identity for seat {slot} of pool {pool:?}"
-                ));
-            }
-        }
-        Ok(Self {
-            shared,
-            pool,
-            condition: WaitCondition::Replacement {
-                slot,
-                baseline: Mutex::new(if capture {
-                    ReplacementBaseline::Capture
-                } else {
-                    ReplacementBaseline::Watching(previous)
-                }),
-            },
-            closed: AtomicBool::new(false),
-        })
     }
 
     fn observe(&self) -> WaitResult {
@@ -109,84 +49,22 @@ impl CacheWaiter {
         let (total, version) = cached
             .map(|pool| (pool.ids(false).len(), pool.revision))
             .unwrap_or_else(|| (0, self.shared.unseen_revision()));
-        match &self.condition {
-            WaitCondition::Count { filter, target } => {
-                let matched = cached
-                    .map(|pool| pool.count(filter, true))
-                    .unwrap_or_default();
-                let ready = cached.is_some() && (matched as i128) >= *target;
-                WaitResult {
-                    status: if ready {
-                        WaitStatus::Ready
-                    } else {
-                        WaitStatus::Pending
-                    },
-                    view: cached
-                        .filter(|_| ready)
-                        .map(|pool| pool.filtered(filter, true)),
-                    matched,
-                    total,
-                    version,
-                }
-            }
-            WaitCondition::Departure { identity } => {
-                let departed = cached.is_some_and(|pool| pool.get(&self.pool, identity).is_none());
-                WaitResult {
-                    status: if departed {
-                        WaitStatus::Ready
-                    } else {
-                        WaitStatus::Pending
-                    },
-                    view: None,
-                    matched: usize::from(!departed),
-                    total,
-                    version,
-                }
-            }
-            WaitCondition::Replacement { slot, baseline } => {
-                let Some(cached) = cached else {
-                    return WaitResult {
-                        status: WaitStatus::Pending,
-                        view: None,
-                        matched: 0,
-                        total,
-                        version,
-                    };
-                };
-                let current = cached.slot(*slot, false);
-                let mut baseline = baseline.lock().unwrap();
-                if matches!(*baseline, ReplacementBaseline::Capture) {
-                    *baseline = ReplacementBaseline::Watching(
-                        current.map(|member| member_identity(&self.pool, member)),
-                    );
-                    return WaitResult {
-                        status: WaitStatus::Pending,
-                        view: None,
-                        matched: usize::from(current.is_some()),
-                        total,
-                        version,
-                    };
-                }
-                let ReplacementBaseline::Watching(previous) = &*baseline else {
-                    unreachable!();
-                };
-                let replacement = current.filter(|member| {
-                    previous
-                        .as_deref()
-                        .is_none_or(|identity| !identity_matches(&self.pool, member, identity))
-                });
-                WaitResult {
-                    status: if replacement.is_some() {
-                        WaitStatus::Ready
-                    } else {
-                        WaitStatus::Pending
-                    },
-                    view: replacement.map(|_| cached.frozen(false)),
-                    matched: usize::from(replacement.is_some()),
-                    total,
-                    version,
-                }
-            }
+        let matched = cached
+            .map(|pool| pool.count(&self.filter, true))
+            .unwrap_or_default();
+        let ready = cached.is_some() && (matched as i128) >= self.target;
+        WaitResult {
+            status: if ready {
+                WaitStatus::Ready
+            } else {
+                WaitStatus::Pending
+            },
+            view: cached
+                .filter(|_| ready)
+                .map(|pool| pool.filtered(&self.filter, true)),
+            matched,
+            total,
+            version,
         }
     }
 
@@ -213,20 +91,13 @@ impl CacheWaiter {
         if self.closed.load(Ordering::Relaxed) || self.shared.leaving.load(Ordering::Relaxed) {
             return self.with_status(WaitStatus::Closed);
         }
-        if !initial && !self.shared.accepted.load(Ordering::Relaxed) {
+        if !self.shared.accepted.load(Ordering::Relaxed) {
             return self.with_status(WaitStatus::Fenced);
         }
         if !initial && expired {
             return self.with_status(WaitStatus::Timeout);
         }
-        let result = self.observe();
-        if result.status == WaitStatus::Ready {
-            return result;
-        }
-        if initial && !self.shared.accepted.load(Ordering::Relaxed) {
-            return self.with_status(WaitStatus::Fenced);
-        }
-        result
+        self.observe()
     }
 
     pub fn wait(&self, timeout: Option<Duration>, initial: bool) -> WaitResult {
@@ -287,15 +158,4 @@ impl CacheWaiter {
             self.shared.ring();
         }
     }
-}
-
-#[derive(Debug)]
-pub struct EpochWaitResult {
-    pub status: WaitStatus,
-    pub view: Option<FrozenPool>,
-    pub found: usize,
-    pub target: i128,
-    pub mismatched: bool,
-    pub seen_pool: bool,
-    pub silence_ms: u64,
 }

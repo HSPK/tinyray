@@ -7,38 +7,58 @@ import time
 
 import pytest
 import tinyray
-from tinyray._tinyray import Client
+
+from tests.support.registry_wire import handoff
 
 
 def test_leave_from_worker_drains_waiters_on_their_own_loop(registry):
     async def run():
-        with tinyray.join("off-loop") as member:
-            member.ready().flush()
-            watch = tinyray.apool(member.pool).achanges()
+        with tinyray.join("off-loop", slot=0) as member:
+            member.publish(ready=True).flush()
+            pool = tinyray.apool(member.pool)
+            watch = pool.awatch()
             task = asyncio.create_task(anext(watch))
+            condition = asyncio.create_task(pool.auntil(lambda _: False))
             await asyncio.sleep(0)
             bell = tinyray._loop_bell(member._c)
             assert bell._waiters
             await asyncio.to_thread(member.leave)
             with pytest.raises(StopAsyncIteration):
                 await asyncio.wait_for(task, timeout=1)
+            with pytest.raises(RuntimeError, match="membership that has left"):
+                await asyncio.wait_for(condition, timeout=1)
             assert bell._reader.closed and bell._writer.closed
 
     asyncio.run(run(), debug=True)
 
 
+def test_leave_between_async_count_subscription_and_check(registry, monkeypatch):
+    with tinyray.join("closing-count", slot=0) as member:
+        pool = tinyray.apool(member.pool)
+        register = tinyray._loop_bell
+
+        def leave_after_registration(client):
+            bell = register(client)
+            member.leave()
+            return bell
+
+        monkeypatch.setattr(tinyray, "_loop_bell", leave_after_registration)
+        with pytest.raises(RuntimeError, match="membership that has left"):
+            asyncio.run(pool.await_ready(count=1))
+
+
 def test_async_rejoin_replaces_the_bell_and_releases_old_waiters(long_lease):
     async def run():
-        first = tinyray.join("first")
-        first.ready().flush()
-        old_watch = tinyray.apool("first").achanges(timeout=20)
+        first = tinyray.join("first", slot=0)
+        first.publish(ready=True).flush()
+        old_watch = tinyray.apool("first").awatch(timeout=20)
         old_task = asyncio.create_task(anext(old_watch))
         try:
             await asyncio.sleep(0)
             old_bell = tinyray._loop_bell(first._c)
             first.leave()
-            with tinyray.join("second") as second:
-                second.ready(step=0).flush()
+            with tinyray.join("second", slot=0) as second:
+                second.publish({"step": 0}, ready=True).flush()
                 # Replace before yielding, so the old pipe has not been read.
                 new_bell = tinyray._loop_bell(second._c)
                 assert new_bell is not old_bell
@@ -46,10 +66,10 @@ def test_async_rejoin_replaces_the_bell_and_releases_old_waiters(long_lease):
                 with pytest.raises(StopAsyncIteration):
                     await asyncio.wait_for(old_task, timeout=1)
                 pool = tinyray.apool("second")
-                async with pool.achanges(timeout=20) as watch:
+                async with pool.awatch(timeout=20) as watch:
                     task = asyncio.create_task(anext(watch))
                     await asyncio.sleep(0)
-                    second.update(step=1).flush()
+                    second.publish({"step": 1}).flush()
                     snapshot = await asyncio.wait_for(task, timeout=1)
                     assert snapshot.get(second.identity).state["step"] == 1
         finally:
@@ -65,14 +85,14 @@ def test_async_rejoin_replaces_the_bell_and_releases_old_waiters(long_lease):
 
 def test_retired_async_operations_cannot_replace_the_current_bell(long_lease):
     async def run():
-        with tinyray.join("retired") as first:
-            first.ready().flush()
+        with tinyray.join("retired", slot=0) as first:
+            first.publish(ready=True).flush()
             old_pool = tinyray.apool(first.pool)
-            old_watch = old_pool.achanges()
-        with tinyray.join("current") as current:
-            current.ready(step=0).flush()
+            old_watch = old_pool.awatch()
+        with tinyray.join("current", slot=0) as current:
+            current.publish({"step": 0}, ready=True).flush()
             pool = tinyray.apool(current.pool)
-            async with pool.achanges(timeout=20) as watch:
+            async with pool.awatch(timeout=20) as watch:
                 for step in (1, 2):
                     task = asyncio.create_task(anext(watch))
                     try:
@@ -82,8 +102,8 @@ def test_retired_async_operations_cannot_replace_the_current_bell(long_lease):
                         with pytest.raises(RuntimeError, match="has left"):
                             await first.await_fenced(timeout=1)
                         with pytest.raises(RuntimeError, match="membership that has left"):
-                            old_pool.achanges(timeout=1)
-                        current.update(step=step).flush()
+                            old_pool.awatch(timeout=1)
+                        current.publish({"step": step}).flush()
                         snapshot = await asyncio.wait_for(task, timeout=1)
                         assert snapshot.get(current.identity).state["step"] == step
                     finally:
@@ -97,17 +117,9 @@ def test_retired_async_operations_cannot_replace_the_current_bell(long_lease):
 
 @pytest.mark.parametrize("flavour", ["fence", "watch"])
 def test_first_async_subscription_cannot_miss_fencing(registry, monkeypatch, flavour):
-    with tinyray.join("first-bell", "stateful", slot=0) as me:
-        me.ready().flush()
+    with tinyray.join("first-bell", slot=0) as me:
+        me.publish(ready=True).flush()
         pool = tinyray.apool(me.pool)
-        replacement = Client(
-            endpoint=registry.endpoint,
-            pool=me.pool,
-            id=0,
-            incarnation=me.incarnation + 1,
-            policy="stateful",
-            slot=0,
-        )
         original = tinyray._loop_bell
         registered = False
 
@@ -115,7 +127,7 @@ def test_first_async_subscription_cannot_miss_fencing(registry, monkeypatch, fla
             nonlocal registered
             if not registered:
                 registered = True
-                assert replacement.start(2000)
+                handoff(registry.endpoint, me)
                 assert me.wait_fenced(timeout=5)
             return original(client)
 
@@ -125,20 +137,17 @@ def test_first_async_subscription_cannot_miss_fencing(registry, monkeypatch, fla
             if flavour == "fence":
                 assert await asyncio.wait_for(me.await_fenced(timeout=20), timeout=1)
             else:
-                async with pool.achanges(timeout=20) as watch:
+                async with pool.awatch(timeout=20) as watch:
                     with pytest.raises(tinyray.Fenced):
                         await asyncio.wait_for(anext(watch), timeout=1)
 
-        try:
-            asyncio.run(run())
-            assert registered
-        finally:
-            replacement.leave()
+        asyncio.run(run())
+        assert registered
 
 
 def test_idle_heartbeats_do_not_wake_async_watchers(registry, monkeypatch):
-    with tinyray.join("quiet-async-bell", coalesce_ms=0) as me:
-        me.ready(step=0).flush()
+    with tinyray.join("quiet-async-bell", slot=0, coalesce_ms=0) as me:
+        me.publish({"step": 0}, ready=True).flush()
         pool = tinyray.apool(me.pool)
         tinyray.pool(me.pool).snapshot()
         calls = 0
@@ -153,7 +162,7 @@ def test_idle_heartbeats_do_not_wake_async_watchers(registry, monkeypatch):
 
         async def run():
             nonlocal calls
-            watch = pool.achanges(timeout=20)
+            watch = pool.awatch(timeout=20)
             task = asyncio.create_task(anext(watch))
             bell = tinyray._loop_bell(me._c)
             while not bell._waiters:

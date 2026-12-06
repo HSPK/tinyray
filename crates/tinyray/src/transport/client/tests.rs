@@ -19,11 +19,10 @@ async fn reusing_a_wire_id_never_reuses_an_attempt() {
     let client = Client::from_current().unwrap();
     let timeout = Duration::from_secs(3);
     let call = |value, cancel| {
-        client.request_with_blob_owners_cancellable_async(
+        client.request_cancellable_async(
             RpcRequest::call("pinned", "caller", "peer", "echo", vec![value]),
             server.endpoint().into(),
             timeout,
-            vec![],
             cancel,
         )
     };
@@ -105,10 +104,9 @@ async fn only_the_writer_can_classify_an_in_progress_write_at_deadline() {
             id.clone(),
             send,
             ClientAdmission {
-                _base: try_admit_client(&client.inner, &pool, 100).unwrap(),
+                _base: try_admit_slots(&client.inner.inflight, &pool.inflight).unwrap(),
                 _connection: reservation.permit,
             },
-            RpcBlobOwners::track(vec![]).unwrap()
         ));
         assert!(connection.mark_writing(&id));
 
@@ -318,58 +316,4 @@ fn sync_rpc_never_starves_its_executor_and_works_on_blocking_threads() {
             .expect("synchronous call blocked its own executor");
         thread.join().unwrap();
     }
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn raw_blob_guard_outlives_both_client_and_evicted_pool() {
-    let mut router = crate::Router::new();
-    router
-        .typed_no_args("fresh", |_| async {
-            BlobRef::from_bytes(b"held").map_err(|e| crate::ServiceError::Internal(e.to_string()))
-        })
-        .unwrap();
-    let server = Server::start_on(
-        &tokio::runtime::Handle::current(),
-        ServerConfig::new("127.0.0.1:0", "peer"),
-        Arc::new(router),
-    )
-    .unwrap();
-    let (raw, runtime, pool) = {
-        let client = Client::default();
-        let raw = client
-            .call_raw_async(
-                server.endpoint(),
-                "peer",
-                "fresh",
-                "caller",
-                "one",
-                rmp_serde::to_vec_named(&NoArgsRef {
-                    args: vec![],
-                    kwargs: HashMap::new(),
-                })
-                .unwrap(),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-        let pool = Arc::downgrade(&client.inner.pool(server.endpoint()));
-        client.drop_endpoint(server.endpoint());
-        (raw, Arc::downgrade(client.runtime_owner().unwrap()), pool)
-    };
-    assert!(runtime.upgrade().is_some() && pool.upgrade().is_some());
-    assert_eq!(
-        raw.decode::<BlobRef>().unwrap().as_slice().unwrap(),
-        b"held"
-    );
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while server.stats().unacked_blob_refs != 0
-            || runtime.upgrade().is_some()
-            || pool.upgrade().is_some()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
 }

@@ -6,11 +6,7 @@
 //! surfaces minutes later as a hung roll call in a subprocess whose output has
 //! already been captured. These tests fail on the line that broke.
 //!
-//! `admissible`, `disagreement` and `Pool::delta` are private, and stay that
-//! way: each is fully observable from the public surface -- respectively as a
-//! refusal carrying no reason, a refusal carrying one, and the deltas that come
-//! back on a watching beat -- so testing through it keeps these tests honest
-//! about what a client can actually tell.
+//! Admission and deltas are tested through the same beat replies clients see.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -27,17 +23,13 @@ fn registry() -> Registry {
 fn beat(pool: &str, id: u64) -> Beat {
     Beat {
         pool: pool.into(),
-        slot: None,
-        id,
+        slot: id,
         incarnation: 1,
         publication: None,
-        policy: "serving".into(),
-        size: None,
         url: None,
         state: Value::Null,
         ready: false,
         leaving: false,
-        exclusive: false,
         methods: Vec::new(),
         watch: Vec::new(),
         seen: HashMap::new(),
@@ -77,19 +69,13 @@ fn delta_for<'a>(ack: &'a BeatAck, pool: &str) -> &'a PoolDelta {
         .unwrap_or_else(|| panic!("expected a delta for {pool:?}, got {:?}", ack.pools.keys()))
 }
 
-// --- the shape of a pool ----------------------------------------------------
+// --- registration ----------------------------------------------------------
 
 #[test]
-fn the_first_member_sets_the_shape_and_is_accepted() {
+fn the_first_member_is_accepted() {
     let reg = registry();
-    let mut b = beat("trainer", 0);
-    b.slot = Some(0);
-    b.policy = "collective".into();
-    b.size = Some(8);
-
-    let ack = reg.beat(&b);
+    let ack = reg.beat(&beat("trainer", 0));
     assert!(ack.accepted);
-    assert_eq!(ack.refused, None);
     assert_eq!(pool_of(&reg, "trainer"), (1, b_hash(0, 1), 1));
 }
 
@@ -109,125 +95,19 @@ fn b_hash(id: u64, incarnation: u64) -> u64 {
 }
 
 #[test]
-fn an_emptied_pool_takes_its_shape_from_whoever_arrives_next() {
-    // A pool that pinned its first size forever meant a job relaunched at a
-    // different world size silently kept the old one, and the new ranks waited
-    // out their timeout against a roll call that could never complete.
-    let reg = registry();
-    let mut first = beat("trainer", 0);
-    first.slot = Some(0);
-    first.policy = "collective".into();
-    first.size = Some(8);
-    assert!(reg.beat(&first).accepted);
-
-    let mut leaving = first.clone();
-    leaving.leaving = true;
-    assert!(reg.beat(&leaving).accepted);
-    assert_eq!(pool_of(&reg, "trainer").2, 0, "the pool is empty");
-
-    let mut relaunch = beat("trainer", 8);
-    relaunch.slot = Some(8);
-    relaunch.policy = "collective".into();
-    relaunch.size = Some(9);
-    relaunch.incarnation = 2;
-    let ack = reg.beat(&relaunch);
-    assert!(ack.accepted, "refused: {:?}", ack.refused);
-}
-
-#[test]
-fn an_out_of_range_first_beat_cannot_open_a_pool() {
-    let reg = registry();
-    let mut rank = beat("trainer", 7);
-    rank.slot = Some(7);
-    rank.size = Some(2);
-    let ack = reg.beat(&rank);
-    assert!(!ack.accepted);
-    assert!(ack.refused.unwrap().contains("outside a world of 2"));
-    assert!(!reg.snapshot().contains_key("trainer"));
-}
-
-#[test]
-fn collective_beats_cannot_fill_a_world_with_absent_or_duplicate_slots() {
+fn registrations_conflict_only_on_the_same_slot() {
     let reg = registry();
     let mut rank = beat("ranks", 0);
-    rank.policy = "collective".into();
-    rank.size = Some(2);
-    rank.slot = Some(0);
     rank.ready = true;
-    rank.exclusive = true;
     assert!(reg.beat(&rank).accepted);
     let before = pool_of(&reg, "ranks");
     let mut other = rank.clone();
-    other.id = 1;
     other.incarnation = 2;
-    for slot in [None, Some(0)] {
-        other.slot = slot;
-        let ack = reg.beat(&other);
-        assert!(!ack.accepted && ack.refused.unwrap().contains("slot"));
-        assert_eq!(pool_of(&reg, "ranks"), before);
-    }
-    other.slot = Some(1);
+    assert!(!reg.beat(&other).accepted);
+    assert_eq!(pool_of(&reg, "ranks"), before);
+    other.slot = 1_000_000;
     assert!(reg.beat(&other).accepted);
     assert_eq!(pool_of(&reg, "ranks").2, 2);
-}
-
-#[test]
-fn a_member_that_disagrees_about_the_policy_is_told_what_it_disagreed_about() {
-    let reg = registry();
-    assert!(reg.beat(&beat("engine", 1)).accepted);
-
-    let mut other = beat("engine", 2);
-    other.policy = "collective".into();
-    other.slot = Some(other.id);
-    let ack = reg.beat(&other);
-
-    assert!(!ack.accepted);
-    let why = ack.refused.expect("a shape refusal must carry its reason");
-    assert!(
-        why.contains("serving") && why.contains("collective"),
-        "{why}"
-    );
-    assert_eq!(
-        pool_of(&reg, "engine").2,
-        1,
-        "the refused member is not stored"
-    );
-}
-
-#[test]
-fn a_member_that_disagrees_about_the_size_is_told_both_numbers() {
-    let reg = registry();
-    let mut first = beat("trainer", 0);
-    first.slot = Some(0);
-    first.policy = "collective".into();
-    first.size = Some(8);
-    assert!(reg.beat(&first).accepted);
-
-    let mut wrong = beat("trainer", 1);
-    wrong.slot = Some(1);
-    wrong.policy = "collective".into();
-    wrong.size = Some(4);
-    let why = reg
-        .beat(&wrong)
-        .refused
-        .expect("must state the disagreement");
-    assert!(why.contains('8') && why.contains('4'), "{why}");
-}
-
-#[test]
-fn asking_for_a_size_in_a_pool_that_has_none_says_so_in_words() {
-    // "was opened with 0" would be a lie and would send whoever reads it
-    // looking for a zero-sized pool.
-    let reg = registry();
-    assert!(reg.beat(&beat("engine", 1)).accepted);
-
-    let mut sized = beat("engine", 2);
-    sized.size = Some(4);
-    let why = reg
-        .beat(&sized)
-        .refused
-        .expect("must state the disagreement");
-    assert!(why.contains("no size"), "{why}");
 }
 
 #[test]
@@ -241,7 +121,7 @@ fn differing_methods_are_not_a_disagreement_and_the_pool_learns_them() {
     let mut serving = beat("collector", 2);
     serving.methods = vec!["assign".into()];
     let ack = reg.beat(&serving);
-    assert!(ack.accepted, "refused: {:?}", ack.refused);
+    assert!(ack.accepted);
 
     let mut upgraded = beat("collector", 3);
     upgraded.methods = vec!["assign_v2".into()];
@@ -256,17 +136,13 @@ fn differing_methods_are_not_a_disagreement_and_the_pool_learns_them() {
 // --- admission --------------------------------------------------------------
 
 #[test]
-fn an_inadmissible_beat_is_refused_without_a_reason_and_stores_nothing() {
-    // Admission failures and shape refusals both arrive as accepted=false; the
-    // absence of a reason is what separates "you sent something damaging" from
-    // "you disagree with the pool".
+fn an_inadmissible_beat_is_refused_and_stores_nothing() {
     let reg = registry();
     let mut fat = beat("engine", 1);
     fat.state = json!({"blob": "x".repeat(MAX_STATE + 1)});
 
     let ack = reg.beat(&fat);
     assert!(!ack.accepted);
-    assert_eq!(ack.refused, None, "an admission failure states no reason");
     assert!(ack.pools.is_empty());
     assert!(
         reg.snapshot().is_empty(),
@@ -307,7 +183,6 @@ fn a_tenure_from_a_broken_clock_is_refused_rather_than_recorded() {
     // For a trainer rank that means the job can never start again.
     let reg = registry();
     let mut b = beat("trainer", 0);
-    b.slot = Some(0);
     b.incarnation = u64::MAX;
 
     assert!(!reg.beat(&b).accepted);
@@ -315,7 +190,6 @@ fn a_tenure_from_a_broken_clock_is_refused_rather_than_recorded() {
 
     // The seat must still be usable by a sane tenure afterwards.
     let mut sane = beat("trainer", 0);
-    sane.slot = Some(0);
     sane.incarnation = 1;
     assert!(reg.beat(&sane).accepted);
 }
@@ -326,13 +200,11 @@ fn a_tenure_from_a_broken_clock_is_refused_rather_than_recorded() {
 fn an_older_tenure_cannot_displace_the_one_holding_the_seat() {
     let reg = registry();
     let mut current = beat("trainer", 0);
-    current.slot = Some(0);
     current.incarnation = 5;
     current.url = Some("http://new".into());
     assert!(reg.beat(&current).accepted);
 
     let mut ghost = beat("trainer", 0);
-    ghost.slot = Some(0);
     ghost.incarnation = 3;
     ghost.url = Some("http://old".into());
     assert!(
@@ -354,7 +226,6 @@ fn a_seat_remembers_it_moved_on_even_after_the_occupant_leaves() {
     // then quietly take the seat back.
     let reg = registry();
     let mut current = beat("trainer", 0);
-    current.slot = Some(0);
     current.incarnation = 5;
     assert!(reg.beat(&current).accepted);
 
@@ -364,27 +235,18 @@ fn a_seat_remembers_it_moved_on_even_after_the_occupant_leaves() {
     assert_eq!(pool_of(&reg, "trainer").2, 0);
 
     let mut ghost = beat("trainer", 0);
-    ghost.slot = Some(0);
     ghost.incarnation = 3;
     assert!(!reg.beat(&ghost).accepted, "the seat has moved on");
 
     // A newer tenure still takes it, or the seat would be dead rather than
     // merely closed to the past.
     let mut newer = beat("trainer", 0);
-    newer.slot = Some(0);
     newer.incarnation = 6;
     assert!(reg.beat(&newer).accepted);
 }
 
 #[test]
-fn an_unslotted_member_keeps_no_watermark_because_its_id_is_never_reused() {
-    // The high-water mark is per seat and is never reclaimed, so it is kept
-    // only for slotted pools: interchangeable members get a fresh id each
-    // time, and remembering every one of them would just grow forever.
-    //
-    // A lease that lapsed is the case to test it with. A goodbye is different
-    // -- see the departure tests below: that is remembered for one lease, in a
-    // map the sweeper prunes, so it costs nothing permanent either way.
+fn a_pool_still_fences_an_older_tenure_after_expiry() {
     let reg = Registry::new(Duration::from_millis(50));
     let mut first = beat("engine", 7);
     first.incarnation = 5;
@@ -395,42 +257,18 @@ fn an_unslotted_member_keeps_no_watermark_because_its_id_is_never_reused() {
 
     let mut lower = beat("engine", 7);
     lower.incarnation = 3;
-    assert!(reg.beat(&lower).accepted, "no seat memory outside slots");
-
-    // The same thing in a slotted pool is refused, which is what the mark is
-    // there for.
-    let slotted = Registry::new(Duration::from_millis(50));
-    let mut held = beat("trainer", 0);
-    held.slot = Some(0);
-    held.incarnation = 5;
-    assert!(slotted.beat(&held).accepted);
-
-    std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(slotted.sweep(), 1);
-
-    let mut ghost = beat("trainer", 0);
-    ghost.slot = Some(0);
-    ghost.incarnation = 3;
-    assert!(
-        !slotted.beat(&ghost).accepted,
-        "the seat remembers it moved on"
-    );
+    assert!(!reg.beat(&lower).accepted);
 }
 
 #[test]
-fn an_exclusive_beat_is_refused_while_anyone_else_holds_the_seat() {
-    // Asking exclusively means "only if nobody holds it". The lease has not
-    // lapsed, so somebody does.
+fn a_new_tenure_is_refused_while_anyone_else_holds_the_seat() {
     let reg = registry();
     let mut held = beat("leader", 0);
-    held.slot = Some(0);
     held.incarnation = 1;
     assert!(reg.beat(&held).accepted);
 
     let mut challenger = beat("leader", 0);
-    challenger.slot = Some(0);
     challenger.incarnation = 2;
-    challenger.exclusive = true;
     assert!(!reg.beat(&challenger).accepted);
 
     let still = reg.beat(&watcher("leader", None));
@@ -438,32 +276,26 @@ fn an_exclusive_beat_is_refused_while_anyone_else_holds_the_seat() {
 }
 
 #[test]
-fn an_exclusive_beat_still_renews_the_holder_s_own_lease() {
-    // The holder beats exclusively too. If its own tenure counted as an
-    // occupant it would refuse itself on the second beat and die holding a
-    // seat it had just won.
+fn a_heartbeat_renews_the_holder_s_own_lease() {
     let reg = registry();
-    let mut b = beat("leader", 0);
-    b.slot = Some(0);
-    b.exclusive = true;
+    let b = beat("leader", 0);
     assert!(reg.beat(&b).accepted);
     assert!(reg.beat(&b).accepted, "the holder renews itself");
 }
 
 #[test]
-fn a_replacement_takes_the_seat_without_waiting_for_the_lease_to_lapse() {
-    // A restarting rank must reclaim its seat while the dead process's lease
-    // is still running, which is why exclusivity is opt-in.
+fn a_replacement_takes_the_seat_after_the_holder_leaves() {
     let reg = registry();
     let mut dead = beat("trainer", 0);
-    dead.slot = Some(0);
     dead.incarnation = 1;
     assert!(reg.beat(&dead).accepted);
     let before = roster(&reg, "trainer");
 
     let mut replacement = beat("trainer", 0);
-    replacement.slot = Some(0);
     replacement.incarnation = 2;
+    assert!(!reg.beat(&replacement).accepted);
+    dead.leaving = true;
+    assert!(reg.beat(&dead).accepted);
     assert!(reg.beat(&replacement).accepted);
 
     assert_eq!(pool_of(&reg, "trainer").2, 1, "one occupant, not two");
@@ -475,9 +307,6 @@ fn a_replacement_takes_the_seat_without_waiting_for_the_lease_to_lapse() {
 
 #[test]
 fn updating_state_moves_the_version_but_never_the_roster() {
-    // This is what makes a frozen epoch survive a member calling ready(). If
-    // the fingerprint moved, every rank would see its round invalidated by an
-    // unrelated peer publishing a metric.
     let reg = registry();
     let b = beat("trainer", 0);
     assert!(reg.beat(&b).accepted);
@@ -533,10 +362,7 @@ fn a_pool_that_returns_to_empty_returns_to_a_zero_fingerprint() {
 }
 
 #[test]
-fn leaving_removes_the_tenure_that_is_stored_not_the_one_in_the_goodbye() {
-    // A goodbye carrying a tenure the registry never stored would otherwise
-    // XOR out a fingerprint that was never XORed in, leaving the pool with a
-    // permanently wrong roster that no later change can correct.
+fn another_tenures_goodbye_cannot_remove_the_lease_holder() {
     let reg = registry();
     let mut joined = beat("engine", 1);
     joined.incarnation = 1;
@@ -545,17 +371,13 @@ fn leaving_removes_the_tenure_that_is_stored_not_the_one_in_the_goodbye() {
     let mut goodbye = beat("engine", 1);
     goodbye.incarnation = 2; // newer than anything stored
     goodbye.leaving = true;
-    assert!(reg.beat(&goodbye).accepted);
-
-    assert_eq!(pool_of(&reg, "engine").2, 0);
-    assert_eq!(roster(&reg, "engine"), 0, "not b_hash(1,1) ^ b_hash(1,2)");
+    assert!(!reg.beat(&goodbye).accepted);
+    assert_eq!(pool_of(&reg, "engine").2, 1);
+    assert_eq!(roster(&reg, "engine"), b_hash(1, 1));
 }
 
 #[test]
 fn the_roster_does_not_depend_on_the_order_members_arrived_in() {
-    // Ranks race on startup. If the fingerprint depended on arrival order, two
-    // ranks would compute different ones for the same set and never agree that
-    // the round was frozen.
     let (forwards, backwards) = (registry(), registry());
     let ids: [u64; 4] = [3, 1, 4, 2];
     for id in ids {
@@ -726,18 +548,12 @@ fn watching_a_pool_that_does_not_exist_yet_is_quiet_rather_than_an_error() {
 }
 
 #[test]
-fn a_delta_carries_the_shape_so_a_subscriber_can_check_it_locally() {
+fn a_delta_carries_the_roster_and_version() {
     let reg = registry();
-    let mut b = beat("trainer", 0);
-    b.slot = Some(0);
-    b.policy = "collective".into();
-    b.size = Some(8);
-    assert!(reg.beat(&b).accepted);
+    assert!(reg.beat(&beat("trainer", 0)).accepted);
 
     let ack = reg.beat(&watcher("trainer", None));
     let d = delta_for(&ack, "trainer");
-    assert_eq!(d.policy, "collective");
-    assert_eq!(d.size, Some(8));
     assert_eq!(d.roster, roster(&reg, "trainer"));
     assert_eq!(d.version, version(&reg, "trainer"));
 }
@@ -750,9 +566,11 @@ fn every_ack_reports_the_lease_length_including_the_refusals() {
     let reg = Registry::new(Duration::from_millis(2500));
     assert_eq!(reg.beat(&beat("engine", 1)).ttl_ms, 2500);
 
-    let mut wrong = beat("engine", 2);
-    wrong.policy = "collective".into();
-    assert_eq!(reg.beat(&wrong).ttl_ms, 2500, "a shape refusal");
+    let mut wrong = beat("engine", 1);
+    wrong.incarnation += 1;
+    let refused = reg.beat(&wrong);
+    assert!(!refused.accepted);
+    assert_eq!(refused.ttl_ms, 2500, "an occupied slot");
 
     let mut fat = beat("engine", 3);
     fat.state = json!({"blob": "x".repeat(MAX_STATE + 1)});
@@ -845,7 +663,6 @@ fn a_later_tenure_still_takes_the_seat_after_a_goodbye() {
     // and comes back carries a newer tenure and has to be let in.
     let reg = registry();
     let mut first = beat("trainer", 0);
-    first.slot = Some(0);
     first.incarnation = 5;
     assert!(reg.beat(&first).accepted);
 
@@ -854,7 +671,6 @@ fn a_later_tenure_still_takes_the_seat_after_a_goodbye() {
     assert!(reg.beat(&goodbye).accepted);
 
     let mut back = beat("trainer", 0);
-    back.slot = Some(0);
     back.incarnation = 6;
     assert!(
         reg.beat(&back).accepted,
@@ -882,10 +698,7 @@ fn a_lease_that_merely_lapsed_lets_the_same_tenure_come_back() {
 
 #[test]
 fn a_departure_is_forgotten_once_the_lease_it_had_would_have_run_out() {
-    // The memory has to be bounded: a pool that churns for a week cannot keep
-    // every id that ever left. One lease is already several times longer than
-    // any beat still in flight, since a beat gives up at three quarters of an
-    // interval and an interval is a quarter of the lease.
+    // The goodbye fence expires independently of the slot's tenure watermark.
     let reg = Registry::new(Duration::from_millis(50));
     let b = beat("engine", 1);
     assert!(reg.beat(&b).accepted);
@@ -898,7 +711,7 @@ fn a_departure_is_forgotten_once_the_lease_it_had_would_have_run_out() {
     reg.sweep();
     assert!(
         reg.beat(&b).accepted,
-        "past the lease the departure is forgotten, so nothing accumulates"
+        "past the lease the same tenure may return"
     );
 }
 
@@ -969,13 +782,15 @@ fn stale_publications_renew_the_lease_without_changing_the_roster() {
 fn publication_ordering_is_per_incarnation_and_does_not_override_departure_or_fencing() {
     let reg = registry();
     let mut old = beat("p", 1);
-    old.slot = Some(1);
     old.publication = Some(100);
     assert!(reg.beat(&old).accepted);
     let mut replacement = old.clone();
     replacement.incarnation += 1;
     replacement.publication = Some(0);
     replacement.state = json!("replacement");
+    let mut departure = old.clone();
+    departure.leaving = true;
+    assert!(reg.beat(&departure).accepted);
     assert!(reg.beat(&replacement).accepted);
     old.publication = Some(101);
     assert!(!reg.beat(&old).accepted);

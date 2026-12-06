@@ -9,10 +9,8 @@ import contextvars
 import hashlib
 import itertools
 import math
-import sys
 import threading
 import uuid
-import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -26,13 +24,11 @@ from ._errors import (
     Fenced,
     NotDelivered,
     OutcomeUnknown,
-    OversizeWarning,
     RemoteError,
     Unreachable,
 )
-from ._msgpack import convert, convert_msgpack, dumps_with_blob_refs, loads, validate_type
+from ._msgpack import convert, convert_msgpack, dumps, loads, validate_type
 
-SOFT_BODY = 1 << 20
 DEFAULT_TIMEOUT = 30.0
 MAX_BATCH = 128
 _MAX_REQUEST_ID = 200
@@ -107,29 +103,6 @@ def _shutdown() -> None:
 atexit.register(_shutdown)
 
 
-def _app_stacklevel() -> int:
-    level = 1
-    frame: Any = sys._getframe(1)
-    while frame is not None and frame.f_globals.get("__name__", "").startswith(
-        ("tinyray", "asyncio")
-    ):
-        level += 1
-        frame = frame.f_back
-    return level
-
-
-def _nudge(what: str, size: int, where: str | None) -> None:
-    if size <= SOFT_BODY:
-        return
-    warnings.warn(
-        f"{what} {size} bytes, past the {SOFT_BODY} the control plane is meant "
-        f"for. It goes through -- a nudge, not a limit -- but consider passing a "
-        f"reference and fetching the payload from {where} yourself.",
-        OversizeWarning,
-        stacklevel=_app_stacklevel(),
-    )
-
-
 def _endpoint(handle: Any) -> str:
     endpoint = handle.url
     if endpoint is None:
@@ -147,16 +120,8 @@ def _endpoint(handle: Any) -> str:
     return endpoint
 
 
-def _prepare(
-    handle: Any,
-    name: str,
-    payload: Any,
-    *,
-    batching: bool = False,
-) -> tuple[str, bytes, str, tuple[Any, ...]]:
-    endpoint = _endpoint(handle)
-    body, keepalive = dumps_with_blob_refs(payload)
-    return endpoint, body, _request_id(), keepalive
+def _prepare(handle: Any, payload: Any) -> tuple[str, bytes, str]:
+    return _endpoint(handle), dumps(payload), _request_id()
 
 
 _seq = itertools.count(1)
@@ -260,24 +225,24 @@ def _raise_reply(outcome: Any, target: str) -> None:
     raise OutcomeUnknown(f"{target} returned unknown native RPC status {status!r}")
 
 
-def _reply_payload(outcome: Any, target: str, raw: bytes | None = None) -> bytes:
+def _reply_payload(outcome: Any, target: str) -> bytes:
     if outcome.kind != _native.RPC_OUTCOME_REPLY:
         raise AssertionError("transport outcomes are handled before reply decoding")
     if outcome.status != _native.RPC_STATUS_SUCCESS:
         _raise_reply(outcome, target)
-    return bytes(outcome.payload) if raw is None else raw
+    return bytes(outcome.payload)
 
 
-def _decode(outcome: Any, target: str, raw: bytes | None = None) -> Any:
-    raw = _reply_payload(outcome, target, raw)
+def _decode(outcome: Any, target: str) -> Any:
+    raw = _reply_payload(outcome, target)
     try:
         return loads(raw)
     except (msgspec.DecodeError, UnicodeError, ValueError, RecursionError) as exc:
         raise OutcomeUnknown(f"{target} answered with malformed MessagePack: {exc}") from exc
 
 
-def _decode_typed(outcome: Any, target: str, name: str, want: Any, raw: bytes | None = None) -> Any:
-    raw = _reply_payload(outcome, target, raw)
+def _decode_typed(outcome: Any, target: str, name: str, want: Any) -> Any:
+    raw = _reply_payload(outcome, target)
     call = f"{target}.{name}()"
     try:
         return convert_msgpack(raw, want)
@@ -291,12 +256,12 @@ def _decode_typed(outcome: Any, target: str, name: str, want: Any, raw: bytes | 
         raise OutcomeUnknown(f"{call} answered with malformed MessagePack: {exc}") from exc
 
 
-def _decode_batch(outcome: Any, target: str, expected: int, raw: bytes | None = None) -> list[Any]:
+def _decode_batch(outcome: Any, target: str, expected: int) -> list[Any]:
     if outcome.kind != _native.RPC_OUTCOME_REPLY:
         raise AssertionError("transport outcomes are handled before batch decoding")
     if outcome.status == _native.RPC_STATUS_SUCCESS:
         try:
-            results = loads(bytes(outcome.payload) if raw is None else raw)
+            results = loads(bytes(outcome.payload))
         except (msgspec.DecodeError, UnicodeError, ValueError, RecursionError) as exc:
             raise OutcomeUnknown(
                 f"{target} answered with an invalid batch response; item outcomes are unknown"
@@ -320,7 +285,7 @@ def _decode_batch(outcome: Any, target: str, expected: int, raw: bytes | None = 
     ):
         raise OutcomeUnknown(invalid)
     try:
-        results = loads(bytes(outcome.payload) if raw is None else raw)
+        results = loads(bytes(outcome.payload))
     except (msgspec.DecodeError, UnicodeError, ValueError, RecursionError) as exc:
         raise OutcomeUnknown(invalid) from exc
     if not isinstance(results, list) or len(results) != completed:
@@ -334,14 +299,13 @@ def _decode_batch(outcome: Any, target: str, expected: int, raw: bytes | None = 
 
 def _native_sync(
     handle: Any,
+    endpoint: str,
     name: str,
     body: bytes,
     request: str,
     timeout: float,
     batch_size: int | None,
-    blob_owners: tuple[Any, ...] = (),
 ) -> Any:
-    endpoint = _endpoint(handle)
     caller, seated = _caller
     outcome = _native.rpc_call_sync(
         endpoint,
@@ -352,7 +316,6 @@ def _native_sync(
         _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
-        blob_owners=blob_owners,
         caller_seated=seated,
     )
     if outcome.kind != _native.RPC_OUTCOME_REPLY:
@@ -369,29 +332,24 @@ def invoke(
     _batch_size: int | None = None,
     _return_type: Any = _RAW_RETURN,
 ) -> Any:
-    endpoint, body, request, _keepalive = _prepare(
-        handle, name, payload, batching=_batch_size is not None
-    )
+    endpoint, body, request = _prepare(handle, payload)
     del payload
-    _nudge(f"{name}() is sending", len(body), endpoint)
-    outcome = _native_sync(handle, name, body, request, timeout, _batch_size, _keepalive)
-    raw = bytes(outcome.payload)
-    _nudge(f"{handle.identity}.{name}() returned", len(raw), endpoint)
+    outcome = _native_sync(handle, endpoint, name, body, request, timeout, _batch_size)
     if _batch_size is not None:
-        return _decode_batch(outcome, handle.identity, _batch_size, raw)
+        return _decode_batch(outcome, handle.identity, _batch_size)
     if _return_type is not _RAW_RETURN:
-        return _decode_typed(outcome, handle.identity, name, _return_type, raw)
-    return _decode(outcome, handle.identity, raw)
+        return _decode_typed(outcome, handle.identity, name, _return_type)
+    return _decode(outcome, handle.identity)
 
 
 async def _await_native(
     handle: Any,
+    endpoint: str,
     name: str,
     body: bytes,
     request: str,
     timeout: float,
     batch_size: int | None,
-    blob_owners: tuple[Any, ...] = (),
 ) -> Any:
     loop = asyncio.get_running_loop()
     future: asyncio.Future[Any] = loop.create_future()
@@ -411,7 +369,7 @@ async def _await_native(
     ticket = _native.rpc_call_async(
         loop,
         complete,
-        _endpoint(handle),
+        endpoint,
         request,
         caller,
         handle.identity,
@@ -419,7 +377,6 @@ async def _await_native(
         _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
-        blob_owners=blob_owners,
         caller_seated=seated,
     )
     try:
@@ -441,19 +398,14 @@ async def ainvoke(
     _batch_size: int | None = None,
     _return_type: Any = _RAW_RETURN,
 ) -> Any:
-    endpoint, body, request, _keepalive = _prepare(
-        handle, name, payload, batching=_batch_size is not None
-    )
+    endpoint, body, request = _prepare(handle, payload)
     del payload
-    _nudge(f"{name}() is sending", len(body), endpoint)
-    outcome = await _await_native(handle, name, body, request, timeout, _batch_size, _keepalive)
-    raw = bytes(outcome.payload)
-    _nudge(f"{handle.identity}.{name}() returned", len(raw), endpoint)
+    outcome = await _await_native(handle, endpoint, name, body, request, timeout, _batch_size)
     if _batch_size is not None:
-        return _decode_batch(outcome, handle.identity, _batch_size, raw)
+        return _decode_batch(outcome, handle.identity, _batch_size)
     if _return_type is not _RAW_RETURN:
-        return _decode_typed(outcome, handle.identity, name, _return_type, raw)
-    return _decode(outcome, handle.identity, raw)
+        return _decode_typed(outcome, handle.identity, name, _return_type)
+    return _decode(outcome, handle.identity)
 
 
 @dataclass(frozen=True)

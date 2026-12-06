@@ -72,17 +72,13 @@ impl Config {
 fn member(pool: &str, id: u64) -> Beat {
     Beat {
         pool: pool.into(),
-        slot: None,
-        id,
+        slot: id,
         incarnation: 1,
         publication: Some(0),
-        policy: "churn".into(),
-        size: None,
         url: None,
         state: Value::Null,
         ready: true,
         leaving: false,
-        exclusive: false,
         methods: Vec::new(),
         watch: Vec::new(),
         seen: HashMap::new(),

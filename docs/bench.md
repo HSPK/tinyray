@@ -12,7 +12,6 @@ python bench.py --check               # 对着 bench-baseline.json 比，退化�
 python bench.py --only point_lookup rpc_batch
 python bench.py --only rpc_models     # dict、dataclass、类型化容器与手写转换
 python bench.py --only rust_service   # Rust handler 与 Python/GIL handler 对照
-python bench.py --only blobref        # 普通 bytes 与 Linux 同机 sealed memfd
 python bench.py --only filter_index   # 100/1,000/5,000 成员标量过滤冷/热路径
 python bench.py --only registry_connections  # 1000 成员持久连接与逐拍重连 A/B
 python bench.py --only idle_waiters    # 1000 个安静 watcher 是否被 heartbeat 惊醒
@@ -20,8 +19,8 @@ python bench.py --only discovery watch_wakeup --coalesce-ms 1
 ```
 
 每个场景都做特性探测：同一代 wire 里做不到的报 `n/a` 而不是崩掉。
-0.18 的原生注册中心和方法传输都是硬切换，没有 HTTP fallback；更老的 wheel
-要用与它配套的历史 benchmark 脚本。
+脚本、wheel、注册中心、Rust SDK 程序和 loadgen 应来自同一 checkout：注册协议 v5
+不支持旧客户端。复现历史数据时应使用配套的历史脚本和二进制，不能混部。
 
 已知缺失的功能标记为 `unsupported`；执行失败则报错并非零退出。`--check` 还会
 拒绝缺失指标、空比较、旧基线格式和不同的工作负载设置，不会把失败测量当成变快。
@@ -38,7 +37,8 @@ python bench.py --only discovery watch_wakeup --coalesce-ms 1
 操作逐个调用和合成一批的代价，不混淆请求数与操作数。`point_lookup` 使用最多
 5,000 个成员的稳定座位池，并把 `snapshot_ms`（只创建原生冻结视图）与
 `snapshot_materialize_ms`（第一次生成全部 Handle）分开；另报冻结视图的
-len/slot/get、已满足的 `wait(count)`、epoch 创建与 epoch 物化。state 路径同时
+len/slot/get、已满足的 `wait(count)` 和 `all_wait_ms`（人数条件已满足时，
+`all(wait=True, min=size)` 返回整份列表的耗时）。state 路径同时
 分开记录第一次批量解码（`all_state_ms` / `snapshot_state_ms`）和同一批 Handle
 再次直接读取 slot（`cached_all_state_ms` / `cached_snapshot_state_ms`）。
 5,000 成员五轮中位数分别为 4.8658 / 5.0067 ms 和 0.1648 / 0.2499 ms；
@@ -103,18 +103,6 @@ copy 为 1.693 us，旧 owned decode 为 81.782 us，约快 **48.5 倍**；1 MiB
 10 个。三次冷 join 为 0.94–1.18 ms，中位 1.02 ms。公共 `RpcRuntime` 也允许
 应用显式让多个 client/server 共用同一 worker pool。
 
-`blobref` 把一次创建复制、复用调用和映射访问分开报告。三轮中位数：
-
-| 16 MiB 拓扑 | 普通 bytes 调用 | 复用 BlobRef 调用 | Blob wire |
-|---|---:|---:|---:|
-| Python 同进程 | 24.446 ms | **0.329 ms** | 166 B |
-| Python 跨进程 | 24.630 ms | **0.311 ms** | 167 B |
-| Rust 同进程 | 160.679 ms | **0.150 ms** | 165 B |
-| Rust 跨进程 | 63.360 ms | **0.179 ms** | 168 B |
-
-普通 MessagePack 参数为 16,777,236 字节。BlobRef 创建是独立的一次复制（Python
-约 7 ms，Rust 同进程校准 12.8 ms）；之后的复用调用和 mmap 访问基本不随大小增长。
-
 注册中心的独立测量可构建运行 `crates/tinyray-registry/examples/perf_registry.rs`。
 它明确区分拥有数据的应答组装与原生 framed MessagePack/共享应答，不把前者冒充
 端到端吞吐。
@@ -141,7 +129,7 @@ Python 3.11.15、24-vCPU AMD EPYC，同机顺序比较 PyPI 0.17.0 wheel
 第一版硬切换记录的 64 KiB +105.3% 退化来自在 Python/Rust 边界把 bytes 直接提取
 成 `Vec<u8>`。所有三处边界改成 `PyBackedBytes` 后，三轮中位数变为 0.3758 ms；
 最终 MemberRef/Pydantic-free build 的三次复测为 0.4470 ms（仍比 0.17 快
-56.2%），没有越过既有回归门。1 MiB 的提示线及“只警告、不拒绝”语义不变，数据面仍应
+56.2%），没有越过既有回归门。数据面仍应
 传引用而不是把大块内容塞进控制面。
 
 0.18 不再提供 Pydantic benchmark 或 extra；`rpc_models` 的新三轮中位数只包含
@@ -151,13 +139,11 @@ Python 3.11.15、24-vCPU AMD EPYC，同机顺序比较 PyPI 0.17.0 wheel
 0.2675/0.2719/0.2763 ms，100 项 batch 为 0.4934 ms。旧 Pydantic workload 已删除，
 不能把它的 payload 大小与新 dataclass batch 直接作同工作量比较。
 
-后续完整审计发现 BlobRef 安全层曾让**没有 BlobRef** 的普通值也无条件创建
-thread-local encode/decode scope。改为先走无扩展快速路径、遇到 MessagePack
-extension 才重试受控路径后，五轮中位数为 0.681/0.781/0.911 us 和
-0.862/1.142 us；完整 plain/dataclass/typed RPC p50 为
+后续五轮实测中，plain/dataclass/typed 编码中位数为 0.681/0.781/0.911 us，
+dataclass/typed 恢复中位数为 0.862/1.142 us；完整 plain/dataclass/typed RPC p50 为
 0.2535/0.2605/0.2629 ms。上述五个 codec 固定成本现在都进入 benchmark gate。
 
-### 原生 Snapshot/Epoch 视图实测
+### 原生 Snapshot 视图实测
 
 同一台共享 24-vCPU 主机、同一份 0.18 原生 RPC 代码。原始架构结果取三轮中位数，
 最终 state 路径取五轮中位数。5,000 成员的 `snapshot()` 现在只创建缓存的
@@ -170,8 +156,6 @@ Arc-backed 原生视图；`snapshot().members` 单独量第一次 Handle 物化�
 | 5,000 成员 `all()` | 4.0622 ms | **1.3480 ms** | -66.8% |
 | 5,000 成员冻结视图 `len()` | — | **0.000230 ms** | 新指标 |
 | 5,000 成员冻结视图 `slot()` / `get()` | — | **0.000712 / 0.000611 ms** | 新指标 |
-| 5,000 成员 `epoch()` 创建 | — | **0.001664 ms** | 新指标 |
-| 1,000 成员 `epoch()` 创建 | 0.7953 ms | **0.001648 ms** | -99.8% |
 | 5,000 成员 `pool.slot()` / `pick()` | 0.002144 / 0.002214 ms | **0.001353 / 0.001373 ms** | 更快 |
 
 Handle 物化不复制 state。第一次访问全部 5,000 份 state 时，名单级批量编码和
@@ -186,10 +170,19 @@ Handle 物化不复制 state。第一次访问全部 5,000 份 state 时，名�
 
 ## 基线
 
-当前格式 2 基线取上面那台共享主机的三次 0.18 release 运行逐指标中位数；
+最初的格式 2 基线取上面那台共享主机 0.18 release 运行的逐指标中位数；
 calibration metadata 明确记录 `host_idle: false` 和当时的 load 范围。最后一次独立
 核对受监控指标全部通过。相对容差仍为 20%，叠加按噪声校准的绝对下限；
 亚毫秒 `flush()` 的绝对下限是 0.1 ms。
+
+`all_wait_ms` 是在更新后的 0.19.0 扩展、Python 3.13.18 上单独实测的。
+每轮计时 50 次热缓存调用：`all(wait=True, min=size)` 的人数条件已满足，
+耗时包含创建返回列表。其他基线值仍为历史测量。
+
+| 中位耗时（ms） | 100 个成员 | 1,000 个成员 | 5,000 个成员 |
+|---|---:|---:|---:|
+| `lookup_scaling`（3 轮） | 0.024681 | 0.225491 | 1.372011 |
+| `point_lookup`（5 轮） | 0.025097 | 0.223528 | 1.388232 |
 
 ### 早先的优化实测（0.16）
 
@@ -321,7 +314,6 @@ v0.12.0 是 25/40 快、HEAD 是 24/40 快，**完全一样**，v0.6.1 是 20/40
 | `update()` (µs) | 3.0 | 3.0 | 3.0 | 4.0 | 3.0 |
 | `flush()` p50 (ms) | 584 | 660 | 689 | 645 | 702 |
 | `all()` @1000 成员 (ms) | 1.543 | 1.521 | 1.566 | 1.562 | 1.557 |
-| `epoch()` @1000 (ms) | 1.567 | 1.572 | 1.670 | 1.607 | 1.615 |
 | `field_digest` @1000 (ms) | n/a | n/a | 0.102 | 0.108 | **0.097** |
 | `changes()` 唤醒 p50 (ms) | n/a | 50.99 | 51.18 | 51.02 | 50.98 |
 | `fields=` 挡掉 10 次无关变化 | n/a | n/a | 0 | 0 | 0 |
@@ -336,16 +328,15 @@ v0.12.0 是 25/40 快、HEAD 是 24/40 快，**完全一样**，v0.6.1 是 20/40
 
 **规模曲线（HEAD）：**
 
-| 成员数 | `all()` | `snapshot()` | `all(shard=)` | `field_digest` | `epoch()` |
-|---|---|---|---|---|---|
-| 10 | 0.018 | 0.017 | 0.006 | 0.001 | 0.020 |
-| 100 | 0.140 | 0.142 | 0.026 | 0.009 | 0.148 |
-| 1000 | 1.496 | 1.513 | 0.207 | 0.102 | 1.548 |
+| 成员数 | `all()` | `snapshot()` | `all(shard=)` | `field_digest` |
+|---|---|---|---|---|
+| 10 | 0.018 | 0.017 | 0.006 | 0.001 |
+| 100 | 0.140 | 0.142 | 0.026 | 0.009 |
+| 1000 | 1.496 | 1.513 | 0.207 | 0.102 |
 
 这些历史批量路径随 N 增长。两个比值值得记住：1000 成员时 `field_digest` 比整份快照便宜
 **15 倍**（0.102 对 1.513），八分之一命中的过滤比 `all()` 便宜 **7 倍**
 （0.207 对 1.496）—— 后者是因为匹配发生在序列化之前，在 Rust 侧做完。
-`epoch()` 只比 `snapshot()` 贵一点点：冻结一轮的代价就是取一次名单。
 
 `changes()` 的唤醒 51.0ms 和轮询式的发现延迟 50.9ms 一样 —— 说明这条路上
 花的全是"变化送到本地缓存"，被唤醒本身不要钱。`fields=` 在三个版本上都把

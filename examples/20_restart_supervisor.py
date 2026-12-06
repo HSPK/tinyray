@@ -24,8 +24,8 @@ from _harness import Fleet, role_main  # noqa: E402
 
 def run_env(argv: list[str]) -> None:
     name, die_after = argv[0], float(argv[1])
-    with tinyray.join("env", "churn") as me:
-        me.ready(name=name)
+    with tinyray.join("env", slot=0) as me:
+        me.publish({"name": name}, ready=True)
         if die_after:
             time.sleep(die_after)
             os._exit(1)
@@ -34,11 +34,11 @@ def run_env(argv: list[str]) -> None:
 
 def run_engine(argv: list[str]) -> None:
     name, die_after = argv[0], float(argv[1])
-    me = tinyray.join("engine", "serving")
+    me = tinyray.join("engine", slot=0)
     # A replacement is present long before it is useful. Until the weights are
     # loaded it must not be picked.
     time.sleep(0.8)
-    me.ready(name=name, model_version=5)
+    me.publish({"name": name, "model_version": 5}, ready=True)
     if die_after:
         time.sleep(die_after)
         os._exit(1)
@@ -48,16 +48,19 @@ def run_engine(argv: list[str]) -> None:
 
 def run_trainer(argv: list[str]) -> None:
     rank, die_after = int(argv[0]), float(argv[1])
-    with tinyray.join("trainer", "collective", slot=rank, size=2) as me:
-        me.ready()
-        ep = tinyray.pool("trainer").epoch(timeout=20)
+    with tinyray.join("trainer", slot=rank) as me:
+        me.publish(ready=True)
+        trainers = tinyray.pool("trainer")
+        members = trainers.all(wait=True, min=2, timeout=20)
         if die_after:
             time.sleep(die_after)
             os._exit(1)
         deadline = time.monotonic() + 10
-        while ep.valid and time.monotonic() < deadline:
+        while trainers.all() == members:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("trainer never observed the change of membership")
             time.sleep(0.05)
-        print(f"[trainer/{rank}] round valid={ep.valid}", flush=True)
+        print(f"[trainer/{rank}] ready trainers changed; ending this round", flush=True)
         time.sleep(0.5)
 
 
@@ -71,8 +74,8 @@ def driver() -> int:
         import tinyray as tr
 
         os.environ["TINYRAY_REGISTRY"] = fleet.endpoint
-        me = tr.join("supervisor", "churn")
-        me.ready()
+        me = tr.join("supervisor", slot=0)
+        me.publish(ready=True)
         pools = {n: tr.pool(n) for n in ("env", "engine", "trainer")}
         original_env = pools["env"].wait(name="e0", timeout=25)[0].identity
         original_engine = pools["engine"].wait(name="g0", timeout=25)[0].identity

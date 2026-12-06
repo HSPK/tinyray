@@ -11,12 +11,11 @@ use tokio::sync::Notify;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_takeover_fences_remaining_batch_items_and_returns_completed_results() {
     let timeout = Duration::from_secs(5);
+    let ttl = Duration::from_millis(400);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let registry = tokio::spawn(tinyray_registry::server::serve(
-        listener,
-        Arc::new(Registry::new(timeout)),
-    ));
+    let state = Arc::new(Registry::new(ttl));
+    let registry = tokio::spawn(tinyray_registry::server::serve(listener, state.clone()));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -42,11 +41,7 @@ async fn member_takeover_fences_remaining_batch_items_and_returns_completed_resu
             }
         })
         .unwrap();
-    let seat = || {
-        MemberBuilder::new(&endpoint, "workers")
-            .policy("stateful")
-            .slot(0)
-    };
+    let seat = || MemberBuilder::new(&endpoint, "workers", 0);
     let old = seat()
         .incarnation(1)
         .router(router)
@@ -71,8 +66,24 @@ async fn member_takeover_fences_remaining_batch_items_and_returns_completed_resu
     tokio::time::timeout(timeout, entered.notified())
         .await
         .unwrap();
-    let new = seat().incarnation(2).join_async(timeout).await.unwrap();
-    old.set_ready(true);
+    // Partition only the old member's registry connection, not its RPC server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replacement_endpoint = listener.local_addr().unwrap().to_string();
+    registry.abort();
+    assert!(registry.await.unwrap_err().is_cancelled());
+    let replacement_registry =
+        tokio::spawn(tinyray_registry::server::serve(listener, state.clone()));
+    tokio::time::sleep(ttl).await;
+    let new = MemberBuilder::new(replacement_endpoint, "workers", 0)
+        .incarnation(2)
+        .join_async(timeout)
+        .await
+        .unwrap();
+    let registry = tokio::spawn(tinyray_registry::server::serve(
+        TcpListener::bind(&endpoint).await.unwrap(),
+        state,
+    ));
+    old.publish::<()>(None, false, Some(true)).unwrap();
     assert!(matches!(
         old.flush_async(timeout).await,
         Err(MemberError::Refused(_))
@@ -91,4 +102,5 @@ async fn member_takeover_fences_remaining_batch_items_and_returns_completed_resu
     old.leave_async().await.unwrap();
     new.leave_async().await.unwrap();
     registry.abort();
+    replacement_registry.abort();
 }

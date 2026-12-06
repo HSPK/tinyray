@@ -141,17 +141,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             while Instant::now() < deadline {
                 let beat = Beat {
                     pool: "load".into(),
-                    slot: None,
-                    id: (offset + i) as u64,
+                    slot: (offset + i) as u64,
                     incarnation: 1,
                     publication: Some(0),
-                    policy: "churn".into(),
-                    size: None,
                     url: Some(format!("http://10.0.0.1:{}", 10000 + i)),
                     state: serde_json::json!({"shard": i % 8}),
                     ready: true,
                     leaving: false,
-                    exclusive: false,
                     methods: vec![],
                     watch: watch.clone(),
                     seen: seen.clone(),

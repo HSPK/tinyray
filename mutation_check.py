@@ -55,8 +55,6 @@ RS_SDK_SERVICE = "crates/tinyray/src/service.rs"
 RS_SDK_TRANSPORT = "crates/tinyray/src/transport.rs"
 RS_SDK_TRANSPORT_CLIENT = "crates/tinyray/src/transport/client.rs"
 RS_SDK_TRANSPORT_SERVER = "crates/tinyray/src/transport/server.rs"
-RS_BLOB = "crates/tinyray/src/blob.rs"
-RS_CLIENT_BLOB = "crates/tinyray-client/src/blob.rs"
 RS_REGISTRY_SERVER = "crates/tinyray-registry/src/server.rs"
 RS_STATE = "crates/tinyray-registry/src/state.rs"
 RS_LIB = "crates/tinyray-client/src/lib.rs"
@@ -64,8 +62,8 @@ PY_RPC = "python/tinyray/_rpc.py"
 
 # 同步和异步两条 until 的开头逐字相同，所以锚点必须带上后面那行才唯一。
 UNTIL_BOOTSTRAP = (
-    "        snap = self.snapshot()\n"
-    "        if predicate(snap):\n"
+    "        snap, cursor = self._until_start(since)\n"
+    "        if snap is not None and predicate(snap):\n"
     "            return snap\n"
     "        # Hand over the revision this snapshot stood at, so a change that\n"
 )
@@ -101,7 +99,7 @@ MUTANTS = [
     (
         "a departed tenure is forgotten, so a beat in flight revives it",
         RS_STATE,
-        "            p.gone.insert(b.id, (b.incarnation, now + self.ttl));",
+        "            p.gone.insert(b.slot, (b.incarnation, now + self.ttl));",
         "",
         "tests/registry/test_departures.py"
         "::test_a_beat_still_in_flight_cannot_undo_a_leave",
@@ -116,7 +114,7 @@ MUTANTS = [
     (
         "every parked watcher is woken at the same instant",
         "crates/tinyray-registry/src/server.rs",
-        "    let jitter = beat.id % (budget / 8 + 1);",
+        "    let jitter = beat.slot % (budget / 8 + 1);",
         "    let jitter = 0;",
         "tests/registry/test_long_poll.py"
         "::test_parked_watchers_do_not_all_come_back_at_once",
@@ -180,43 +178,43 @@ MUTANTS = [
         "::test_a_change_arrives_long_before_the_next_beat_would_have",
     ),
     (
-        "an exclusive seat is given away while somebody holds it",
+        "a live seat is given away while somebody holds it",
         RS_STATE,
-        "        let occupied = b.exclusive && stored.is_some_and(|cur| cur != b.incarnation);",
-        "        let occupied = false;",
+        "if other.is_some_and(|r| r.expires_at > now || b.leaving)",
+        "if other.is_some() && b.leaving",
         "tests/membership/test_seats.py"
-        "::test_exclusive_refuses_an_occupied_seat",
+        "::test_join_refuses_an_occupied_seat",
+    ),
+    (
+        "an expired seat stays occupied until the sweeper runs",
+        RS_STATE,
+        "if other.is_some_and(|r| r.expires_at > now || b.leaving)",
+        "if other.is_some()",
+        "cargo:tinyray-registry:state::tests::"
+        "a_renewed_lease_blocks_replacement_until_its_exact_deadline_without_a_sweep",
     ),
     (
         "a tenure below the high-water mark is let back in",
         RS_STATE,
-        "            || b.incarnation < watermark",
-        "            || false",
+        "straggler || watermark.is_some_and(|high| b.incarnation < high)",
+        "straggler",
         "tests/registry/test_departures.py"
         "::test_a_superseded_tenure_cannot_take_the_seat_back",
     ),
     (
-        "a stored tenure newer than the beat no longer supersedes it",
+        "the holder cannot renew its own tenure",
         RS_STATE,
-        "            || b.incarnation < watermark\n"
-        "            || stored.is_some_and(|cur| cur > b.incarnation);",
-        "            || b.incarnation < watermark;",
-        "tests/registry/test_wire_fields.py",
+        "let other = record.filter(|r| r.member.incarnation != b.incarnation);",
+        "let other = record;",
+        "cargo:tinyray-registry:a_heartbeat_renews_the_holder_s_own_lease",
     ),
     (
         "leaving does not take the member out of the fingerprint",
         RS_STATE,
         "                p.roster ^= r.member.roster_hash();\n"
-        "                p.bump(b.id, &mut deferred);",
-        "                p.bump(b.id, &mut deferred);",
+        "                p.bump(b.slot, &mut deferred);",
+        "                p.bump(b.slot, &mut deferred);",
         "tests/collectives/test_roster_fingerprint.py",
-    ),
-    (
-        "the pool's declared shape is never disagreed with",
-        RS_STATE,
-        ".then(|| disagreement(p, b))",
-        ".then(|| None::<String>)",
-        "tests/membership/test_pool_shape.py",
     ),
     (
         "expired members are never swept",
@@ -224,24 +222,6 @@ MUTANTS = [
         "                .filter(|(_, r)| r.expires_at <= now)",
         "                .filter(|(_, _r)| false)",
         "tests/membership/test_membership.py",
-    ),
-    (
-        "a frozen round is handed out as an editable list",
-        PY_INIT,
-        "            self._materialized = self._view.materialize(\n"
-        "                self._handle_cls._from_native, _StateBatch, immutable=True\n"
-        "            )\n"
-        "        return self._materialized\n\n"
-        "    @property\n"
-        "    def valid",
-        "            self._materialized = self._view.materialize(\n"
-        "                self._handle_cls._from_native, _StateBatch, immutable=False\n"
-        "            )\n"
-        "        return self._materialized\n\n"
-        "    @property\n"
-        "    def valid",
-        "tests/collectives/test_epochs.py"
-        "::test_a_frozen_round_cannot_be_edited",
     ),
     (
         "a snapshot is handed out as an editable list",
@@ -256,16 +236,8 @@ MUTANTS = [
         "            )\n"
         "        return self._materialized\n\n"
         "    def __len__",
-        "tests/collectives/test_epochs.py"
-        "::test_a_snapshot_cannot_be_edited_either",
-    ),
-    (
-        "a round never notices it has broken",
-        PY_INIT,
-        "        return self._c is _client and self._c.epoch_valid(self.pool, self.roster)",
-        "        return True",
-        "tests/collectives/test_epochs.py"
-        "::test_readiness_does_not_break_a_round_but_leaving_does",
+        "tests/discovery/test_native_views.py"
+        "::test_a_snapshot_cannot_be_edited",
     ),
     (
         "any advertise value is accepted whole",
@@ -316,14 +288,6 @@ MUTANTS = [
         "::test_the_context_can_sit_anywhere_in_the_signature",
     ),
     (
-        "the oversize nudge goes back to a fixed stack depth",
-        "python/tinyray/_rpc.py",
-        "        stacklevel=_app_stacklevel(),",
-        "        stacklevel=4,",
-        "tests/rpc/test_payloads.py"
-        "::test_the_oversize_nudge_points_at_the_line_that_made_the_call",
-    ),
-    (
         "an async handle sends its calls synchronously",
         "python/tinyray/_rpc.py",
         "    _send = staticmethod(ainvoke)",
@@ -341,22 +305,18 @@ MUTANTS = [
         "until() waits instead of checking what is already true",
         PY_INIT,
         UNTIL_BOOTSTRAP,
-        "        snap = self.snapshot()\n"
+        "        snap, cursor = self._until_start(since)\n"
         "        # Hand over the revision this snapshot stood at, so a change that\n",
         "tests/discovery/test_waiting.py"
         "::test_until_returns_at_once_when_it_is_already_true",
     ),
     (
-        "wait_departure watches the seat instead of the tenure",
+        "until interprets a missing first roster as empty",
         PY_INIT,
-        "        result = _wait_native(\n"
-        "            self._c,\n"
-        "            self._c.departure_waiter(self._name, identity),",
-        "        result = _wait_native(\n"
-        "            self._c,\n"
-        '            self._c.departure_waiter(self._name, f"{self._name}/0#0"),',
-        "tests/discovery/test_waiting.py"
-        "::test_wait_departure_says_no_rather_than_hanging",
+        "        view = self._c.snapshot_view(self._name)\n",
+        "        view = self._c.snapshot_view(self._name, empty_if_missing=True)\n",
+        "tests/discovery/test_native_views.py"
+        "::test_until_only_checks_real_snapshots_within_its_timeout",
     ),
     (
         "await_ready blocks the event loop",
@@ -375,18 +335,18 @@ MUTANTS = [
         "::test_await_ready_holds_no_executor_thread",
     ),
     (
-        "update() asserts readiness like ready() did",
+        "state-only publications assert readiness",
         PY_INIT,
-        "            self._c.set_state_only(raw)\n            self._state = merged",
-        "            self._c.set_state(raw, True)\n            self._state = merged",
+        "            self._c.set_state(raw, ready)",
+        "            self._c.set_state(raw, True if ready is None else ready)",
         "tests/membership/test_readiness.py"
         "::test_update_publishes_without_touching_readiness",
     ),
     (
-        "replace() asserts readiness",
+        "replacing leaves keys from a previous publication",
         PY_INIT,
-        "            self._c.set_state_only(raw)\n            self._state = fresh",
-        "            self._c.set_state(raw, True)\n            self._state = fresh",
+        "            base = {} if replace else self._state",
+        "            base = self._state",
         "tests/membership/test_readiness.py"
         "::test_replace_takes_keys_back_without_touching_readiness",
     ),
@@ -407,7 +367,7 @@ MUTANTS = [
         "::test_leave_ends_live_watchers",
     ),
     (
-        "achanges() goes back to an executor thread",
+        "awatch() goes back to an executor thread",
         PY_INIT,
         "            raise StopAsyncIteration\n            await bell.wait(ms / 1000)",
         "            raise StopAsyncIteration\n"
@@ -424,14 +384,6 @@ MUTANTS = [
         "        try:\n            await asyncio.wait_for(fut, timeout)",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_a_cancel_beats_a_bell_that_rang_in_the_same_tick",
-    ),
-    (
-        "wait_replacement returns any occupant, not a new tenure",
-        RS_MEMBERSHIP_WAIT,
-        "                        .is_none_or(|identity| !identity_matches(&self.pool, member, identity))",
-        "                        .is_none_or(|_identity| true)",
-        "tests/discovery/test_watch_lifecycle.py"
-        "::test_wait_replacement_names_the_new_tenure",
     ),
     (
         "republishing the same state nudges the heartbeat anyway",
@@ -506,12 +458,12 @@ MUTANTS = [
         "::test_an_unknown_feature_is_an_error_not_a_false",
     ),
     (
-        "joining an out-of-date registry says nothing",
-        PY_INIT,
-        "        if missing:\n            required = max",
-        "        if False:\n            required = max",
+        "a v5 heartbeat accepts a pre-v5 registry acknowledgment",
+        "crates/tinyray-proto/src/sync.rs",
+        "if ack.protocol < 5 {",
+        "if false {",
         "tests/registry/test_capabilities.py"
-        "::test_wanting_more_than_the_registry_has_says_so_instead_of_degrading_quietly",
+        "::test_client_checks_the_protocol_of_a_successful_beat_ack",
     ),
     (
         "await_fenced goes back to an executor thread",
@@ -543,7 +495,7 @@ MUTANTS = [
         "        if not fut.done():\n            fut.set_result(None)",
         "        if not fut.done():\n            fut.set_exception(asyncio.TimeoutError())",
         "tests/discovery/test_watch_lifecycle.py"
-        "::test_achanges_with_a_timeout_ends_rather_than_raises",
+        "::test_awatch_with_a_timeout_ends_rather_than_raises",
     ),
     (
         "a fenced stream ends quietly, like a timeout",
@@ -572,8 +524,8 @@ MUTANTS = [
     (
         "a field-scoped watch yields on everything anyway",
         PY_INIT,
-        "self._c.watch_view(self._pool._name, self._fields, self._digest)",
-        "self._c.watch_view(self._pool._name, self._fields, None)",
+        "self._fields, self._digest, baseline=self._seen is None",
+        "self._fields, None, baseline=self._seen is None",
         "tests/discovery/test_watch_lifecycle.py"
         "::test_a_watch_on_named_fields_ignores_the_rest",
     ),
@@ -620,8 +572,8 @@ MUTANTS = [
     (
         "a process-wide shape cache keeps bound handlers alive",
         "python/tinyray/_serve.py",
-        "def _shape(fn: Callable[..., Any]) -> _MethodShape:",
-        "from functools import cache\n@cache\ndef _shape(fn: Callable[..., Any]) -> _MethodShape:",
+        "def _shape(fn: Callable[..., Any], name: str) -> _MethodShape:",
+        "from functools import cache\n@cache\ndef _shape(fn: Callable[..., Any], name: str) -> _MethodShape:",
         "tests/membership/test_membership.py"
         "::test_leaving_lets_go_of_what_it_was_serving",
     ),
@@ -691,47 +643,6 @@ MUTANTS = [
         "::test_a_child_forked_while_the_lock_was_held_can_still_watch",
     ),
     (
-        "the blocking replacement wait only sees what comes next",
-        PY_INIT,
-        "        waiter = self._c.replacement_waiter(self._name, seat, was, capture)\n"
-        "        result = _wait_native(self._c, waiter, deadline)\n"
-        "        if result[0] == _WAIT_FENCED:\n"
-        "            _fenced_wait(self._name)\n"
-        "        if result[0] != _WAIT_READY or result[1] is None:\n"
-        "            return None\n"
-        "        return result[1].slot(seat, self._handle_cls._from_native)",
-        "        with self.changes(timeout=timeout) as w:\n"
-        "            for snap in w:\n"
-        "                now = snap.slot(seat)\n"
-        "                if now is not None and now.identity != was:\n"
-        "                    return now\n"
-        "        return None",
-        "tests/discovery/test_watch_lifecycle.py"
-        "::test_a_replacement_that_already_happened_is_not_missed",
-    ),
-    (
-        "the async replacement wait only sees what comes next",
-        PY_INIT,
-        "        result = await _await_native(\n"
-        "            self._c,\n"
-        "            self._c.replacement_waiter(self._name, seat, was, capture),\n"
-        "            deadline,\n"
-        "        )\n"
-        "        if result[0] == _WAIT_FENCED:\n"
-        "            _fenced_wait(self._name)\n"
-        "        if result[0] != _WAIT_READY or result[1] is None:\n"
-        "            return None\n"
-        "        return result[1].slot(seat, self._handle_cls._from_native)",
-        "        async with self.achanges(timeout=timeout) as w:\n"
-        "            async for snap in w:\n"
-        "                now = snap.slot(seat)\n"
-        "                if now is not None and now.identity != was:\n"
-        "                    return now\n"
-        "        return None",
-        "tests/discovery/test_watch_lifecycle.py"
-        "::test_a_replacement_that_already_happened_is_not_missed",
-    ),
-    (
         "a bell outlives the loop it belongs to",
         PY_RPC,
         "            if got is None or got.is_closed():",
@@ -762,22 +673,6 @@ MUTANTS = [
         "    finally:\n        pass",
         "tests/membership/test_identity_and_fencing.py"
         "::test_a_caller_can_pin_one_name_across_retries",
-    ),
-    (
-        "a world of zero seats is accepted",
-        PY_INIT,
-        "    if size is not None and not 1 <= size <= _MAX_SEAT:",
-        "    if False:",
-        "tests/membership/test_pool_shape.py"
-        "::test_a_world_of_zero_seats_is_refused",
-    ),
-    (
-        "a seat outside the world is accepted",
-        PY_INIT,
-        "    if slot is not None and size is not None and slot >= size:",
-        "    if False:",
-        "tests/membership/test_pool_shape.py"
-        "::test_a_seat_outside_the_world_is_refused",
     ),
     (
         "a launcher variable is taken whatever its value",
@@ -824,17 +719,17 @@ MUTANTS = [
     (
         "until subscribes from now instead of from the snapshot it looked at",
         PY_INIT,
-        "        with self.changes(\n            since=snap.revision if since is None else since,",
-        "        with self.changes(\n            since=None if since is None else since,",
+        "        with self.watch(\n            since=cursor,",
+        "        with self.watch(\n            since=None,",
         "tests/discovery/test_waiting.py"
         "::test_until_hands_the_revision_over_without_leaving_a_gap",
     ),
     (
         "auntil subscribes from now instead of from the snapshot it looked at",
         PY_INIT,
-        "        watch = self.achanges(\n"
-        "            since=snap.revision if since is None else since,",
-        "        watch = self.achanges(\n            since=None if since is None else since,",
+        "        watch = self.awatch(\n"
+        "            since=cursor,",
+        "        watch = self.awatch(\n            since=None,",
         "tests/discovery/test_waiting.py"
         "::test_auntil_hands_the_revision_over_as_well",
     ),
@@ -962,34 +857,26 @@ MUTANTS = [
     (
         "auntil hands the watch a fresh budget instead of what is left",
         PY_INIT,
-        "        watch = self.achanges(\n"
-        "            since=snap.revision if since is None else since,\n"
+        "        watch = self.awatch(\n"
+        "            since=cursor,\n"
         "            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),\n"
         "        )",
-        "        watch = self.achanges(\n"
-        "            since=snap.revision if since is None else since, timeout=timeout\n"
+        "        watch = self.awatch(\n"
+        "            since=cursor, timeout=timeout\n"
         "        )",
         "tests/discovery/test_waiting.py"
         "::test_the_budget_is_a_deadline_not_an_allowance_on_top",
     ),
     (
-        "the client's own fingerprint is not the registry's hash",
-        RS_MEMBERSHIP_CACHE,
-        "let roster = members.iter().fold(0, |h, m| h ^ m.roster_hash());",
-        "let roster = members.iter().fold(0u64, |h, m| h.wrapping_add(m.roster_hash()));",
-        "tests/collectives/test_roster_fingerprint.py"
-        "::test_the_clients_own_fingerprint_agrees_with_the_registrys",
-    ),
-    (
         "the header names a different tenure than the member holds",
         PY_INIT,
-        "        _rpc.set_identity(member.identity, seated=slot is not None)",
-        "        _rpc.set_identity(_identity(pool, slot, ident, incarnation - 1), seated=slot is not None)",
+        "        _rpc.set_identity(member.identity, seated=True)",
+        "        _rpc.set_identity(_identity(pool, slot, incarnation - 1), seated=True)",
         "tests/membership/test_identity_and_fencing.py"
         "::test_one_spelling_of_the_fencing_token",
     ),
     (
-        "taking a seat does not release the parked beat of the member losing it",
+        "a departure does not wake the parked heartbeat of the former holder",
         RS_STATE,
         "                    bell.notify_one();",
         "                    let _ = bell;",
@@ -1014,14 +901,6 @@ MUTANTS = [
         "    )",
         "tests/membership/test_membership.py"
         "::test_lookup_before_join_is_explicit",
-    ),
-    (
-        "the async replacement wait names the synchronous one in its error",
-        PY_INIT,
-        'self._replacement_target(slot, identity, "await_replacement")',
-        'self._replacement_target(slot, identity, "wait_replacement")',
-        "tests/discovery/test_watch_lifecycle.py"
-        "::test_wait_replacement_wants_exactly_one_of_slot_or_identity",
     ),
     (
         "a class bound on the served object is published as a method",
@@ -1101,22 +980,6 @@ MUTANTS = [
         "::test_a_list_of_registries_is_refused_instead_of_dialled",
     ),
     (
-        "a fenced epoch trusts its unchanged cached fingerprint",
-        PY_INIT,
-        "return self._c is _client and self._c.epoch_valid(self.pool, self.roster)",
-        "return True",
-        "tests/collectives/test_epochs.py"
-        "::test_fencing_invalidates_epochs_even_without_a_final_cache_refresh",
-    ),
-    (
-        "a fenced member may open another epoch",
-        PY_INIT,
-        "    def _check_fenced(self) -> None:\n        if not self._c.accepted:",
-        "    def _check_fenced(self) -> None:\n        if False:",
-        "tests/collectives/test_epochs.py"
-        "::test_fencing_invalidates_epochs_even_without_a_final_cache_refresh",
-    ),
-    (
         "a rejoin keeps the old client's event-loop bell",
         PY_INIT,
         "reuse=lambda bell: bell._client is client,",
@@ -1141,34 +1004,10 @@ MUTANTS = [
         "::test_nonfinite_state_is_rejected_without_poisoning_the_member",
     ),
     (
-        "ready commits Python state before native validation",
+        "publish commits Python state before native validation",
         PY_INIT,
-        "            self._c.set_state(raw, True)\n            self._state = merged",
-        "            self._state = merged\n            self._c.set_state(raw, True)",
-        "tests/membership/test_state.py"
-        "::test_native_state_rejection_also_preserves_python_state",
-    ),
-    (
-        "update commits Python state before native validation",
-        PY_INIT,
-        "            self._c.set_state_only(raw)\n            self._state = merged",
-        "            self._state = merged\n            self._c.set_state_only(raw)",
-        "tests/membership/test_state.py"
-        "::test_native_state_rejection_also_preserves_python_state",
-    ),
-    (
-        "replace commits Python state before native validation",
-        PY_INIT,
-        "            self._c.set_state_only(raw)\n            self._state = fresh",
-        "            self._state = fresh\n            self._c.set_state_only(raw)",
-        "tests/membership/test_state.py"
-        "::test_native_state_rejection_also_preserves_python_state",
-    ),
-    (
-        "set_ready commits Python state before native validation",
-        PY_INIT,
-        "            self._c.set_state(raw, True)\n            self._state = fresh",
-        "            self._state = fresh\n            self._c.set_state(raw, True)",
+        "            self._c.set_state(raw, ready)\n            self._state = snapshot",
+        "            self._state = snapshot\n            self._c.set_state(raw, ready)",
         "tests/membership/test_state.py"
         "::test_native_state_rejection_also_preserves_python_state",
     ),
@@ -1263,7 +1102,7 @@ MUTANTS = [
         "            (!require_ready || member.ready).then(|| member.clone())",
         "            Some(member.clone())",
         "tests/discovery/test_fast_lookups.py"
-        "::test_duplicate_slots_choose_the_lowest_eligible_wire_id",
+        "::test_single_member_lookups_never_materialize_the_roster",
     ),
     (
         "native snapshots survive a changed publication",
@@ -1395,9 +1234,9 @@ MUTANTS.extend(
         (
             "a complete sync response is never returned to the pool",
             RS_SDK_TRANSPORT_CLIENT,
-            "            let _ = sender.send(Ok(ReceivedRpcReply { reply, _ack: ack }));\n"
+            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));\n"
             "            if close {",
-            "            let _ = sender.send(Ok(ReceivedRpcReply { reply, _ack: ack }));\n"
+            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));\n"
             "            if true {",
             "tests/rpc/test_transport.py"
             "::test_sync_calls_return_a_complete_connection_to_the_native_pool",
@@ -1515,7 +1354,7 @@ MUTANTS.extend(
         (
             "dataclass arguments rebuild a generic MessagePack object graph",
             "python/tinyray/_serve.py",
-            "        if raw and self._shape_for(name, fn).raw_inputs:",
+            "        if raw and self._shapes[name].raw_inputs:",
             "        if False:",
             "tests/rpc/test_models.py"
             "::test_typed_dataclass_rpc_skips_generic_object_graphs",
@@ -1523,45 +1362,21 @@ MUTANTS.extend(
         (
             "arbitrary-size integers stop using the reserved extension",
             PY_MSGPACK,
-            "        except OverflowError:\n"
-            "            encoded = _encoder.encode(_prepare_bigints(value, set()))",
-            "        except ():\n"
-            "            encoded = _encoder.encode(_prepare_bigints(value, set()))",
+            "    except OverflowError:\n"
+            "        return _encoder.encode(_prepare_bigints(value, set()))",
+            "    except ():\n"
+            "        return _encoder.encode(_prepare_bigints(value, set()))",
             "tests/rpc/test_codecs.py"
             "::test_arbitrary_size_python_integers_round_trip_as_values_and_keys",
         ),
         (
-            "ordinary MessagePack encoding always opens BlobRef tracking",
-            PY_MSGPACK,
-            "    try:\n"
-            "        return _fast_encoder.encode(value), ()\n"
-            "    except (_BlobScopeRequired, OverflowError):\n"
-            "        return _encode_with_blob_scope(value)",
-            "    return _encode_with_blob_scope(value)",
-            "tests/rpc/test_codecs.py"
-            "::test_ordinary_values_skip_blob_tracking_scopes",
-        ),
-        (
-            "ordinary MessagePack decoding always opens BlobRef tracking",
-            PY_MSGPACK,
-            "    try:\n"
-            "        return fast_decoder.decode(raw)\n"
-            "    except _BlobScopeRequired:\n"
-            "        return _decode_with_scope(decoder, raw)",
-            "    return _decode_with_scope(decoder, raw)",
-            "tests/rpc/test_codecs.py"
-            "::test_ordinary_values_skip_blob_tracking_scopes",
-        ),
-        (
             "framework dataclasses are silently encoded as standard dataclasses",
             PY_MSGPACK,
-            "def dumps(value: Any) -> bytes:\n"
-            '    """Encode one application value with native MessagePack semantics."""\n'
             "    _reject_pydantic_values(value)\n"
-            "    return _encode_prepared(value)[0]",
-            "def dumps(value: Any) -> bytes:\n"
-            '    """Encode one application value with native MessagePack semantics."""\n'
-            "    return _encode_prepared(value)[0]",
+            "    try:\n"
+            "        return _encoder.encode(value)",
+            "    try:\n"
+            "        return _encoder.encode(value)",
             "tests/rpc/test_codecs.py"
             "::test_framework_model_objects_and_types_are_explicitly_unsupported",
         ),
@@ -1647,49 +1462,12 @@ MUTANTS.extend(
         ),
         (
             "method connections ignore their per-server admission limit",
-            RS_SDK_TRANSPORT_SERVER,
-            "    let server = server.clone().try_acquire_owned().ok()?;",
-            "    let server = Arc::new(Semaphore::new(1))\n"
+            RS_SDK_TRANSPORT,
+            "    let local = local.clone().try_acquire_owned().ok()?;",
+            "    let local = Arc::new(Semaphore::new(1))\n"
             "        .try_acquire_owned()\n"
             "        .ok()?;",
             "cargo:tinyray:transport::server::tests::connection_admission_is_global_and_per_server",
-        ),
-        (
-            "bulk method frames stop charging the per-server byte budget",
-            RS_SDK_TRANSPORT,
-            "            endpoint\n"
-            "                .bulk_bytes\n"
-            "                .clone()\n"
-            "                .try_acquire_many_owned(permits)\n"
-            "                .ok()?,",
-            "            endpoint\n"
-            "                .bulk_bytes\n"
-            "                .clone()\n"
-            "                .try_acquire_many_owned(1)\n"
-            "                .ok()?,",
-            "cargo:tinyray:transport::server::tests::bulk_server_frames_cannot_consume_the_small_control_frame_reserve",
-        ),
-        (
-            "bulk method frames stop charging the process byte budget",
-            RS_SDK_TRANSPORT,
-            "            global\n"
-            "                .bulk_bytes\n"
-            "                .clone()\n"
-            "                .try_acquire_many_owned(permits)\n"
-            "                .ok()?,",
-            "            global\n"
-            "                .bulk_bytes\n"
-            "                .clone()\n"
-            "                .try_acquire_many_owned(1)\n"
-            "                .ok()?,",
-            "cargo:tinyray:transport::server::tests::bulk_server_frame_bytes_are_bounded_globally",
-        ),
-        (
-            "bulk method reservations can consume the small control-frame reserve",
-            RS_SDK_TRANSPORT,
-            "    let (global_bytes, endpoint_bytes) = if length <= SMALL_FRAME_MAX_BYTES {",
-            "    let (global_bytes, endpoint_bytes) = if false {",
-            "cargo:tinyray:transport::server::tests::bulk_server_frames_cannot_consume_the_small_control_frame_reserve",
         ),
         (
             "method RPC accepts 256 MiB frames again",
@@ -1721,7 +1499,7 @@ MUTANTS.extend(
         (
             "a malformed extension map key escapes as an internal listener failure",
             "python/tinyray/_serve.py",
-            "            except (BlobError, TypeError) as exc:\n"
+            "            except TypeError as exc:\n"
             "                return _reply(\n"
             "                    _native.RPC_STATUS_CALLER_FAULT,\n"
             '                    error_type="TypeError",\n'
@@ -1734,7 +1512,7 @@ MUTANTS.extend(
         (
             "a malformed extension batch key escapes as an internal listener failure",
             "python/tinyray/_serve.py",
-            "        except (BlobError, TypeError) as exc:\n"
+            "        except TypeError as exc:\n"
             "            return _reply(\n"
             "                _native.RPC_STATUS_CALLER_FAULT,\n"
             '                error_type="TypeError",\n'
@@ -1828,7 +1606,7 @@ MUTANTS.extend(
             "        )\n"
             "        snapshot._handle_cls = handle_cls",
             "tests/discovery/test_native_views.py"
-            "::test_snapshot_and_epoch_materialize_handles_only_when_requested",
+            "::test_snapshot_materializes_handles_only_when_requested",
         ),
         (
             "native Handles eagerly copy state during construction",
@@ -1854,7 +1632,7 @@ MUTANTS.extend(
             "            self._state = state\n"
             "            return state",
             "tests/discovery/test_native_views.py"
-            "::test_snapshot_and_epoch_materialize_handles_only_when_requested",
+            "::test_snapshot_materializes_handles_only_when_requested",
         ),
         (
             "a roster state batch decodes again for every Handle",
@@ -1878,8 +1656,8 @@ MUTANTS.extend(
         (
             "native count waits accept fewer members than requested",
             RS_MEMBERSHIP_WAIT,
-            "                let ready = cached.is_some() && (matched as i128) >= *target;",
-            "                let ready = true;",
+            "let ready = cached.is_some() && (matched as i128) >= self.target;",
+            "let ready = cached.is_some();",
             "tests/discovery/test_native_views.py"
             "::test_built_in_waits_bypass_python_predicate_and_roster_loops",
         ),
@@ -1889,13 +1667,13 @@ MUTANTS.extend(
             "    pub fn frozen(&self, require_ready: bool) -> FrozenPool {\n"
             "        FrozenPool {\n"
             "            members: self.native(require_ready),\n"
-            "            roster: self.roster,\n"
-            "            version: self.version,",
+            "            version: self.version,\n"
+            "            revision: self.revision,",
             "    pub fn frozen(&self, require_ready: bool) -> FrozenPool {\n"
             "        FrozenPool {\n"
             "            members: self.native(require_ready),\n"
-            "            roster: self.roster,\n"
-            "            version: 0,",
+            "            version: self.version,\n"
+            "            revision: 0,",
             "tests/discovery/test_native_views.py"
             "::test_native_views_remain_frozen_and_state_copies_stay_isolated",
         ),
@@ -1984,7 +1762,7 @@ MUTANTS.extend(
             "            _ = peer_shutdown => break,\n"
             "            _ = requests.join_next(), if !requests.is_empty() => continue,\n"
             "            frame = read_server_frame_after_first(",
-            "cargo:tinyray:blob_capable_rust_transport_preserves_128_concurrent_raw_calls",
+            "cargo:tinyray:ordinary_raw_128_way_multiplexing_keeps_frame_boundaries",
         ),
         (
             "Rust batch items are dispatched out of order",
@@ -2005,395 +1783,14 @@ MUTANTS.extend(
             RS_SDK_TRANSPORT_CLIENT,
             "match tokio::time::timeout_at(deadline, &mut receive).await {",
             "match tokio::time::timeout_at(deadline + Duration::from_secs(60), &mut receive).await {",
-            "cargo:tinyray:late_abandoned_blob_replies_are_acked_and_connection_stays_reusable",
-        ),
-        (
-            "BlobRef descriptors skip the Linux boot identity check",
-            RS_BLOB,
-            "        if self.boot != boot_fingerprint()? {",
-            "        if false {",
-            "tests/rpc/test_blobref.py"
-            "::test_descriptor_rejects_boot_inode_fd_size_and_reuse",
-        ),
-        (
-            "BlobRef descriptors skip the inode reuse check",
-            RS_BLOB,
-            "            if metadata.ino() != self.inode {",
-            "            if false {",
-            "tests/rpc/test_blobref.py"
-            "::test_descriptor_rejects_boot_inode_fd_size_and_reuse",
-        ),
-        (
-            "BlobRef descriptors skip the mapping size bound",
-            RS_BLOB,
-            "        check_size(self.size, maximum)?;",
-            "",
-            "tests/rpc/test_blobref.py"
-            "::test_descriptor_rejects_boot_inode_fd_size_and_reuse",
-        ),
-        (
-            "BlobRef receivers accept an unsealed descriptor",
-            RS_BLOB,
-            "            if seals < 0 || seals & REQUIRED_SEALS != REQUIRED_SEALS {",
-            "            if false {",
-            "tests/rpc/test_blobref.py"
-            "::test_descriptor_rejects_boot_inode_fd_size_and_reuse",
-        ),
-        (
-            "BlobRef mappings request write access",
-            RS_BLOB,
-            "                libc::PROT_READ,",
-            "                libc::PROT_READ | libc::PROT_WRITE,",
-            "tests/rpc/test_blobref.py"
-            "::test_blobref_is_read_only_zero_copy_and_explicit_bytes_copy",
-        ),
-        (
-            "BlobRef MessagePack decoding eagerly copies payload bytes",
-            PY_MSGPACK,
-            "        blob = BlobRef.from_descriptor(raw)\n"
-            "        if state is not None:\n"
-            '            state["cache"][raw] = blob\n'
-            "        return blob",
-            "        blob = BlobRef.from_descriptor(raw)\n"
-            "        if state is not None:\n"
-            '            state["cache"][raw] = blob\n'
-            "        return bytes(blob)",
-            "tests/rpc/test_blobref.py"
-            "::test_blobref_messagepack_is_explicit_and_regular_bytes_are_unchanged",
-        ),
-        (
-            "outgoing RPC drops temporary BlobRef lifetime retention",
-            PY_RPC,
-            "    body, keepalive = dumps_with_blob_refs(payload)",
-            "    body, _ = dumps_with_blob_refs(payload)\n"
-            "    keepalive = ()",
-            "tests/rpc/test_blobref.py"
-            "::test_async_cancellation_retains_temporary_blob_until_delayed_decode",
-        ),
-        (
-            "Python BlobRef decoding skips the per-message count limit",
-            PY_MSGPACK,
-            '            if state["refs"] > _MAX_BLOB_REFS_PER_MESSAGE:',
-            "            if False:",
-            "tests/rpc/test_blobref.py"
-            "::test_decoder_deduplicates_descriptors_and_bounds_count_and_bytes",
-        ),
-        (
-            "Python BlobRef decoding skips the aggregate mapped-byte limit",
-            PY_MSGPACK,
-            "                if mapped > _MAX_BLOB_MAPPED_BYTES_PER_MESSAGE:",
-            "                if False:",
-            "tests/rpc/test_blobref.py"
-            "::test_decoder_deduplicates_descriptors_and_bounds_count_and_bytes",
-        ),
-        (
-            "Python BlobRef decoding maps duplicate descriptors repeatedly",
-            PY_MSGPACK,
-            '            cached = state["cache"].get(raw)\n'
-            "            if cached is not None:\n"
-            "                return cached._clone()",
-            "            cached = None\n"
-            "            if cached is not None:\n"
-            "                return cached._clone()",
-            "tests/rpc/test_blobref.py"
-            "::test_decoder_deduplicates_descriptors_and_bounds_count_and_bytes",
-        ),
-        (
-            "Rust BlobRef decoding skips the per-message count limit",
-            RS_BLOB,
-            "        if state.refs > state.limits.max_refs {",
-            "        if false {",
-            "cargo:tinyray",
-        ),
-        (
-            "Rust BlobRef decoding skips the aggregate mapped-byte limit",
-            RS_BLOB,
-            "        if state.mapped_bytes > state.limits.max_mapped_bytes {",
-            "        if false {",
-            "cargo:tinyray",
-        ),
-        (
-            "Rust BlobRef decoding maps duplicate descriptors repeatedly",
-            RS_BLOB,
-            "            if let Some(inner) = resources.cache.get(&key).and_then(Weak::upgrade) {\n"
-            "                return Ok(BlobRef {\n"
-            "                    inner: Some(inner),\n"
-            "                    decoded_handle,\n"
-            "                });\n"
-            "            }",
-            "            if let Some(inner) = None::<Arc<BlobInner>> {\n"
-            "                return Ok(BlobRef {\n"
-            "                    inner: Some(inner),\n"
-            "                    decoded_handle,\n"
-            "                });\n"
-            "            }",
-            "cargo:tinyray",
-        ),
-        (
-            "public BlobRef descriptor opens skip the process handle bound",
-            RS_BLOB,
-            "    if resources.handles >= MAX_DECODED_BLOB_HANDLES {",
-            "    if false {",
-            "tests/rpc/test_blobref.py"
-            "::test_public_from_descriptor_is_process_bounded",
-        ),
-        (
-            "Python RPC abandons delivered BlobRef owners",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            state.abandoned.insert(request_id.to_string(), blob_owners);",
-            "            state.abandoned.insert(\n"
-            "                request_id.to_string(),\n"
-            "                RpcBlobOwners::track(Vec::new()).unwrap(),\n"
-            "            );",
-            "tests/rpc/test_blobref.py"
-            "::test_async_cancellation_retains_temporary_blob_until_delayed_decode",
-        ),
-        (
-            "Rust RPC abandons delivered BlobRef owners",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            state.abandoned.insert(request_id.to_string(), blob_owners);",
-            "            state.abandoned.insert(\n"
-            "                request_id.to_string(),\n"
-            "                RpcBlobOwners::track(Vec::new()).unwrap(),\n"
-            "            );",
-            "cargo:tinyray",
-        ),
-        (
-            "forwarded BlobRef descriptors keep the original owner fd",
-            RS_BLOB,
-            "        #[cfg(target_os = \"linux\")]\n"
-            "        {\n"
-            "            let mut descriptor = inner.descriptor.clone();\n"
-            "            descriptor.owner_pid = std::process::id();\n"
-            "            descriptor.fd = inner.file.as_raw_fd();\n"
-            "            Ok(descriptor)\n"
-            "        }",
-            "        #[cfg(target_os = \"linux\")]\n"
-            "        {\n"
-            "            Ok(inner.descriptor.clone())\n"
-            "        }",
-            "tests/rpc/test_blobref.py"
-            "::test_exported_child_blobref_serializes_child_owned_descriptor",
-        ),
-        (
-            "BlobRef tokens use deterministic zero bytes instead of getrandom",
-            RS_BLOB,
-            "            fill_token(&mut token)?;",
-            "            token.fill(0);",
-            "cargo:tinyray",
-        ),
-        (
-            "BlobRef descriptor validation skips the header token",
-            RS_BLOB,
-            "        && header[8..24] == descriptor.token",
-            "        && true",
-            "tests/rpc/test_blobref.py"
-            "::test_descriptor_rejects_boot_inode_fd_size_and_reuse",
-        ),
-        (
-            "Python serialization misses nested BlobRef owners",
-            PY_MSGPACK,
-            '            state["owners"].append(value)',
-            "            pass",
-            "tests/rpc/test_blobref.py"
-            "::test_async_cancellation_retains_temporary_blob_until_delayed_decode",
-        ),
-        (
-            "native BlobRef construction skips fork registration",
-            RS_CLIENT_BLOB,
-            "        states.push(Arc::downgrade(&state));",
-            "",
-            "tests/rpc/test_blobref.py"
-            "::test_public_blobref_constructors_are_registered_for_fork_cleanup",
-        ),
-        (
-            "service replies drop BlobRef owners before acknowledgement",
-            RS_SDK_TRANSPORT_SERVER,
-            "            connection_for_request.admit_blob_response(&mut reply, blob_owners);",
-            "            connection_for_request.admit_blob_response(&mut reply, Vec::new());",
-            "tests/rpc/test_blobref.py"
-            "::test_blob_response_ack_releases_temporary_service_owners",
-        ),
-        (
-            "BlobRef replies skip the per-reply owner-count limit",
-            RS_SDK_TRANSPORT_SERVER,
-            "        if unique.len() > self.max_blob_refs_per_reply {",
-            "        if false {",
-            "cargo:tinyray",
-        ),
-        (
-            "BlobRef replies skip the per-reply byte limit",
-            RS_SDK_TRANSPORT_SERVER,
-            "        if bytes > self.max_blob_bytes_per_reply {",
-            "        if false {",
-            "cargo:tinyray",
-        ),
-        (
-            "outstanding BlobRef replies skip count admission",
-            RS_SDK_TRANSPORT,
-            "        if state.refs.checked_add(refs)? > self.max_refs",
-            "        if false",
-            "cargo:tinyray",
-        ),
-        (
-            "outstanding BlobRef replies skip byte admission",
-            RS_SDK_TRANSPORT,
-            "            || state.bytes.checked_add(bytes)? > self.max_bytes",
-            "            || false",
-            "cargo:tinyray",
-        ),
-        (
-            "Rust raw replies acknowledge BlobRefs before caller decoding",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            _ack: self._ack,",
-            "            _ack: None,",
-            "cargo:tinyray",
-        ),
-        (
-            "fork reset leaves native-only RPC BlobRef owners alive",
-            RS_RPC,
-            "    if let Some(inherited) = slot.take() {\n"
-            "        inherited.abandon_after_fork();\n"
-            "        std::mem::forget(inherited);\n"
-            "    }",
-            "    if let Some(inherited) = slot.take() {\n"
-            "        std::mem::forget(inherited);\n"
-            "    }",
-            "tests/rpc/test_blobref.py"
-            "::test_fork_clears_native_pending_blob_owners_before_runtime_forget",
-        ),
-        (
-            "forked BlobRef serialization keeps the parent pid",
-            RS_BLOB,
-            "        #[cfg(target_os = \"linux\")]\n"
-            "        {\n"
-            "            let mut descriptor = inner.descriptor.clone();\n"
-            "            descriptor.owner_pid = std::process::id();\n"
-            "            descriptor.fd = inner.file.as_raw_fd();\n"
-            "            Ok(descriptor)\n"
-            "        }",
-            "        #[cfg(target_os = \"linux\")]\n"
-            "        {\n"
-            "            Ok(inner.descriptor.clone())\n"
-            "        }",
-            "cargo:tinyray",
+            "tests/rpc/test_outcomes.py::test_a_timeout_refuses_to_claim_it_never_arrived",
         ),
         (
             "Rust MessagePack decoding accepts trailing bytes",
-            RS_BLOB,
-            "    if decoder.get_ref().position() != bytes.len() as u64 {",
+            RS_WIRE,
+            "    if consumed != bytes.len() {",
             "    if false {",
-            "cargo:tinyray",
-        ),
-        (
-            "BlobRef file ingestion mutates the caller cursor",
-            RS_BLOB,
-            "    file.read_at(data, offset)",
-            "    let mut shared = file.try_clone()?;\n"
-            "    shared.seek(SeekFrom::Start(offset))?;\n"
-            "    std::io::Read::read(&mut shared, data)",
-            "cargo:tinyray",
-        ),
-        (
-            "BlobRef file ingestion misses truncation",
-            RS_BLOB,
-            "        if count == 0 {\n"
-            "            return Err(BlobError::Invalid(\n"
-            '                "source file changed while creating BlobRef".into(),\n'
-            "            ));\n"
-            "        }",
-            "        if count == 0 {\n"
-            "            break;\n"
-            "        }",
-            "cargo:tinyray",
-        ),
-        (
-            "BlobRef response acknowledgements do not release owners",
-            RS_SDK_TRANSPORT_SERVER,
-            "        self.requests.lock().unwrap().blobs.remove(request_id);",
-            "        let _ = request_id;",
-            "tests/rpc/test_blobref.py"
-            "::test_blob_response_ack_releases_temporary_service_owners",
-        ),
-        (
-            "Rust client idle eviction ignores guarded BlobRef replies",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            if reply.blob_refs {\n"
-            "                state.guarded_replies.insert(reply.request_id.clone());\n"
-            "            }\n            state.last_activity = TokioInstant::now();",
-            "            state.last_activity = TokioInstant::now();",
-            "cargo:tinyray:raw_reply_guard_holds_blob_owner_until_decode_or_drop",
-        ),
-        (
-            "Python client idle eviction ignores guarded BlobRef replies",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            if reply.blob_refs {\n"
-            "                state.guarded_replies.insert(reply.request_id.clone());\n"
-            "            }\n            state.last_activity = TokioInstant::now();",
-            "            state.last_activity = TokioInstant::now();",
-            "tests/rpc/test_blobref.py"
-            "::test_native_raw_reply_guard_survives_client_and_server_idle_deadlines",
-        ),
-        (
-            "server idle expiry ignores unacknowledged BlobRef replies",
-            RS_SDK_TRANSPORT_SERVER,
-            "let blob_deadline = connection.blob_deadline();",
-            "let blob_deadline = None::<TokioInstant>;",
-            "cargo:tinyray",
-        ),
-        (
-            "Python partial batch missing-method drops completed BlobRef owners",
-            "python/tinyray/_serve.py",
-            '                    message=f"no method {name!r}",\n'
-            "                    batch_index=index,\n"
-            "                    completed=index,\n"
-            "                    blob_owners=tuple(blob_owners),",
-            '                    message=f"no method {name!r}",\n'
-            "                    batch_index=index,\n"
-            "                    completed=index,",
-            "tests/rpc/test_blobref.py"
-            "::test_partial_batch_missing_method_keeps_completed_blob",
-        ),
-        (
-            "Python partial batch fencing drops completed BlobRef owners",
-            "python/tinyray/_serve.py",
-            '                    message=f"{self.identity} is held by a later tenure",\n'
-            "                    batch_index=index,\n"
-            "                    completed=index,\n"
-            "                    blob_owners=tuple(blob_owners),",
-            '                    message=f"{self.identity} is held by a later tenure",\n'
-            "                    batch_index=index,\n"
-            "                    completed=index,",
-            "tests/rpc/test_blobref.py"
-            "::test_partial_batch_fencing_keeps_completed_blob",
-        ),
-        (
-            "Rust non-success conversion drops the BlobRef ACK guard",
-            RS_SDK_TRANSPORT_CLIENT,
-            "        _blob_ack: ack,",
-            "        _blob_ack: None,",
-            "cargo:tinyray",
-        ),
-        (
-            "Python late abandoned BlobRef replies omit their ACK",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            if reply.blob_refs {\n"
-            "                self.send_blob_ack(&reply.request_id);\n"
-            "            }\n"
-            "            if close {",
-            "            if close {",
-            "tests/rpc/test_blobref.py"
-            "::test_late_blob_replies_are_acked_after_timeout_and_async_cancellation",
-        ),
-        (
-            "Rust late abandoned BlobRef replies omit their ACK",
-            RS_SDK_TRANSPORT_CLIENT,
-            "            if reply.blob_refs {\n"
-            "                self.send_blob_ack(&reply.request_id);\n"
-            "            }\n"
-            "            if close {",
-            "            if close {",
-            "cargo:tinyray:late_abandoned_blob_replies_are_acked_and_connection_stays_reusable",
+            "cargo:tinyray-proto:malformed_messagepack_is_not_an_envelope",
         ),
         (
             "Python pending connects are not registered before await",
@@ -2473,18 +1870,6 @@ MUTANTS.extend(
             "cargo:tinyray:public_discovery_views_filter_freeze_wait_and_track_replacements",
         ),
         (
-            "Rust discovery epochs never invalidate",
-            RS_SDK_DISCOVERY,
-            "    pub fn valid(&self) -> bool {\n"
-            "        self.shared\n"
-            "            .epoch_valid(self.snapshot.pool(), self.snapshot.roster())\n"
-            "    }",
-            "    pub fn valid(&self) -> bool {\n"
-            "        true\n"
-            "    }",
-            "cargo:tinyray:public_discovery_views_filter_freeze_wait_and_track_replacements",
-        ),
-        (
             "Rust server copies the decoded RPC payload twice",
             RS_SDK_TRANSPORT_SERVER,
             "        payload: Arc::from(request.payload),",
@@ -2495,7 +1880,7 @@ MUTANTS.extend(
         (
             "Rust MemberBuilder creates a second client runtime",
             RS_SDK_MEMBER,
-            "        let client = rpc_runtime.member_client(&identity, self.slot.is_some());",
+            "        let client = rpc_runtime.member_client(&identity, true);",
             "        let client = Client::new(crate::ClientConfig {\n"
             "            worker_threads: self.rpc_worker_threads,\n"
             "        })?;",
@@ -2517,18 +1902,11 @@ MUTANTS.extend(
             "::test_rust_workspace_keeps_core_membership_and_sdk_layers_separate",
         ),
         (
-            "collective seats can bypass the registry ownership key",
+            "the registry reports a different member ID than the occupied slot",
             RS_STATE,
-            "tinyray_proto::collective_seat_error(&b.policy, b.id, b.slot)",
-            "None::<String>",
-            "cargo:tinyray-registry:collective_beats_cannot_fill_a_world_with_absent_or_duplicate_slots",
-        ),
-        (
-            "a matching fingerprint hides missing or duplicate collective ranks",
-            RS_MEMBERSHIP_SHARED,
-            "!view.members.valid_collective_seats(view.size)",
-            "false",
-            "cargo:tinyray-membership:tests::collective_epoch_validates_ranks_even_when_the_fingerprint_matches",
+            "                id: b.slot,",
+            "                id: b.incarnation,",
+            "tests/registry/test_wire_fields.py::test_slot_is_reported_as_both_slot_and_id",
         ),
         (
             "loadgen waits beyond the run deadline for a silent registry",
@@ -2554,7 +1932,7 @@ MUTANTS.extend(
         (
             "Rust admits an oversized publication before checking the registry limit",
             RS_SDK_MEMBER,
-            "if serialized_len(&state, MAX_STATE).is_none() {",
+            "if serialized_len(state, MAX_STATE).is_none() {",
             "if false {",
             "cargo:tinyray:membership_rejects_invalid_publications_without_losing_the_last_good_state",
         ),
@@ -2579,7 +1957,7 @@ MUTANTS.extend(
             "a member that lost its seat still executes the next batch item",
             RS_SDK_SERVICE,
             "            if let Err(error) = check() {\n"
-            "                return batch_error(error, completed, blob_owners, index);\n"
+            "                return batch_error(error, completed, index);\n"
             "            }\n",
             "",
             "cargo:tinyray:member_takeover_fences_remaining_batch_items_and_returns_completed_results",
@@ -2594,7 +1972,7 @@ MUTANTS.extend(
         (
             "the idle socket timeout cuts off a live handler",
             RS_SDK_TRANSPORT_SERVER,
-            "requests\n                .is_empty()\n                .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
+            "requests\n            .is_empty()\n            .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
             "Some(TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
             "cargo:tinyray:transport::server::lifecycle_tests::waiting_for_the_next_frame_does_not_time_out_an_active_call",
         ),
@@ -2609,7 +1987,7 @@ MUTANTS.extend(
             "an idle socket gets a second frame budget after the first byte",
             RS_SDK_TRANSPORT_SERVER,
             "let deadline = deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));",
-            "let deadline = blob_deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));",
+            "let deadline = frame_deadline;",
             "cargo:tinyray:transport::server::lifecycle_tests::partial_frame_cannot_extend_the_idle_read_deadline",
         ),
     ]

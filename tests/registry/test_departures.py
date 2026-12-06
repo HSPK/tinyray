@@ -11,13 +11,11 @@ from tests.support.registry_wire import beat as registry_beat
 from tests.support.registry_wire import debug_pools
 
 
-def _beat(endpoint: str, **kw) -> dict:
+def _beat(endpoint: str, *, slot: int, **kw) -> dict:
     body = dict(
         pool="t",
-        id=0,
-        slot=0,
+        slot=slot,
         incarnation=1,
-        policy="stateful",
         url=None,
         state={},
         ready=True,
@@ -39,26 +37,29 @@ def test_a_superseded_tenure_cannot_take_the_seat_back(registry):
     high-water mark. Otherwise the process that was replaced only has to wait
     for its replacement to die."""
     ep = registry.endpoint
-    _beat(ep, incarnation=1)
-    _beat(ep, incarnation=2)
-    assert _beat(ep, incarnation=1)["accepted"] is False
+    assert _beat(ep, slot=0, incarnation=1)["accepted"]
+    assert _beat(ep, slot=0, incarnation=1, leaving=True)["accepted"]
+    assert _beat(ep, slot=0, incarnation=2)["accepted"]
+    assert _beat(ep, slot=0, incarnation=1)["accepted"] is False
 
     deadline = time.monotonic() + registry.ttl_ms / 1000 * 3 + 2
     while _pools(ep)["t"]["members"] and time.monotonic() < deadline:
         time.sleep(0.05)
     assert _pools(ep)["t"]["members"] == 0, "the replacement should have expired"
 
-    assert _beat(ep, incarnation=1)["accepted"] is False, "the ghost came back"
+    assert _beat(ep, slot=0, incarnation=1)["accepted"] is False, "the ghost came back"
     assert _pools(ep)["t"]["members"] == 0
 
 
 def test_leaving_with_a_mismatched_tenure_keeps_the_fingerprint_clean(registry):
-    """XOR-ing out the beat's tenure instead of the stored one would leave the
-    roster permanently wrong, and a wrong roster voids rounds forever."""
+    """Even a newer stranger's goodbye cannot remove the holder or change the roster."""
     ep = registry.endpoint
-    _beat(ep, pool="r", id=7, incarnation=10)
-    assert _pools(ep)["r"]["roster"] != 0
-    _beat(ep, pool="r", id=7, incarnation=99, leaving=True)
+    _beat(ep, pool="r", slot=7, incarnation=10)
+    before = _pools(ep)["r"]
+    assert before["roster"] != 0
+    assert not _beat(ep, pool="r", slot=7, incarnation=99, leaving=True)["accepted"]
+    assert _pools(ep)["r"] == before
+    assert _beat(ep, pool="r", slot=7, incarnation=10, leaving=True)["accepted"]
     assert _pools(ep)["r"]["roster"] == 0
 
 
@@ -73,11 +74,9 @@ def test_a_beat_still_in_flight_cannot_undo_a_leave(registry):
     机制：注册表把刚离开的任期记住一个租约的时间，之后带着那个任期来的心跳一律
     当幽灵。用 `Client` 直接指定任期就能确定地送出这样一拍。
     """
-    # 座位号得落在世界里 —— 写这条测试时随手挑了 4242 配 size=1，被后来加的
-    # 形状校验当场拦下。座位是 0 号，id 就是 0，补那一拍照样构造得出来。
-    ident = 0
-    with tinyray.join("late", "stateful", slot=ident, size=1) as me:
-        me.ready()
+    ident = 4242
+    with tinyray.join("late", slot=ident) as me:
+        me.publish(ready=True)
         tenure = me.incarnation
         pool = tinyray.pool("late")
         assert len(pool.wait(count=1, timeout=15)) == 1
@@ -93,11 +92,8 @@ def test_a_beat_still_in_flight_cannot_undo_a_leave(registry):
     straggler = _tinyray.Client(
         endpoint=registry.endpoint,
         pool="late",
-        id=ident,
         incarnation=tenure,
-        policy="stateful",
         slot=ident,
-        size=1,
     )
     try:
         straggler.start()

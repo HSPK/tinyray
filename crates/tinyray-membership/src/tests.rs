@@ -27,9 +27,7 @@ fn delta(version: u64, full: bool, changed: Vec<Member>, removed: Vec<u64>) -> P
     PoolDelta {
         version,
         roster: changed.iter().fold(0, |h, m| h ^ m.roster_hash()),
-        policy: "stateful".into(),
         methods: vec!["ping".into()],
-        size: Some(4),
         changed,
         removed,
         full,
@@ -37,13 +35,7 @@ fn delta(version: u64, full: bool, changed: Vec<Member>, removed: Vec<u64>) -> P
 }
 
 fn decoded(c: &CachedPool, require_ready: bool) -> Vec<Member> {
-    let (raw, fingerprint) = c.serialized(require_ready);
-    let members: Vec<Member> = rmp_serde::from_slice(&raw).unwrap();
-    assert_eq!(
-        fingerprint,
-        members.iter().fold(0, |h, m| h ^ m.roster_hash())
-    );
-    members
+    rmp_serde::from_slice(&c.serialized(require_ready)).unwrap()
 }
 
 #[test]
@@ -423,68 +415,6 @@ fn native_wait_handoff_cannot_miss_a_change_before_subscription() {
 }
 
 #[test]
-fn epoch_waits_for_the_ready_view_fingerprint_not_only_the_count() {
-    let shared = Arc::new(shared());
-    let mut cached = CachedPool::default();
-    cached.apply(&delta(
-        1,
-        true,
-        vec![member(1, Some(0), true), member(2, Some(1), false)],
-        vec![],
-    ));
-    shared.cache.write().unwrap().insert("p".into(), cached);
-    let blocked = shared.wait_epoch("p", Some(1), Duration::ZERO);
-    assert_eq!(blocked.status, WaitStatus::Mismatch);
-    assert_eq!(blocked.found, 1);
-    assert!(blocked.mismatched);
-
-    let second = member(2, Some(1), true);
-    let mut update = delta(2, false, vec![second.clone()], vec![]);
-    update.roster = member(1, Some(0), true).roster_hash() ^ second.roster_hash();
-    shared
-        .cache
-        .write()
-        .unwrap()
-        .get_mut("p")
-        .unwrap()
-        .apply(&update);
-    let ready = shared.wait_epoch("p", Some(1), Duration::ZERO);
-    assert_eq!(ready.status, WaitStatus::Ready);
-    assert_eq!(ready.view.unwrap().members.len(), 2);
-}
-
-#[test]
-fn collective_epoch_validates_ranks_even_when_the_fingerprint_matches() {
-    let shared = shared();
-    for (ranks, minimum, expected) in [
-        (vec![(0, Some(0)), (1, Some(0))], None, WaitStatus::Mismatch),
-        (vec![(0, Some(0)), (1, None)], None, WaitStatus::Mismatch),
-        (vec![(0, Some(0)), (2, Some(2))], None, WaitStatus::Mismatch),
-        (vec![(1, Some(1))], Some(1), WaitStatus::Ready),
-        (vec![(0, Some(0)), (1, Some(1))], None, WaitStatus::Ready),
-    ] {
-        let members = ranks
-            .into_iter()
-            .map(|(id, slot)| member(id, slot, true))
-            .collect();
-        let mut d = delta(1, true, members, vec![]);
-        d.policy = "collective".into();
-        d.size = Some(2);
-        shared
-            .cache
-            .write()
-            .unwrap()
-            .entry("p".into())
-            .or_default()
-            .apply(&d);
-        assert_eq!(
-            shared.wait_epoch("p", minimum, Duration::ZERO).status,
-            expected
-        );
-    }
-}
-
-#[test]
 fn no_change_beats_reuse_derived_data_but_full_resyncs_do_not() {
     let mut c = CachedPool::default();
     c.apply(&delta(1, true, vec![member(90, Some(0), true)], vec![]));
@@ -615,7 +545,6 @@ fn restart_and_refusal_do_not_leak_stale_indices_or_snapshots() {
         version: String::new(),
         ttl_ms: 2000,
         accepted,
-        refused: None,
         pools: HashMap::from([("p".into(), d)]),
     };
     assert!(
@@ -785,7 +714,6 @@ fn successful_ack(epoch: u64) -> BeatAck {
         version: env!("CARGO_PKG_VERSION").into(),
         ttl_ms: 2000,
         accepted: true,
-        refused: None,
         pools: HashMap::new(),
     }
 }
@@ -820,19 +748,7 @@ async fn complete_beats_reuse_one_tracked_connection() {
                 .is_err()
         );
     });
-    let shared = Arc::new(Shared::new(
-        endpoint,
-        "p".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        0,
-    ));
+    let shared = Arc::new(Shared::new(endpoint, "p".into(), 1, 1, None, Vec::new(), 0));
     let (beat, _) = shared.compose();
     let (_, connection) = post(shared.clone(), &beat, Duration::from_secs(1), None)
         .await
@@ -876,19 +792,7 @@ async fn cancelled_and_mismatched_replies_cannot_reach_the_next_beat() {
         let (mut fresh, _) = listener.accept().await.unwrap();
         answer_one(&mut fresh, 2, 0).await;
     });
-    let shared = Arc::new(Shared::new(
-        endpoint,
-        "p".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        0,
-    ));
+    let shared = Arc::new(Shared::new(endpoint, "p".into(), 1, 1, None, Vec::new(), 0));
     let (beat, _) = shared.compose();
 
     {
@@ -929,19 +833,7 @@ async fn timed_out_reply_on_a_reused_stream_reconnects_before_retry() {
         let (mut fresh, _) = listener.accept().await.unwrap();
         answer_one(&mut fresh, 3, 0).await;
     });
-    let shared = Arc::new(Shared::new(
-        endpoint,
-        "p".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        0,
-    ));
+    let shared = Arc::new(Shared::new(endpoint, "p".into(), 1, 1, None, Vec::new(), 0));
     let (beat, _) = shared.compose();
     let (_, connection) = post(shared.clone(), &beat, Duration::from_secs(1), None)
         .await
@@ -985,19 +877,7 @@ async fn malformed_reply_on_a_reused_stream_reconnects_before_retry() {
         let (mut fresh, _) = listener.accept().await.unwrap();
         answer_one(&mut fresh, 4, 0).await;
     });
-    let shared = Arc::new(Shared::new(
-        endpoint,
-        "p".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        0,
-    ));
+    let shared = Arc::new(Shared::new(endpoint, "p".into(), 1, 1, None, Vec::new(), 0));
     let (beat, _) = shared.compose();
     let (_, connection) = post(shared.clone(), &beat, Duration::from_secs(1), None)
         .await
@@ -1043,19 +923,7 @@ async fn registry_reply_body_keeps_the_exchange_deadline() {
 }
 
 pub(super) fn shared() -> Shared {
-    Shared::new(
-        "127.0.0.1:1".into(),
-        "p".into(),
-        1,
-        1,
-        "churn".into(),
-        None,
-        None,
-        None,
-        Vec::new(),
-        false,
-        50,
-    )
+    Shared::new("127.0.0.1:1".into(), "p".into(), 1, 1, None, Vec::new(), 50)
 }
 
 #[test]
@@ -1089,7 +957,6 @@ fn a_pool_cursor_survives_resync_without_becoming_a_wire_position() {
         version: String::new(),
         ttl_ms: 2000,
         accepted: true,
-        refused: None,
         pools: HashMap::from([("p".into(), d)]),
     };
     let roster = |version, tenure, full| {
@@ -1120,8 +987,6 @@ fn a_pool_cursor_survives_resync_without_becoming_a_wire_position() {
     let found = waiter.check(true);
     assert_eq!(found.version, new.revision);
     assert_eq!(found.view.unwrap().revision, new.revision);
-    let epoch = s.wait_epoch("p", Some(1), Duration::ZERO);
-    assert_eq!(epoch.view.unwrap().revision, new.revision);
 
     assert!(!s.apply(&ack(2, roster(2, 2, true))).1);
     assert_eq!(view().revision, new.revision);
@@ -1140,15 +1005,12 @@ fn a_late_ack_does_not_roll_back_a_newer_cached_publication() {
         version: String::new(),
         ttl_ms: 2000,
         accepted: true,
-        refused: None,
         pools: HashMap::from([(
             "p".into(),
             PoolDelta {
                 version,
                 roster: 1,
-                policy: "churn".into(),
                 methods: Vec::new(),
-                size: None,
                 changed: vec![Member {
                     id: 1,
                     slot: None,

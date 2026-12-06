@@ -21,20 +21,21 @@ PEERS = 3
 
 
 def run_peer(argv: list[str]) -> None:
-    name = argv[0]
+    slot = int(argv[0])
+    name = f"p{slot}"
 
     class Peer:
         def ping(self) -> str:
             return name
 
-    with tinyray.join("peer", "churn", serves=Peer()) as me:
-        me.ready(name=name)
+    with tinyray.join("peer", slot=slot, serves=Peer()) as me:
+        me.publish({"name": name}, ready=True)
         time.sleep(12)
 
 
 def run_observer(_: list[str]) -> None:
-    with tinyray.join("observer", "churn") as me:
-        me.ready()
+    with tinyray.join("observer", slot=0) as me:
+        me.publish(ready=True)
         peers = tinyray.pool("peer")
         before = peers.wait(count=PEERS, timeout=20)
         print(f"[observer] sees {len(before)} peers", flush=True)
@@ -86,7 +87,7 @@ def run_observer(_: list[str]) -> None:
 def driver() -> int:
     with Fleet(ttl_ms=2000) as fleet:
         for i in range(PEERS):
-            fleet.spawn(__file__, "peer", f"p{i}", label=f"peer{i}")
+            fleet.spawn(__file__, "peer", i, label=f"peer{i}")
         time.sleep(0.5)
         import subprocess
 

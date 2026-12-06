@@ -33,9 +33,46 @@ struct ClientInner {
     connections_opened: AtomicU64,
     connection_admission: Arc<Semaphore>,
     inflight: Arc<Semaphore>,
-    frames: Arc<FrameBudgets>,
     blocking: Mutex<()>,
     fds: FdTable,
+}
+
+// Typed call variants differ only in how they encode the request payload.
+macro_rules! typed_client_call {
+    ($sync:ident, $asynchronous:ident, ($($arg:ident: $req:ident)?), $payload:expr) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $sync<$($req: Serialize,)? Res: DeserializeOwned>(
+            &self,
+            endpoint: impl Into<String>,
+            target: impl Into<String>,
+            method: impl Into<String>,
+            caller: impl Into<String>,
+            request_id: impl Into<String>,
+            $($arg: &$req,)?
+            timeout: Duration,
+        ) -> Result<Res, CallError> {
+            let payload = $payload?;
+            self.call_raw(endpoint, target, method, caller, request_id, payload, timeout)?
+                .decode_typed()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub async fn $asynchronous<$($req: Serialize + Sync,)? Res: DeserializeOwned>(
+            &self,
+            endpoint: impl Into<String>,
+            target: impl Into<String>,
+            method: impl Into<String>,
+            caller: impl Into<String>,
+            request_id: impl Into<String>,
+            $($arg: &$req,)?
+            timeout: Duration,
+        ) -> Result<Res, CallError> {
+            let payload = $payload?;
+            self.call_raw_async(endpoint, target, method, caller, request_id, payload, timeout)
+                .await?
+                .decode_typed()
+        }
+    };
 }
 
 impl Client {
@@ -61,11 +98,6 @@ impl Client {
                 connections_opened: AtomicU64::new(0),
                 connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
                 inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PROCESS)),
-                frames: Arc::new(FrameBudgets::new(
-                    MAX_INFLIGHT_PROCESS,
-                    GLOBAL_SMALL_FRAME_BUDGET_BYTES,
-                    GLOBAL_BULK_FRAME_BUDGET_BYTES,
-                )),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
             })),
@@ -99,11 +131,6 @@ impl Client {
                 connections_opened: AtomicU64::new(0),
                 connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
                 inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PROCESS)),
-                frames: Arc::new(FrameBudgets::new(
-                    MAX_INFLIGHT_PROCESS,
-                    GLOBAL_SMALL_FRAME_BUDGET_BYTES,
-                    GLOBAL_BULK_FRAME_BUDGET_BYTES,
-                )),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
             })),
@@ -131,35 +158,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<ReceivedRawReply, CallError> {
         let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let received = require_success(self.request_delivery(
-            request,
-            endpoint.into(),
-            timeout,
-            Vec::new(),
-        )?)?;
-        Ok(received.into_raw())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_raw_with_blob_owners(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        payload: Vec<u8>,
-        blob_owners: Vec<BlobRef>,
-        timeout: Duration,
-    ) -> Result<ReceivedRawReply, CallError> {
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let received = require_success(self.request_delivery(
-            request,
-            endpoint.into(),
-            timeout,
-            blob_owners,
-        )?)?;
-        Ok(received.into_raw())
+        self.request(request, endpoint.into(), timeout)?.into_raw()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,218 +173,20 @@ impl Client {
         timeout: Duration,
     ) -> Result<ReceivedRawReply, CallError> {
         let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let received = require_success(
-            self.request_delivery_async(request, endpoint.into(), timeout, Vec::new())
-                .await?,
-        )?;
-        Ok(received.into_raw())
+        self.request_async(request, endpoint.into(), timeout)
+            .await?
+            .into_raw()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn call_raw_with_blob_owners_async(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        payload: Vec<u8>,
-        blob_owners: Vec<BlobRef>,
-        timeout: Duration,
-    ) -> Result<ReceivedRawReply, CallError> {
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let received = require_success(
-            self.request_delivery_async(request, endpoint.into(), timeout, blob_owners)
-                .await?,
-        )?;
-        Ok(received.into_raw())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_typed<Req: Serialize, Res: DeserializeOwned>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        request: &Req,
-        timeout: Duration,
-    ) -> Result<Res, CallError> {
-        let (payload, blob_owners) = encode_with_blob_owners(request)
-            .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(self.request_delivery(
-            request,
-            endpoint.into(),
-            timeout,
-            blob_owners,
-        )?)?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn call_typed_async<Req, Res>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        request: &Req,
-        timeout: Duration,
-    ) -> Result<Res, CallError>
-    where
-        Req: Serialize + Sync,
-        Res: DeserializeOwned,
-    {
-        let (payload, blob_owners) = encode_with_blob_owners(request)
-            .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(
-            self.request_delivery_async(request, endpoint.into(), timeout, blob_owners)
-                .await?,
-        )?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_arg<Req: Serialize, Res: DeserializeOwned>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        request: &Req,
-        timeout: Duration,
-    ) -> Result<Res, CallError> {
-        let (payload, blob_owners) = encode_with_blob_owners(&OneArgRef {
-            args: [request],
-            kwargs: HashMap::<String, ()>::new(),
-        })
-        .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(self.request_delivery(
-            request,
-            endpoint.into(),
-            timeout,
-            blob_owners,
-        )?)?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn call_arg_async<Req, Res>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        request: &Req,
-        timeout: Duration,
-    ) -> Result<Res, CallError>
-    where
-        Req: Serialize + Sync,
-        Res: DeserializeOwned,
-    {
-        let (payload, blob_owners) = encode_with_blob_owners(&OneArgRef {
-            args: [request],
-            kwargs: HashMap::<String, ()>::new(),
-        })
-        .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(
-            self.request_delivery_async(request, endpoint.into(), timeout, blob_owners)
-                .await?,
-        )?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
-
-    pub fn call_no_args<Res: DeserializeOwned>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Res, CallError> {
-        let payload = rmp_serde::to_vec_named(&NoArgsRef {
-            args: Vec::<()>::new(),
-            kwargs: HashMap::<String, ()>::new(),
-        })
-        .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(self.request_delivery(
-            request,
-            endpoint.into(),
-            timeout,
-            Vec::new(),
-        )?)?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
-
-    pub async fn call_no_args_async<Res: DeserializeOwned>(
-        &self,
-        endpoint: impl Into<String>,
-        target: impl Into<String>,
-        method: impl Into<String>,
-        caller: impl Into<String>,
-        request_id: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Res, CallError> {
-        let payload = rmp_serde::to_vec_named(&NoArgsRef {
-            args: Vec::<()>::new(),
-            kwargs: HashMap::<String, ()>::new(),
-        })
-        .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        let request = RpcRequest::call(request_id, caller, target, method, payload);
-        let response = require_success(
-            self.request_delivery_async(request, endpoint.into(), timeout, Vec::new())
-                .await?,
-        )?;
-        decode(&response.reply.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("typed response is malformed: {error}"))
-        })
-    }
+    typed_client_call!(call_typed, call_typed_async, (request: Req), encode_payload(request));
+    typed_client_call!(call_arg, call_arg_async, (request: Req), encode_args(&[request]));
+    typed_client_call!(call_no_args, call_no_args_async, (), encode_args::<()>(&[]));
 
     pub fn request(
         &self,
         request: RpcRequest,
         endpoint: String,
         timeout: Duration,
-    ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery(request, endpoint, timeout, Vec::new())
-    }
-
-    pub fn request_with_blob_owners(
-        &self,
-        request: RpcRequest,
-        endpoint: String,
-        timeout: Duration,
-        blob_owners: Vec<BlobRef>,
-    ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery(request, endpoint, timeout, blob_owners)
-    }
-
-    fn request_delivery(
-        &self,
-        request: RpcRequest,
-        endpoint: String,
-        timeout: Duration,
-        blob_owners: Vec<BlobRef>,
     ) -> Result<ReceivedRpcReply, CallError> {
         self.ensure_current()?;
         let inner = Arc::clone(&self.inner);
@@ -407,7 +208,6 @@ impl Client {
                         request,
                         timeout,
                         None,
-                        blob_owners,
                     ));
                 }
             }
@@ -416,7 +216,7 @@ impl Client {
         let run = || {
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             handle.spawn(async move {
-                let result = exchange(inner, endpoint, request, timeout, None, blob_owners).await;
+                let result = exchange(inner, endpoint, request, timeout, None).await;
                 let _ = send.send(result);
             });
             receive.recv().map_err(|_| {
@@ -448,63 +248,16 @@ impl Client {
         endpoint: String,
         timeout: Duration,
     ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery_async(request, endpoint, timeout, Vec::new())
+        self.request_cancellable_async(request, endpoint, timeout, ClientRequestCancellation::new())
             .await
-    }
-
-    pub async fn request_with_blob_owners_async(
-        &self,
-        request: RpcRequest,
-        endpoint: String,
-        timeout: Duration,
-        blob_owners: Vec<BlobRef>,
-    ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery_async(request, endpoint, timeout, blob_owners)
-            .await
-    }
-
-    async fn request_delivery_async(
-        &self,
-        request: RpcRequest,
-        endpoint: String,
-        timeout: Duration,
-        blob_owners: Vec<BlobRef>,
-    ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery_cancellable_async(
-            request,
-            endpoint,
-            timeout,
-            blob_owners,
-            ClientRequestCancellation::new(),
-        )
-        .await
     }
 
     #[doc(hidden)]
-    pub async fn request_with_blob_owners_cancellable_async(
+    pub async fn request_cancellable_async(
         &self,
         request: RpcRequest,
         endpoint: String,
         timeout: Duration,
-        blob_owners: Vec<BlobRef>,
-        cancellation: ClientRequestCancellation,
-    ) -> Result<ReceivedRpcReply, CallError> {
-        self.request_delivery_cancellable_async(
-            request,
-            endpoint,
-            timeout,
-            blob_owners,
-            cancellation,
-        )
-        .await
-    }
-
-    async fn request_delivery_cancellable_async(
-        &self,
-        request: RpcRequest,
-        endpoint: String,
-        timeout: Duration,
-        blob_owners: Vec<BlobRef>,
         cancellation: ClientRequestCancellation,
     ) -> Result<ReceivedRpcReply, CallError> {
         self.ensure_current()?;
@@ -525,7 +278,6 @@ impl Client {
                 request,
                 timeout,
                 Some(cancellation.inner.clone()),
-                blob_owners,
             )
             .await;
             guard.disarm();
@@ -534,15 +286,8 @@ impl Client {
         let handle = inner.handle.clone();
         let (send, receive) = oneshot::channel();
         handle.spawn(async move {
-            let result = exchange(
-                inner,
-                endpoint,
-                request,
-                timeout,
-                Some(cancellation.inner),
-                blob_owners,
-            )
-            .await;
+            let result =
+                exchange(inner, endpoint, request, timeout, Some(cancellation.inner)).await;
             let _ = send.send(result);
         });
         let result = receive.await.map_err(|_| {
@@ -604,8 +349,6 @@ impl Client {
             return;
         }
         self.inner.fds.close_all();
-        clear_inherited_rpc_blob_owners();
-        reset_blob_reply_budgets_after_fork();
     }
 
     fn ensure_current(&self) -> Result<(), CallError> {
@@ -664,26 +407,6 @@ impl Target {
         )
     }
 
-    pub fn call_raw_with_blob_owners(
-        &self,
-        method: impl Into<String>,
-        request_id: impl Into<String>,
-        payload: Vec<u8>,
-        blob_owners: Vec<BlobRef>,
-        timeout: Duration,
-    ) -> Result<ReceivedRawReply, CallError> {
-        self.client.call_raw_with_blob_owners(
-            &self.endpoint,
-            &self.identity,
-            method,
-            &self.caller,
-            request_id,
-            payload,
-            blob_owners,
-            timeout,
-        )
-    }
-
     pub async fn call_raw_async(
         &self,
         method: impl Into<String>,
@@ -704,28 +427,6 @@ impl Target {
             .await
     }
 
-    pub async fn call_raw_with_blob_owners_async(
-        &self,
-        method: impl Into<String>,
-        request_id: impl Into<String>,
-        payload: Vec<u8>,
-        blob_owners: Vec<BlobRef>,
-        timeout: Duration,
-    ) -> Result<ReceivedRawReply, CallError> {
-        self.client
-            .call_raw_with_blob_owners_async(
-                &self.endpoint,
-                &self.identity,
-                method,
-                &self.caller,
-                request_id,
-                payload,
-                blob_owners,
-                timeout,
-            )
-            .await
-    }
-
     pub fn call_arg<Req: Serialize, Res: DeserializeOwned>(
         &self,
         method: impl Into<String>,
@@ -733,15 +434,8 @@ impl Target {
         request: &Req,
         timeout: Duration,
     ) -> Result<Res, CallError> {
-        self.client.call_arg(
-            &self.endpoint,
-            &self.identity,
-            method,
-            &self.caller,
-            request_id,
-            request,
-            timeout,
-        )
+        self.call_raw(method, request_id, encode_args(&[request])?, timeout)?
+            .decode_typed()
     }
 
     pub async fn call_arg_async<Req, Res>(
@@ -755,17 +449,9 @@ impl Target {
         Req: Serialize + Sync,
         Res: DeserializeOwned,
     {
-        self.client
-            .call_arg_async(
-                &self.endpoint,
-                &self.identity,
-                method,
-                &self.caller,
-                request_id,
-                request,
-                timeout,
-            )
-            .await
+        self.call_raw_async(method, request_id, encode_args(&[request])?, timeout)
+            .await?
+            .decode_typed()
     }
 
     pub fn call_no_args<Res: DeserializeOwned>(
@@ -774,14 +460,8 @@ impl Target {
         request_id: impl Into<String>,
         timeout: Duration,
     ) -> Result<Res, CallError> {
-        self.client.call_no_args(
-            &self.endpoint,
-            &self.identity,
-            method,
-            &self.caller,
-            request_id,
-            timeout,
-        )
+        self.call_raw(method, request_id, encode_args::<()>(&[])?, timeout)?
+            .decode_typed()
     }
 }
 
@@ -811,45 +491,19 @@ impl Drop for CancelOnDrop {
     }
 }
 
-#[derive(Serialize)]
-struct OneArgRef<'a, T> {
-    args: [&'a T; 1],
-    kwargs: HashMap<String, ()>,
+fn encode_payload<T: Serialize>(value: &T) -> Result<Vec<u8>, CallError> {
+    rmp_serde::to_vec_named(value).map_err(|error| CallError::NotDelivered(error.to_string()))
 }
 
-#[derive(Serialize)]
-struct NoArgsRef {
-    args: Vec<()>,
-    kwargs: HashMap<String, ()>,
-}
-
-fn require_success(mut received: ReceivedRpcReply) -> Result<ReceivedRpcReply, CallError> {
-    if received.reply.status == RpcStatus::Success {
-        return Ok(received);
+fn encode_args<T: Serialize>(args: &[T]) -> Result<Vec<u8>, CallError> {
+    #[derive(Serialize)]
+    struct Args<'a, T> {
+        args: &'a [T],
+        kwargs: HashMap<String, ()>,
     }
-    let ack = received._ack.take();
-    let reply = received.reply;
-    let error = reply.error.unwrap_or_else(|| RpcError::new("", "", ""));
-    let failure = RemoteFailure {
-        status: reply.status,
-        type_name: error.type_name,
-        message: error.message,
-        traceback: error.traceback,
-        payload: reply.payload,
-        batch_index: reply.batch_index,
-        completed: reply.completed,
-        _blob_ack: ack,
-    };
-    Err(match failure.status {
-        RpcStatus::MethodNotFound => CallError::MethodNotFound(Box::new(failure)),
-        RpcStatus::Fenced => CallError::Fenced(Box::new(failure)),
-        RpcStatus::CallerFault | RpcStatus::MalformedProtocol => {
-            CallError::CallerFault(Box::new(failure))
-        }
-        RpcStatus::ConcurrencyRefused => CallError::ConcurrencyRefused(Box::new(failure)),
-        RpcStatus::RemoteError => CallError::Remote(Box::new(failure)),
-        RpcStatus::Internal => CallError::Internal(Box::new(failure)),
-        RpcStatus::Success => unreachable!(),
+    encode_payload(&Args {
+        args,
+        kwargs: HashMap::new(),
     })
 }
 
@@ -859,7 +513,6 @@ struct ConnectionPool {
     state: Mutex<ConnectionPoolState>,
     available: Notify,
     inflight: Arc<Semaphore>,
-    frames: Arc<FrameBudgets>,
 }
 
 #[derive(Default)]
@@ -909,11 +562,6 @@ impl ClientInner {
             state: Mutex::new(ConnectionPoolState::default()),
             available: Notify::new(),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PER_ENDPOINT)),
-            frames: Arc::new(FrameBudgets::new(
-                MAX_INFLIGHT_PER_ENDPOINT,
-                SERVER_SMALL_FRAME_BUDGET_BYTES,
-                SERVER_BULK_FRAME_BUDGET_BYTES,
-            )),
         });
         pools.insert(endpoint.to_owned(), pool.clone());
         pool
@@ -922,8 +570,7 @@ impl ClientInner {
 
 struct ClientConnectionState {
     pending: HashMap<Arc<str>, PendingCall>,
-    abandoned: HashMap<String, RpcBlobOwners>,
-    guarded_replies: HashSet<String>,
+    abandoned: HashSet<String>,
     last_activity: TokioInstant,
     counted_idle: bool,
 }
@@ -938,7 +585,7 @@ impl ClientConnectionState {
     }
 
     fn is_quiescent(&self) -> bool {
-        self.pending.is_empty() && self.guarded_replies.is_empty()
+        self.pending.is_empty()
     }
 }
 
@@ -950,14 +597,8 @@ enum WriteProgress {
     Written,
 }
 
-struct ClientBaseAdmission {
-    _global: OwnedSemaphorePermit,
-    _endpoint: OwnedSemaphorePermit,
-    _frame: FrameAdmission,
-}
-
 struct ClientAdmission {
-    _base: ClientBaseAdmission,
+    _base: SlotPermits,
     _connection: OwnedSemaphorePermit,
 }
 
@@ -965,32 +606,51 @@ struct PendingCall {
     sender: oneshot::Sender<Result<ReceivedRpcReply, CallError>>,
     progress: WriteProgress,
     _admission: ClientAdmission,
-    blob_owners: RpcBlobOwners,
 }
 
 struct WriteCommand {
-    attempt: Option<Arc<str>>,
+    attempt: Arc<str>,
     frame: Vec<u8>,
     deadline: TokioInstant,
 }
 
 pub struct ReceivedRpcReply {
     reply: RpcReply,
-    _ack: Option<BlobReplyAck>,
 }
 
 impl ReceivedRpcReply {
-    fn into_raw(self) -> ReceivedRawReply {
-        ReceivedRawReply {
-            payload: self.reply.payload,
-            _ack: self._ack,
+    fn into_raw(self) -> Result<ReceivedRawReply, CallError> {
+        let reply = self.reply;
+        if reply.status == RpcStatus::Success {
+            return Ok(ReceivedRawReply {
+                payload: reply.payload,
+            });
         }
+        let error = reply.error.unwrap_or_else(|| RpcError::new("", "", ""));
+        let failure = Box::new(RemoteFailure {
+            status: reply.status,
+            type_name: error.type_name,
+            message: error.message,
+            traceback: error.traceback,
+            payload: reply.payload,
+            batch_index: reply.batch_index,
+            completed: reply.completed,
+        });
+        Err(match reply.status {
+            RpcStatus::MethodNotFound => CallError::MethodNotFound(failure),
+            RpcStatus::Fenced => CallError::Fenced(failure),
+            RpcStatus::CallerFault | RpcStatus::MalformedProtocol => {
+                CallError::CallerFault(failure)
+            }
+            RpcStatus::ConcurrencyRefused => CallError::ConcurrencyRefused(failure),
+            RpcStatus::RemoteError => CallError::Remote(failure),
+            RpcStatus::Internal => CallError::Internal(failure),
+            RpcStatus::Success => unreachable!(),
+        })
     }
 
     pub fn decode<T: DeserializeOwned>(self) -> Result<T, CallError> {
-        let response = require_success(self)?;
-        decode(&response.reply.payload)
-            .map_err(|error| CallError::OutcomeUnknown(format!("response is malformed: {error}")))
+        self.into_raw()?.decode_as("response")
     }
 }
 
@@ -1004,7 +664,6 @@ impl std::ops::Deref for ReceivedRpcReply {
 
 pub struct ReceivedRawReply {
     payload: Vec<u8>,
-    _ack: Option<BlobReplyAck>,
 }
 
 impl ReceivedRawReply {
@@ -1013,9 +672,16 @@ impl ReceivedRawReply {
     }
 
     pub fn decode<T: DeserializeOwned>(self) -> Result<T, CallError> {
-        decode(&self.payload).map_err(|error| {
-            CallError::OutcomeUnknown(format!("raw response is malformed: {error}"))
-        })
+        self.decode_as("raw response")
+    }
+
+    fn decode_typed<T: DeserializeOwned>(self) -> Result<T, CallError> {
+        self.decode_as("typed response")
+    }
+
+    fn decode_as<T: DeserializeOwned>(self, what: &str) -> Result<T, CallError> {
+        decode_message(&self.payload)
+            .map_err(|error| CallError::OutcomeUnknown(format!("{what} is malformed: {error}")))
     }
 }
 
@@ -1045,52 +711,6 @@ impl std::fmt::Debug for ReceivedRawReply {
             .debug_struct("ReceivedRawReply")
             .field("len", &self.payload.len())
             .finish()
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct BlobReplyAck {
-    inner: ProcessOwned<Arc<BlobReplyAckInner>>,
-    // Keep an owned reactor alive, using Client's ordinary child-fd cleanup.
-    _client: Option<Client>,
-}
-
-struct BlobReplyAckInner {
-    connection: Weak<ClientConnection>,
-    // The pool owns the connection, but may be evicted while the reply is held.
-    _pool: Option<Arc<ConnectionPool>>,
-    request_id: String,
-}
-
-impl BlobReplyAck {
-    fn new(connection: &Arc<ClientConnection>, request_id: String) -> Self {
-        Self {
-            inner: ProcessOwned::new(Arc::new(BlobReplyAckInner {
-                connection: Arc::downgrade(connection),
-                _pool: connection.pool.upgrade(),
-                request_id,
-            })),
-            _client: connection.client.upgrade().map(|inner| Client {
-                inner: ProcessOwned::new(inner),
-            }),
-        }
-    }
-}
-
-impl std::fmt::Debug for BlobReplyAck {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BlobReplyAck")
-            .field("request_id", &self.inner.request_id)
-            .finish()
-    }
-}
-
-impl Drop for BlobReplyAckInner {
-    fn drop(&mut self) {
-        if let Some(connection) = self.connection.upgrade() {
-            connection.send_blob_ack(&self.request_id);
-        }
     }
 }
 
@@ -1175,7 +795,6 @@ impl Drop for ClientTrackedFd {
 struct ClientConnection {
     pid: u32,
     pool: Weak<ConnectionPool>,
-    client: Weak<ClientInner>,
     idle_connections: Arc<AtomicUsize>,
     state: Mutex<ClientConnectionState>,
     outbound: mpsc::Sender<WriteCommand>,
@@ -1219,12 +838,10 @@ impl ClientConnection {
         let connection = Arc::new(Self {
             pid: client.pid,
             pool: Arc::downgrade(pool),
-            client: Arc::downgrade(client),
             idle_connections: client.idle_connections.clone(),
             state: Mutex::new(ClientConnectionState {
                 pending: HashMap::new(),
-                abandoned: HashMap::new(),
-                guarded_replies: HashSet::new(),
+                abandoned: HashSet::new(),
                 last_activity: TokioInstant::now(),
                 counted_idle: false,
             }),
@@ -1262,8 +879,7 @@ impl ClientConnection {
         let mut state = self.state.lock().unwrap();
         if self.poisoned.load(Ordering::Acquire)
             || state.pending.contains_key(request_id)
-            || state.abandoned.contains_key(request_id)
-            || state.guarded_replies.contains(request_id)
+            || state.abandoned.contains(request_id)
         {
             return None;
         }
@@ -1285,13 +901,11 @@ impl ClientConnection {
         request_id: Arc<str>,
         sender: oneshot::Sender<Result<ReceivedRpcReply, CallError>>,
         admission: ClientAdmission,
-        blob_owners: RpcBlobOwners,
     ) -> bool {
         let mut state = self.state.lock().unwrap();
         if self.poisoned.load(Ordering::Acquire)
             || state.pending.contains_key(&request_id)
-            || state.abandoned.contains_key(request_id.as_ref())
-            || state.guarded_replies.contains(request_id.as_ref())
+            || state.abandoned.contains(request_id.as_ref())
         {
             return false;
         }
@@ -1301,7 +915,6 @@ impl ClientConnection {
                 sender,
                 progress: WriteProgress::Queued,
                 _admission: admission,
-                blob_owners,
             },
         );
         true
@@ -1334,62 +947,12 @@ impl ClientConnection {
         }
         // Explicit cancellation of a started request still lets its frame
         // finish. A timeout that retired an incomplete write does not.
-        state.abandoned.contains_key(id.as_ref())
+        state.abandoned.contains(id.as_ref())
     }
 
     fn waiting_for_socket(&self, id: &Arc<str>) {
         if let Some(mut pending) = self.state.lock().unwrap().attempt(id) {
             pending.get_mut().progress = WriteProgress::WaitingForSocket;
-        }
-    }
-
-    fn send_blob_ack(self: &Arc<Self>, request_id: &str) {
-        // Keep the ID guarded until its ACK precedes any reuse in the writer.
-        self.queue_blob_ack(request_id);
-        let mut state = self.state.lock().unwrap();
-        if !state.guarded_replies.remove(request_id) {
-            return;
-        }
-        state.last_activity = TokioInstant::now();
-        let close = self.mark_idle(&mut state);
-        drop(state);
-        self.activity.notify_waiters();
-        if let Some(pool) = self.pool.upgrade() {
-            pool.available.notify_waiters();
-        }
-        if close {
-            self.poison(
-                CallError::NotDelivered("idle connection cap reached".into()),
-                CallError::OutcomeUnknown("idle connection cap reached".into()),
-                None,
-            );
-        }
-    }
-
-    fn queue_blob_ack(self: &Arc<Self>, request_id: &str) {
-        let request = RpcRequest::blob_ack(request_id);
-        let Ok(frame) = encode_message(&request, MAX_RPC_FRAME_BYTES) else {
-            self.poison(
-                CallError::NotDelivered("could not encode BlobRef acknowledgement".into()),
-                CallError::OutcomeUnknown("could not encode BlobRef acknowledgement".into()),
-                None,
-            );
-            return;
-        };
-        if self
-            .outbound
-            .try_send(WriteCommand {
-                attempt: None,
-                frame,
-                deadline: TokioInstant::now() + SERVER_WRITE_TIMEOUT,
-            })
-            .is_err()
-        {
-            self.poison(
-                CallError::NotDelivered("could not queue BlobRef acknowledgement".into()),
-                CallError::OutcomeUnknown("could not queue BlobRef acknowledgement".into()),
-                None,
-            );
         }
     }
 
@@ -1400,7 +963,6 @@ impl ClientConnection {
         };
         let PendingCall {
             progress,
-            blob_owners,
             sender,
             _admission,
         } = entry.remove();
@@ -1409,7 +971,7 @@ impl ClientConnection {
         if matches!(progress, WriteProgress::Writing | WriteProgress::Written)
             || (progress == WriteProgress::WaitingForSocket && !at_deadline)
         {
-            state.abandoned.insert(request_id.to_string(), blob_owners);
+            state.abandoned.insert(request_id.to_string());
         }
         let overflow = state.abandoned.len() > MAX_ABANDONED_PER_CONNECTION;
         let close = self.mark_idle(&mut state);
@@ -1441,9 +1003,6 @@ impl ClientConnection {
                 sender, _admission, ..
             } = pending;
             drop(_admission);
-            if reply.blob_refs {
-                state.guarded_replies.insert(reply.request_id.clone());
-            }
             state.last_activity = TokioInstant::now();
             let close = self.mark_idle(&mut state);
             drop(state);
@@ -1454,10 +1013,7 @@ impl ClientConnection {
             if let Some(pool) = self.pool.upgrade() {
                 pool.available.notify_waiters();
             }
-            let ack = reply
-                .blob_refs
-                .then(|| BlobReplyAck::new(self, reply.request_id.clone()));
-            let _ = sender.send(Ok(ReceivedRpcReply { reply, _ack: ack }));
+            let _ = sender.send(Ok(ReceivedRpcReply { reply }));
             if close {
                 self.poison(
                     CallError::NotDelivered("idle connection cap reached".into()),
@@ -1467,19 +1023,13 @@ impl ClientConnection {
             }
             return malformed;
         }
-        if state.abandoned.remove(&reply.request_id).is_some() {
-            if reply.blob_refs {
-                state.guarded_replies.insert(reply.request_id.clone());
-            }
+        if state.abandoned.remove(&reply.request_id) {
             let close = self.mark_idle(&mut state);
             drop(state);
             self.activity.notify_waiters();
             if malformed {
                 self.retire_malformed();
                 return true;
-            }
-            if reply.blob_refs {
-                self.send_blob_ack(&reply.request_id);
             }
             if close {
                 self.poison(
@@ -1491,7 +1041,7 @@ impl ClientConnection {
             return false;
         }
         let pending_ids = state.pending.keys().take(4).cloned().collect::<Vec<_>>();
-        let abandoned_ids = state.abandoned.keys().take(4).cloned().collect::<Vec<_>>();
+        let abandoned_ids = state.abandoned.iter().take(4).cloned().collect::<Vec<_>>();
         drop(state);
         self.poison(
             CallError::NotDelivered("unknown reply id".into()),
@@ -1505,10 +1055,7 @@ impl ClientConnection {
     }
 
     fn mark_idle(&self, state: &mut ClientConnectionState) -> bool {
-        if !state.pending.is_empty()
-            || !state.guarded_replies.is_empty()
-            || state.counted_idle
-            || self.poisoned.load(Ordering::Acquire)
+        if !state.pending.is_empty() || state.counted_idle || self.poisoned.load(Ordering::Acquire)
         {
             return false;
         }
@@ -1559,7 +1106,6 @@ impl ClientConnection {
                 self.idle_connections.fetch_sub(1, Ordering::Relaxed);
             }
             state.abandoned.clear();
-            state.guarded_replies.clear();
             std::mem::take(&mut state.pending)
         };
         for (attempt, pending) in pending {
@@ -1825,21 +1371,18 @@ async fn exchange(
     mut request: RpcRequest,
     timeout: Duration,
     cancellation: Option<Arc<CallCancellation>>,
-    blob_owners: Vec<BlobRef>,
 ) -> Result<ReceivedRpcReply, CallError> {
     if let Some((identity, seated)) = &client.member_caller {
         if request.caller == *identity && request.caller_seated.is_none() {
             request.caller_seated = Some(*seated);
         }
     }
-    let blob_owners = RpcBlobOwners::track(blob_owners)
-        .map_err(|error| CallError::NotDelivered(error.to_string()))?;
     let frame = encode_message(&request, MAX_RPC_FRAME_BYTES)
         .map_err(|error| CallError::NotDelivered(error.to_string()))?;
     let pool = client.pool(&endpoint);
-    let Some(base) = try_admit_client(&client, &pool, frame.len()) else {
+    let Some(base) = try_admit_slots(&client.inflight, &pool.inflight) else {
         return Err(CallError::NotDelivered(format!(
-            "{endpoint} is at the local native RPC in-flight or byte limit"
+            "{endpoint} is at the local native RPC in-flight limit"
         )));
     };
     // On platforms with a narrower Instant, use Tokio's far-future deadline
@@ -1855,7 +1398,7 @@ async fn exchange(
     };
     let request_id: Arc<str> = request.request_id.into();
     let (send, mut receive) = oneshot::channel();
-    if !connection.register(request_id.clone(), send, admission, blob_owners) {
+    if !connection.register(request_id.clone(), send, admission) {
         return Err(CallError::NotDelivered(format!(
             "request id {request_id:?} is already in flight to {endpoint}"
         )));
@@ -1870,7 +1413,7 @@ async fn exchange(
     let result = if connection
         .outbound
         .try_send(WriteCommand {
-            attempt: Some(request_id.clone()),
+            attempt: request_id.clone(),
             frame,
             deadline,
         })
@@ -1894,18 +1437,6 @@ async fn exchange(
         cancellation.clear(&request_id);
     }
     result
-}
-
-fn try_admit_client(
-    client: &Arc<ClientInner>,
-    pool: &Arc<ConnectionPool>,
-    length: usize,
-) -> Option<ClientBaseAdmission> {
-    Some(ClientBaseAdmission {
-        _global: client.inflight.clone().try_acquire_owned().ok()?,
-        _endpoint: pool.inflight.clone().try_acquire_owned().ok()?,
-        _frame: try_admit_frame(&client.frames, &pool.frames, length)?,
-    })
 }
 
 mod io;

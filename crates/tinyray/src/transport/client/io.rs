@@ -10,29 +10,20 @@ pub(super) async fn client_writer(
         _ = connection.closed() => None,
         request = requests.recv() => request,
     } {
-        if request
-            .attempt
-            .as_ref()
-            .is_some_and(|id| !connection.mark_writing(id))
-        {
+        let id = &request.attempt;
+        if !connection.mark_writing(id) {
             continue;
         }
         let frame = write_frame_bytes(&mut writer, &request.frame, MAX_RPC_FRAME_BYTES);
         tokio::pin!(frame);
         let write = std::future::poll_fn(|cx| {
             use std::task::Poll;
-            if let Some(id) = &request.attempt {
-                if !connection.resume_write(id) {
-                    return Poll::Ready(Err(FrameError::Io(std::io::Error::other(
-                        "write retired",
-                    ))));
-                }
+            if !connection.resume_write(id) {
+                return Poll::Ready(Err(FrameError::Io(std::io::Error::other("write retired"))));
             }
             let result = frame.as_mut().poll(cx);
             if result.is_pending() {
-                if let Some(id) = &request.attempt {
-                    connection.waiting_for_socket(id);
-                }
+                connection.waiting_for_socket(id);
             }
             result
         });
@@ -44,9 +35,7 @@ pub(super) async fn client_writer(
         };
         match written {
             Ok(Ok(())) => {
-                if let Some(id) = &request.attempt {
-                    connection.mark_written(id);
-                }
+                connection.mark_written(id);
             }
             Ok(Err(error)) => {
                 let endpoint = connection.endpoint();
@@ -57,7 +46,7 @@ pub(super) async fn client_writer(
                     CallError::OutcomeUnknown(format!(
                         "{endpoint} failed after a complete request was written: {error}"
                     )),
-                    request.attempt.as_ref(),
+                    Some(id),
                 );
                 break;
             }
@@ -68,7 +57,7 @@ pub(super) async fn client_writer(
                     CallError::OutcomeUnknown(format!(
                         "{endpoint} failed after a complete request was written"
                     )),
-                    request.attempt.as_ref(),
+                    Some(id),
                 );
                 break;
             }

@@ -13,9 +13,8 @@ Run against one build:
     python bench.py --json out.json     # machine-readable
 
 Every scenario is feature-detected within one wire generation: anything the
-build cannot do is reported n/a rather than crashing. The 0.18 native registry
-and method cutovers have no HTTP fallback, so older wheels need their matching
-historical benchmark script.
+build cannot do is reported n/a rather than crashing. Use matching v5 clients,
+registry and load generator. Older wheels need their historical benchmark script.
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ import subprocess
 import sys
 import threading
 import time
-import warnings
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -46,7 +44,6 @@ from typing import Any, NamedTuple, TypedDict
 
 import msgspec
 import tinyray
-from tinyray import _msgpack
 
 from tests.support.registry import RegistryProc
 from tests.support.registry_wire import beat as registry_beat
@@ -95,19 +92,17 @@ class Registry(RegistryProc):
                     os.environ["TINYRAY_REGISTRY"] = self.previous_endpoint
 
 
-def joined(*args: Any, **kwargs: Any) -> Any:
+def joined(pool: str, *, slot: int, **kwargs: Any) -> Any:
     if not _registries:
         raise RuntimeError("benchmark members need a Registry context")
     parameters = inspect.signature(tinyray.join).parameters
-    if "size" not in parameters:
-        kwargs.pop("size", None)
     if "serves" in kwargs and "serves" not in parameters:
         raise UnsupportedScenario("this build cannot serve RPC methods")
     if COALESCE_MS is not None:
         if "coalesce_ms" not in parameters:
             raise UnsupportedScenario("this build has no coalesce_ms option")
         kwargs["coalesce_ms"] = COALESCE_MS
-    member = tinyray.join(*args, **kwargs)
+    member = tinyray.join(pool, slot=slot, **kwargs)
     _registries[-1].members.callback(member.leave)
     return member
 
@@ -165,25 +160,17 @@ def percentiles(samples: list[float]) -> dict[str, float]:
 
 
 def watching(pool: Any, **kw: Any) -> Any:
-    """`changes()` as a context manager, across builds that return a bare
+    """`watch()` as a context manager, across builds that return a bare
     generator instead. Known missing features are reported as unsupported,
     rather than treating execution failures as version differences."""
-    if not hasattr(pool, "changes"):
-        raise UnsupportedScenario("this build has no changes()")
-    if "fields" in kw and "fields" not in inspect.signature(pool.changes).parameters:
+    if not hasattr(pool, "watch"):
+        raise UnsupportedScenario("this build has no watch()")
+    if "fields" in kw and "fields" not in inspect.signature(pool.watch).parameters:
         raise UnsupportedScenario("this build cannot watch selected fields")
-    watch = pool.changes(**kw)
+    watch = pool.watch(**kw)
     if hasattr(watch, "__enter__"):
         return watch
-    raise UnsupportedScenario("this build's changes() is a plain generator")
-
-
-def publish(member: Any, **state: Any) -> None:
-    """update() where there is one, ready() where there is not. Before 0.7
-    there was only ready(), which also asserts readiness -- the split is the
-    point of update(), but for publishing a value they are the same call."""
-    fn = getattr(member, "update", None) or member.ready
-    fn(**state)
+    raise UnsupportedScenario("this build's watch() is a plain generator")
 
 
 # --------------------------------------------------------------------------
@@ -202,26 +189,19 @@ class Service:
     def job(self, value):
         return value
 
-    def bytes_len(self, value: bytes) -> int:
-        return len(value)
-
-    def blob_len(self, value: tinyray.BlobRef) -> int:
-        return len(value)
-
     def nothing(self) -> None:
         return None
 
 
 def serving_member(pool: str = "b"):
-    """join() with a served object, across builds that spell it differently."""
-    return joined(pool, "stateful", slot=0, size=1, serves=Service())
+    return joined(pool, slot=0, serves=Service())
 
 
 def bench_rpc_latency() -> dict[str, Any]:
     """One caller, one callee, a method that does nothing. The floor."""
     with Registry():
         me = serving_member()
-        me.ready()
+        me.publish(ready=True)
         settle(me)
         handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
         for _ in range(200):  # warm the connection and the shape cache
@@ -238,7 +218,7 @@ def bench_rpc_throughput() -> dict[str, Any]:
     """Eight threads with caller and callee sharing the same interpreter."""
     with Registry():
         me = serving_member()
-        me.ready()
+        me.publish(ready=True)
         settle(me)
         handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
         handle.ping()
@@ -316,7 +296,7 @@ def bench_rpc_payload() -> dict[str, Any]:
     """64 KiB out and 64 KiB back, to separate the framing from the copying."""
     with Registry():
         me = serving_member()
-        me.ready()
+        me.publish(ready=True)
         settle(me)
         handle = tinyray.pool("b").wait(count=1, timeout=20)[0]
         blob = "x" * (64 << 10)
@@ -340,13 +320,13 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
             peer_src = (
                 "import os, sys, tinyray\n"
                 f"os.environ['TINYRAY_REGISTRY'] = '{reg.endpoint}'\n"
-                f"m = tinyray.join('news', 'churn'{coalesce_source()})\n"
-                "m.ready(n=0)\n"
+                f"m = tinyray.join('news', slot=0{coalesce_source()})\n"
+                "m.publish(dict(n=0), ready=True)\n"
                 "print('UP', flush=True)\n"
                 "n = 0\n"
                 "for line in sys.stdin:\n"
                 "    n += 1\n"
-                "    m.update(n=n) if hasattr(m, 'update') else m.ready(n=n)\n"
+                "    m.publish({'n': n})\n"
                 "    print('SENT', flush=True)\n"
             )
             peer = subprocess.Popen(
@@ -359,8 +339,8 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
                 raise RuntimeError("benchmark peer pipes are missing")
             expect_peer_line(peer, b"UP")
 
-            me = joined("watch", "churn")
-            me.ready()
+            me = joined("watch", slot=0)
+            me.publish(ready=True)
             pool = tinyray.pool("news")
             pool.wait(count=1, timeout=20)
 
@@ -398,8 +378,8 @@ def bench_discovery(pause: float = 0.0) -> dict[str, Any]:
 def bench_idle_beat_rate() -> dict[str, Any]:
     """Requests a quiet member costs the registry per second."""
     with Registry():
-        me = joined("quiet", "churn")
-        me.ready()
+        me = joined("quiet", slot=0)
+        me.publish(ready=True)
         tinyray.pool("quiet")
         time.sleep(1.0)
         before = me.stats()
@@ -429,15 +409,17 @@ def bench_idle_waiters() -> dict[str, Any]:
         raise UnsupportedScenario("this build cannot distinguish heartbeat and cache revisions")
 
     with Registry():
-        me = joined("idle-waiter-observer", "churn")
-        me.ready()
+        me = joined("idle-waiter-observer", slot=0)
+        me.publish(ready=True)
         settle(me)
         tinyray.pool("idle-waiters").snapshot()
 
         async def measure() -> dict[str, Any]:
             count = 1000
             pool = tinyray.apool("idle-waiters")
-            watches = [pool.achanges(timeout=20) for _ in range(count)]
+            if not hasattr(pool, "awatch"):
+                raise UnsupportedScenario("this build has no awatch()")
+            watches = [pool.awatch(timeout=20) for _ in range(count)]
             tasks: list[asyncio.Task[Any]] = []
             calls = 0
             original = tinyray._Watching._step
@@ -514,8 +496,8 @@ def bench_join() -> dict[str, Any]:
             "import os, time, tinyray\n"
             f"os.environ['TINYRAY_REGISTRY'] = '{reg.endpoint}'\n"
             "t0 = time.perf_counter()\n"
-            f"m = tinyray.join('cold', 'churn'{coalesce_source()})\n"
-            "m.ready()\n"
+            f"m = tinyray.join('cold', slot=0{coalesce_source()})\n"
+            "m.publish(ready=True)\n"
             "tinyray.pool('cold').all()\n"
             "print(f'{(time.perf_counter() - t0) * 1000:.2f}')\n"
             "m.leave()\n"
@@ -540,10 +522,8 @@ def loadgen_binary() -> str | None:
     """The crowd generator, if this checkout has built one.
 
     Not in the wheel -- it is a cargo bin -- so it comes from the working
-    tree and is the same one for every version measured. It only speaks the
-    wire protocol, which is versioned, so an old registry ignores what it does
-    not know. Scenarios that need a crowd report n/a without it rather than
-    spawning a thousand interpreters.
+    tree and must speak the same registry protocol as the wheel. Do not mix
+    a pre-v5 load generator with a v5 registry, or vice versa.
     """
     env = os.environ.get("TINYRAY_LOADGEN")
     if env:
@@ -553,7 +533,7 @@ def loadgen_binary() -> str | None:
 
 
 class Crowd:
-    """`members` churn members in pool "load", held up for the duration."""
+    """Keep distinct seats in pool "load" occupied for the duration."""
 
     def __init__(self, endpoint: str, members: int, seconds: int = 60) -> None:
         self.binary = loadgen_binary()
@@ -701,8 +681,15 @@ def digest_reader(digest: Any) -> Callable[[], Any]:
     return read
 
 
+def timed_all_wait(pool: tinyray.Pool, size: int) -> float | None:
+    # Older versions accept arbitrary state filters, including one named "wait".
+    if "wait" not in inspect.signature(pool.all).parameters:
+        return None
+    return timed(lambda: pool.all(wait=True, min=size, timeout=30), rounds=50)
+
+
 def bench_lookup_scaling() -> dict[str, Any]:
-    """The local-cache reads, and epoch's freeze, against pool size.
+    """Local-cache reads and a satisfied ready-count wait against pool size.
 
     A curve rather than a point: these are the calls whose cost is supposed to
     grow with the roster, so one measurement says nothing about the shape. The
@@ -715,8 +702,8 @@ def bench_lookup_scaling() -> dict[str, Any]:
     for size in (100, 1000, 5000):
         with Registry() as reg, Crowd(reg.endpoint, size):
             with reg.members:
-                me = joined("watch", "churn")
-                me.ready()
+                me = joined("watch", slot=0)
+                me.publish(ready=True)
                 pool = tinyray.pool("load")
                 pool.wait(count=size, timeout=90)
                 snapshot = pool.snapshot()
@@ -729,6 +716,7 @@ def bench_lookup_scaling() -> dict[str, Any]:
                 shard_filter = msgspec.msgpack.encode({"shard": 3})
                 row: dict[str, Any] = {
                     "all_ms": timed(lambda p=pool: p.all()),
+                    "all_wait_ms": timed_all_wait(pool, size),
                     "all_state_ms": timed(
                         lambda p=pool: [handle.state for handle in p.all()], rounds=50
                     ),
@@ -768,12 +756,6 @@ def bench_lookup_scaling() -> dict[str, Any]:
                     row["field_digest_ms"] = timed(digest_reader(digest))
                 else:
                     row["field_digest_ms"] = None
-                if hasattr(pool, "epoch"):
-                    row["epoch_ms"] = timed(
-                        lambda p=pool, n=size: p.epoch(min=n, timeout=30), rounds=50
-                    )
-                else:
-                    row["epoch_ms"] = None
                 out[str(size)] = row
     return out
 
@@ -787,7 +769,7 @@ def filtered_wakeups(watch: Any, expected_role: str) -> int:
 
 
 def bench_watch_wakeup() -> dict[str, Any]:
-    """changes(): how long from a peer publishing to the iterator returning.
+    """watch(): how long from a peer publishing to the iterator returning.
 
     The discovery scenario polls all() in a loop, so it measures the change
     reaching the cache. This measures the thing the library is actually built
@@ -800,13 +782,12 @@ def bench_watch_wakeup() -> dict[str, Any]:
             peer_src = (
                 "import os, sys, tinyray\n"
                 f"os.environ['TINYRAY_REGISTRY'] = '{reg.endpoint}'\n"
-                f"m = tinyray.join('news', 'churn'{coalesce_source()})\n"
-                "m.ready(role='a', n=0)\n"
+                f"m = tinyray.join('news', slot=0{coalesce_source()})\n"
+                "m.publish(dict(role='a', n=0), ready=True)\n"
                 "print('UP', flush=True)\n"
                 "for line in sys.stdin:\n"
                 "    key, value = line.split()\n"
-                "    upd = getattr(m, 'update', None) or m.ready\n"
-                "    upd(**{key: int(value) if key == 'n' else value})\n"
+                "    m.publish({key: int(value) if key == 'n' else value})\n"
                 "    print('SENT', flush=True)\n"
             )
             peer = subprocess.Popen(
@@ -819,8 +800,8 @@ def bench_watch_wakeup() -> dict[str, Any]:
                 raise RuntimeError("benchmark peer pipes are missing")
             expect_peer_line(peer, b"UP")
 
-            me = joined("watch", "churn")
-            me.ready()
+            me = joined("watch", slot=0)
+            me.publish(ready=True)
             pool = tinyray.pool("news")
             pool.wait(count=1, timeout=20)
 
@@ -886,7 +867,7 @@ def bench_async_call() -> dict[str, Any]:
         raise UnsupportedScenario("no apool in this build")
     with Registry():
         me = serving_member()
-        me.ready()
+        me.publish(ready=True)
         settle(me)
         tinyray.pool("b").wait(count=1, timeout=20)
 
@@ -920,8 +901,8 @@ def bench_rpc_error() -> dict[str, Any]:
             raise ValueError("no")
 
     with Registry():
-        me = joined("e", "stateful", slot=0, size=1, serves=Raiser())
-        me.ready()
+        me = joined("e", slot=0, serves=Raiser())
+        me.publish(ready=True)
         settle(me)
         handle = tinyray.pool("e").wait(count=1, timeout=20)[0]
 
@@ -941,20 +922,20 @@ def bench_rpc_error() -> dict[str, Any]:
 
 
 def bench_publish() -> dict[str, Any]:
-    """ready/update local cost, the dedup that makes republishing free, and
+    """Local publication cost, the dedup that makes republishing free, and
     what flush() pays to know the registry has it."""
     with Registry():
-        me = joined("p", "churn")
-        me.ready(step=0)
+        me = joined("p", slot=0)
+        me.publish({"step": 0}, ready=True)
         settle(me)
         n = [0]
 
         def changing() -> None:
             n[0] += 1
-            publish(me, step=n[0])
+            me.publish({"step": n[0]})
 
         def unchanged() -> None:
-            publish(me, step=n[0])
+            me.publish({"step": n[0]})
 
         out = {
             "update_changed_us": round(timed(changing, rounds=500) * 1000, 1),
@@ -964,7 +945,7 @@ def bench_publish() -> dict[str, Any]:
         if callable(flush):
             samples = []
             for i in range(20):
-                publish(me, step=1000 + i)
+                me.publish({"step": 1000 + i})
                 t0 = time.perf_counter()
                 flush()
                 samples.append(time.perf_counter() - t0)
@@ -982,12 +963,11 @@ class RemoteService:
 
     def __enter__(self) -> Any:
         source = (
-            "import inspect, sys, tinyray\n"
+            "import sys, tinyray\n"
             + inspect.getsource(Service)
-            + "\nkwargs = {'slot': 0, 'serves': Service()}\n"
-            + "if 'size' in inspect.signature(tinyray.join).parameters: kwargs['size'] = 1\n"
-            + f"with tinyray.join('remote', 'stateful'{coalesce_source()}, **kwargs) as me:\n"
-            + " me.ready()\n print('READY', flush=True)\n sys.stdin.readline()\n"
+            + "\nwith tinyray.join('remote', slot=0, serves=Service()"
+            + f"{coalesce_source()}) as me:\n"
+            + " me.publish(ready=True)\n print('READY', flush=True)\n sys.stdin.readline()\n"
         )
         with ExitStack() as cleanup:
             self.proc = subprocess.Popen(
@@ -998,8 +978,8 @@ class RemoteService:
             )
             cleanup.callback(self.stop)
             expect_peer_line(self.proc, b"READY")
-            me = joined("caller")
-            me.ready()
+            me = joined("caller", slot=0)
+            me.publish(ready=True)
             settle(me)
             handle = tinyray.pool("remote").wait(count=1, timeout=20)[0]
             cleanup.pop_all()
@@ -1030,14 +1010,6 @@ def rust_bench_client_binary() -> str | None:
     if env:
         return env if Path(env).exists() else None
     binary = Path(__file__).resolve().parent / "target/release/examples/rust_bench_client"
-    return str(binary) if binary.exists() else None
-
-
-def rust_blob_bench_binary() -> str | None:
-    env = os.environ.get("TINYRAY_RUST_BLOB_BENCH")
-    if env:
-        return env if Path(env).exists() else None
-    binary = Path(__file__).resolve().parent / "target/release/examples/rust_blob_bench"
     return str(binary) if binary.exists() else None
 
 
@@ -1079,15 +1051,15 @@ class RustRemoteService:
             )
         with ExitStack() as cleanup:
             self.proc = subprocess.Popen(
-                [binary, self.endpoint, "rust-remote", "0", "1"],
+                [binary, self.endpoint, "rust-remote", "0"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 text=True,
             )
             cleanup.callback(self.stop)
             expect_peer_line(self.proc, rb"READY .+")
-            me = joined("rust-bench-caller")
-            me.ready()
+            me = joined("rust-bench-caller", slot=0)
+            me.publish(ready=True)
             settle(me)
             handle = tinyray.pool("rust-remote").wait(count=1, timeout=20)[0]
             cleanup.pop_all()
@@ -1147,87 +1119,6 @@ def bench_rust_service() -> dict[str, Any]:
                 / max(python["concurrency"]["8"]["calls_per_s"], 1),
                 6,
             ),
-        }
-
-
-def _python_blob_metrics(handle: Any) -> dict[str, Any]:
-    out = {}
-    for size in (64 << 10, 1 << 20, 16 << 20):
-        data = b"x" * size
-        creation_rounds = 5 if size >= 16 << 20 else 20
-        creation_samples = []
-        for _ in range(creation_rounds):
-            started = time.perf_counter()
-            made = tinyray.blob(data)
-            creation_samples.append(time.perf_counter() - started)
-            made.close()
-        blob = tinyray.blob(data)
-        ordinary_rounds = 5 if size >= 16 << 20 else 30
-        blob_rounds = 50 if size >= 16 << 20 else 100
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", tinyray.OversizeWarning)
-            ordinary_ms = timed(
-                lambda h=handle, value=data: h.bytes_len(value),
-                rounds=ordinary_rounds,
-            )
-        blob_ms = timed(
-            lambda h=handle, value=blob: h.blob_len(value),
-            rounds=blob_rounds,
-        )
-        view = blob.view()
-        access_ms = timed(lambda value=view: value[0], rounds=500)
-        view.release()
-        out[str(size)] = {
-            "creation_ms": round(statistics.median(creation_samples) * 1000, 6),
-            "ordinary_call_ms": ordinary_ms,
-            "blob_call_ms": blob_ms,
-            "access_ms": access_ms,
-            "ordinary_wire_bytes": len(_msgpack.dumps({"args": [data], "kwargs": {}})),
-            "blob_wire_bytes": len(_msgpack.dumps({"args": [blob], "kwargs": {}})),
-        }
-        blob.close()
-    return out
-
-
-def bench_blobref() -> dict[str, Any]:
-    """Explicit same-host memfd transport versus ordinary MessagePack bytes."""
-    if sys.platform != "linux":
-        raise UnsupportedScenario("BlobRef requires Linux memfd and /proc")
-    rust_bench = rust_blob_bench_binary()
-    if rust_bench is None:
-        raise UnsupportedScenario(
-            "no Rust BlobRef benchmark built; run cargo build --release -p tinyray "
-            "--example rust_blob_bench"
-        )
-    with Registry() as registry:
-        local = serving_member("blob-local")
-        local.ready()
-        settle(local)
-        python_same = _python_blob_metrics(tinyray.pool("blob-local").wait(count=1, timeout=20)[0])
-        leave_members()
-
-        with RemoteService() as python_handle:
-            python_separate = _python_blob_metrics(python_handle)
-        leave_members()
-
-        with RustRemoteService(registry.endpoint) as rust_handle:
-            rust_separate = _python_blob_metrics(rust_handle)
-        leave_members()
-
-        completed = subprocess.run(
-            [rust_bench],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if completed.returncode:
-            raise RuntimeError(completed.stderr[-800:])
-        rust_same = json.loads(completed.stdout)
-        return {
-            "python_same": python_same,
-            "python_separate": python_separate,
-            "rust_separate": rust_separate,
-            "rust_same": rust_same,
         }
 
 
@@ -1414,8 +1305,8 @@ def bench_rpc_models() -> dict[str, Any]:
     }
 
     with Registry():
-        me = joined("model-bench", "stateful", slot=0, size=1, serves=Models())
-        me.ready()
+        me = joined("model-bench", slot=0, serves=Models())
+        me.publish(ready=True)
         settle(me)
         handle = tinyray.pool("model-bench").wait(count=1, timeout=20)[0]
 
@@ -1491,19 +1382,16 @@ def bench_point_lookup() -> dict[str, Any]:
                     reg.endpoint,
                     {
                         "pool": "points",
-                        "id": index,
                         "slot": index,
-                        "size": size,
                         "incarnation": 1,
-                        "policy": "stateful",
                         "ready": True,
                         "state": {"idx": index, "shard": index % 8},
                     },
                 )
                 if not response["accepted"]:
                     raise RuntimeError("registry refused the benchmark roster")
-            me = joined("point_observer")
-            me.ready()
+            me = joined("point_observer", slot=0)
+            me.publish(ready=True)
             settle(me)
             pool = tinyray.pool("points")
             pool.wait(count=size, timeout=20)
@@ -1551,11 +1439,7 @@ def bench_point_lookup() -> dict[str, Any]:
                     lambda p=pool, k=middle: p.wait(count=1, timeout=20, idx=k),
                     rounds=50,
                 ),
-                "epoch_ms": timed(lambda p=pool, n=size: p.epoch(min=n, timeout=20), rounds=50),
-                "epoch_materialize_ms": timed(
-                    lambda p=pool, n=size: p.epoch(min=n, timeout=20).members,
-                    rounds=50,
-                ),
+                "all_wait_ms": timed_all_wait(pool, size),
             }
     return out
 
@@ -1570,9 +1454,8 @@ def bench_filter_index() -> dict[str, Any]:
                     reg.endpoint,
                     {
                         "pool": "filter-index",
-                        "id": index,
+                        "slot": index,
                         "incarnation": 1,
-                        "policy": "churn",
                         "ready": True,
                         "state": {
                             "idx": index,
@@ -1583,8 +1466,8 @@ def bench_filter_index() -> dict[str, Any]:
                 )
                 if not response["accepted"]:
                     raise RuntimeError("registry refused the filter-index benchmark roster")
-            me = joined("filter_index_observer")
-            me.ready()
+            me = joined("filter_index_observer", slot=0)
+            me.publish(ready=True)
             settle(me)
             pool = tinyray.pool("filter-index")
             pool.wait(count=size, timeout=20)
@@ -1705,7 +1588,6 @@ SCENARIOS: dict[str, Callable[[], dict[str, Any]]] = {
     "rpc_latency_separate": bench_rpc_separate,
     "rpc_concurrency": bench_rpc_concurrency,
     "rust_service": bench_rust_service,
-    "blobref": bench_blobref,
     "rpc_batch": bench_rpc_batch,
     "rpc_models": bench_rpc_models,
     "rpc_copy_profile": bench_rpc_copy_profile,
@@ -1756,7 +1638,7 @@ WATCHED: dict[str, float] = {
     "lookup_scaling.100.snapshot_ms": 0.002,
     "lookup_scaling.1000.all_ms": 0.1,
     "lookup_scaling.1000.snapshot_ms": 0.1,
-    "lookup_scaling.1000.epoch_ms": 0.1,
+    "lookup_scaling.1000.all_wait_ms": 0.1,
     "lookup_scaling.1000.field_digest_ms": 0.00005,
     "lookup_scaling.1000.pick_filtered_ms": 0.002,
     "lookup_scaling.1000.all_filtered_ms": 0.02,
@@ -1774,18 +1656,12 @@ WATCHED: dict[str, float] = {
     "point_lookup.5000.snapshot_slot_ms": 0.0002,
     "point_lookup.5000.snapshot_get_ms": 0.0002,
     "point_lookup.5000.wait_count_ms": 0.1,
-    "point_lookup.5000.epoch_ms": 0.001,
+    "point_lookup.5000.all_wait_ms": 0.1,
     "filter_index.5000.count_warm_ms": 0.002,
     "filter_index.5000.pick_warm_ms": 0.002,
     "filter_index.5000.all_warm_ms": 0.02,
     "filter_index.5000.wait_warm_ms": 0.02,
     "filter_index.5000.index_bytes": 4096.0,
-    "blobref.python_same.65536.ordinary_call_ms": 0.1,
-    "blobref.python_same.16777216.blob_call_ms": 0.05,
-    "blobref.python_separate.16777216.blob_call_ms": 0.05,
-    "blobref.rust_same.16777216.blob_call_ms": 0.05,
-    "blobref.rust_separate.16777216.blob_call_ms": 0.05,
-    "blobref.rust_same.16777216.blob_wire_bytes": 32.0,
     "rpc_models.round_trip.dataclass.p50_ms": 0.05,
     "rpc_models.round_trip.typed_container.p50_ms": 0.05,
     "rpc_models.bulk_round_trip.automatic.p50_ms": 0.1,

@@ -30,7 +30,7 @@ fn child_drop_leaves_the_parents_membership_and_runtime_untouched() {
     router
         .raw("echo", |_, data| async move { Ok(data.to_vec()) })
         .unwrap();
-    let member = MemberBuilder::new(addr, "parent")
+    let member = MemberBuilder::new(addr, "parent", 0)
         .router(router)
         .join(budget)
         .unwrap();
@@ -72,62 +72,4 @@ fn child_drop_leaves_the_parents_membership_and_runtime_untouched() {
     assert_eq!(registry.snapshot()["parent"], roster);
     echo(&client, "after");
     member.leave();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn inherited_client_and_guard_do_not_release_child_blob_owners() {
-    use tinyray::{clear_inherited_rpc_blob_owners, BlobRef, CallError, RpcBlobOwners};
-
-    let old_client = Client::new(Default::default()).unwrap();
-    let parent = BlobRef::from_bytes(b"parent").unwrap();
-    let parent_fd = parent.owner_fd().unwrap();
-    let parent_owners = RpcBlobOwners::track(vec![parent]).unwrap();
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        unsafe { libc::alarm(4) };
-        let child = BlobRef::from_bytes(b"child").unwrap();
-        let descriptor = child.descriptor_bytes().unwrap();
-        let child_fd = child.owner_fd().unwrap();
-        let owners = RpcBlobOwners::track(vec![child]).unwrap();
-
-        let result = old_client.call_raw(
-            "unused",
-            "peer",
-            "noop",
-            "caller",
-            "old",
-            vec![],
-            Duration::from_secs(1),
-        );
-        assert!(
-            matches!(result, Err(CallError::NotDelivered(message)) if message.contains("before fork"))
-        );
-        assert_eq!(unsafe { libc::fcntl(parent_fd, libc::F_GETFD) }, -1);
-        drop(parent_owners);
-        assert_eq!(
-            BlobRef::open_descriptor(&descriptor)
-                .unwrap()
-                .as_slice()
-                .unwrap(),
-            b"child"
-        );
-
-        // A stale guard must not have removed the child's tracking entry:
-        // the next fork must still be able to retire it.
-        let grandchild = unsafe { libc::fork() };
-        assert!(grandchild >= 0);
-        if grandchild == 0 {
-            unsafe { libc::alarm(4) };
-            clear_inherited_rpc_blob_owners();
-            unsafe { libc::_exit(i32::from(libc::fcntl(child_fd, libc::F_GETFD) != -1)) };
-        }
-        wait_for_child(grandchild);
-        assert_ne!(unsafe { libc::fcntl(child_fd, libc::F_GETFD) }, -1);
-        drop(owners);
-        unsafe { libc::_exit(i32::from(libc::fcntl(child_fd, libc::F_GETFD) != -1)) };
-    }
-    wait_for_child(pid);
-    assert_ne!(unsafe { libc::fcntl(parent_fd, libc::F_GETFD) }, -1);
 }

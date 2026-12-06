@@ -21,14 +21,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(Job { step: job.step + 1 })
     })?;
 
-    let member = MemberBuilder::new("127.0.0.1:8760", "workers")
-        .policy("stateful")
-        .slot(0)
-        .size(1)
+    let member = MemberBuilder::new("127.0.0.1:8760", "workers", 0)
         .router(router)
         .join_async(Duration::from_secs(15))
         .await?;
-    member.ready(&serde_json::json!({"language": "rust"}))?;
+    member.publish(Some(&serde_json::json!({"language": "rust"})), false, Some(true))?;
     member.flush_async(Duration::from_secs(5)).await?;
 
     let client = Client::from_current()?;
@@ -48,39 +45,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `Arc<[u8]>`. `typed`, `typed_arg`, and `typed_no_args` opt into serde decoding.
 Requests are never retried automatically; callers own request IDs and retry
 policy. A member-backed router checks ownership before each batch item; a
-takeover stops the batch and returns `Fenced` with the already completed prefix.
+confirmed loss of ownership stops the batch and returns `Fenced` with the
+already completed prefix.
 
 `Server::start_on` borrows the runtime, not the listener. Dropping that server
 initiates shutdown without blocking the runtime thread. To wait for active
 handlers to drain, explicitly call `close()` on a blocking thread while the
 runtime is still running.
 
-When using `member.rpc()`, pass `member.identity()` as the caller to also send
-whether its numeric key is a seat. `CallContext.caller_seated` is `Some(true)`
-for a seat (including zero), `Some(false)` for an unseated member, and `None`
-for a legacy or string-only caller. Neither the caller string nor the request
-ID is rewritten.
+Every registered member has a slot, including slot zero. Slots can have gaps;
+registration does not declare a worker count. While a member's lease is
+live, only the current incarnation can renew it. A newer incarnation can join
+after an orderly goodbye or TTL expiry, without waiting for a registry sweep.
+Expiry is not proof of process death: a partitioned holder can still be running.
+When using
+`member.rpc()`, pass `member.identity()` as the caller to set
+`CallContext.caller_seated` to `Some(true)`. String-only callers leave it
+unset. Neither the caller string nor the request ID is rewritten.
 
-Linux applications can opt into same-host shared-memory payloads:
+`DiscoveryPool::all(wait: bool, minimum: Option<usize>, timeout: Duration,
+filter: &T) -> Result<Vec<MemberRef>, MemberError>` returns all ready matches.
+For example, `pool.all(true, Some(2), Duration::from_secs(30), &filter)?`
+waits until at least two match. With `true`, an explicit `Some(n)` is
+required. With `false`, pass `None` to read without
+waiting for a count. The vector reflects the local cache; it does not track
+later changes, certify freshness, or establish agreement among participants.
 
-```rust
-use std::time::Duration;
-use tinyray::BlobRef;
+`member.publish(Some(&state), replace, ready)` publishes state and readiness
+atomically. Use `false` to merge top-level object keys or `true` to replace the
+entire serializable value. `ready: None` preserves readiness; for a readiness-only
+change use `member.publish::<()>(None, false, Some(false))?`.
 
-let blob = BlobRef::from_bytes(&weights)?;
-let loaded: usize =
-    target.call_arg("load", "load-1", &blob, Duration::from_secs(5))?;
-```
-
-`BlobRef` copies once into a sealed 0600/CLOEXEC `memfd`; receivers validate
-the Linux boot identity, pid/fd, device/inode, size, seals, and an in-file token
-before mapping read-only. It never falls back to ordinary bytes across hosts or
-unsupported platforms. Each decoded message is limited to 64 references and
-512 MiB of distinct mappings, with identical descriptors sharing one
-`Arc<BlobInner>`. Request owners survive delivered cancellation/timeouts, and
-response owners remain live until the caller acknowledges successful decoding.
-Every forwarded descriptor names the current process's own verified fd. Raw
-calls return `ReceivedRawReply` (and low-level requests return
-`ReceivedRpcReply`); keep the guard alive while inspecting bytes or call
-`decode<T>()`. Reply owners are bounded per reply, connection, server, and
-process.
+Method RPC frames are limited to 32 MiB. For larger objects, pass a storage
+key or URI and let the application fetch the data separately.

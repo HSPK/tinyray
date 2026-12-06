@@ -80,7 +80,7 @@ async fn hold(
     }
     // Up to an eighth of the budget, keyed off the caller so it is stable for
     // them and spread across everyone else.
-    let jitter = beat.id % (budget / 8 + 1);
+    let jitter = beat.slot % (budget / 8 + 1);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(budget + jitter);
     let bell = Arc::new(tokio::sync::Notify::new());
     loop {
@@ -319,7 +319,6 @@ async fn serve_connection(
                         if request.paged {
                             let reply = SyncReply {
                                 request_id: header.request_id, operation: OP_BEAT_ACK.into(),
-                                member_size: if ack.accepted { sync.member_size.take() } else { None },
                                 payload: ack, page: sync.page.take(),
                             };
                             tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write_frame(&mut writer, &reply, MAX_RESPONSE_FRAME_BYTES))
@@ -467,8 +466,8 @@ mod tests {
     async fn held_replies_share_one_consistent_delta_after_a_change() {
         let reg = Registry::new(Duration::from_secs(10));
         let mut member: tinyray_proto::Beat = serde_json::from_value(serde_json::json!({
-            "pool": "p", "id": 1, "incarnation": 1,
-            "publication": 0, "policy": "churn"
+            "pool": "p", "slot": 1, "incarnation": 1,
+            "publication": 0
         }))
         .unwrap();
         assert!(reg.beat(&member).accepted);
@@ -476,8 +475,8 @@ mod tests {
         let watchers: Vec<tinyray_proto::Beat> = (0..4)
             .map(|id| {
                 serde_json::from_value(serde_json::json!({
-                    "pool": "watchers", "id": id, "incarnation": 1,
-                    "publication": 0, "policy": "churn",
+                    "pool": "watchers", "slot": id, "incarnation": 1,
+                    "publication": 0,
                     "watch": ["p"], "seen": {"p": seen}, "hold_ms": 1000
                 }))
                 .unwrap()

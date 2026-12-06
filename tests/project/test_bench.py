@@ -234,7 +234,7 @@ def test_benchmark_teardown_closes_members_and_restores_environment(monkeypatch)
     monkeypatch.setenv("TINYRAY_REGISTRY", "original:123")
     with bench.Registry():
         member = bench.serving_member()
-        member.ready()
+        member.publish(ready=True)
         bench.settle(member)
         server = member._server
         assert server is not None
@@ -342,7 +342,7 @@ def test_native_rpc_binding_is_a_thin_public_transport_adapter():
     source = (ROOT / "crates/tinyray-client/src/rpc.rs").read_text()
     assert len(source.splitlines()) <= 900
     assert "tinyray::Client::from_current()" in source
-    assert "request_with_blob_owners_cancellable_async" in source
+    assert "request_cancellable_async" in source
     assert "cancellation: tinyray::ClientRequestCancellation" in source
     assert "self.cancellation.cancel();" in source
     assert "task.abort();" in source
@@ -351,7 +351,6 @@ def test_native_rpc_binding_is_a_thin_public_transport_adapter():
     for duplicate in (
         "struct ConnectionPool",
         "struct ClientConnection",
-        "struct FrameBudgets",
         "struct PendingConnectSocket",
         "async fn client_writer",
         "async fn client_reader",
@@ -386,8 +385,7 @@ def test_snapshot_phase_baseline_keeps_creation_and_materialization_separate():
         "snapshot_slot_ms",
         "snapshot_get_ms",
         "wait_count_ms",
-        "epoch_ms",
-        "epoch_materialize_ms",
+        "all_wait_ms",
         "all_state_ms",
         "cached_all_state_ms",
         "cached_snapshot_state_ms",
@@ -402,7 +400,7 @@ def test_snapshot_phase_baseline_keeps_creation_and_materialization_separate():
         "point_lookup.5000.snapshot_slot_ms",
         "point_lookup.5000.snapshot_get_ms",
         "point_lookup.5000.wait_count_ms",
-        "point_lookup.5000.epoch_ms",
+        "point_lookup.5000.all_wait_ms",
         "point_lookup.5000.all_state_ms",
         "point_lookup.5000.cached_all_state_ms",
         "point_lookup.5000.snapshot_state_ms",
@@ -568,35 +566,6 @@ def test_rpc_copy_profile_records_the_borrowed_decode_boundary():
         "rpc_copy_profile.65536.borrowed_decode_us",
         "rpc_copy_profile.65536.decode_speedup",
         "rpc_copy_profile.1048576.borrowed_decode_us",
-    } <= bench.WATCHED.keys()
-
-
-def test_blobref_baseline_separates_creation_calls_access_and_wire_size():
-    result = json.loads((ROOT / "bench-baseline.json").read_text())["scenarios"]["blobref"]
-    for topology in ("python_same", "python_separate", "rust_same", "rust_separate"):
-        assert set(result[topology]) == {"65536", "1048576", "16777216"}
-        for size, row in result[topology].items():
-            assert {
-                "creation_ms",
-                "ordinary_call_ms",
-                "blob_call_ms",
-                "access_ms",
-                "ordinary_wire_bytes",
-                "blob_wire_bytes",
-            } <= row.keys()
-            assert row["ordinary_wire_bytes"] > int(size)
-            assert row["blob_wire_bytes"] < 256
-        assert (
-            result[topology]["16777216"]["blob_call_ms"]
-            < result[topology]["65536"]["blob_call_ms"] * 2
-        )
-    assert {
-        "blobref.python_same.65536.ordinary_call_ms",
-        "blobref.python_same.16777216.blob_call_ms",
-        "blobref.python_separate.16777216.blob_call_ms",
-        "blobref.rust_same.16777216.blob_call_ms",
-        "blobref.rust_separate.16777216.blob_call_ms",
-        "blobref.rust_same.16777216.blob_wire_bytes",
     } <= bench.WATCHED.keys()
 
 

@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: rust_discovery_bench ENDPOINT MEMBERS")?
         .parse()?;
     let observer =
-        MemberBuilder::new(registry, "rust-discovery-bench").join(Duration::from_secs(15))?;
+        MemberBuilder::new(registry, "rust-discovery-bench", 0).join(Duration::from_secs(15))?;
     let pool = observer.pool("load")?;
     let snapshot = pool.wait_count(members, &json!({}), Duration::from_secs(20))?;
     let identity = snapshot

@@ -9,13 +9,13 @@ import sys
 import textwrap
 import threading
 import time
-import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import tinyray
 
 from tests.support.registry import BIN, free_port
+from tests.support.registry_wire import beat, release_tenure
 
 PROBE = textwrap.dedent(
     """
@@ -23,8 +23,8 @@ PROBE = textwrap.dedent(
     kw = {} if len(sys.argv) < 2 else {"timeout": float(sys.argv[1])}
     t0 = time.monotonic()
     try:
-        me = tinyray.join("c", "churn", **kw)
-        me.ready()
+        me = tinyray.join("c", slot=0, **kw)
+        me.publish(ready=True)
         print(f"OK {time.monotonic()-t0:.1f} {me.stats()['beats_ok']}")
         me.leave()
     except tinyray.Unreachable as e:
@@ -91,8 +91,8 @@ def test_a_registry_that_starts_late_is_waited_for():
 
 def test_losing_the_registry_after_joining_is_still_survivable(registry):
     """区别在于：已经联系上过的进程，缓存能把它带下去。"""
-    with tinyray.join("c", "churn") as me:
-        me.ready(host="h1")
+    with tinyray.join("c", slot=0) as me:
+        me.publish({"host": "h1"}, ready=True)
         tinyray.pool("c").wait(count=1, timeout=10)
         registry.stop()
         time.sleep(2.0)
@@ -193,8 +193,8 @@ def test_registry_url_beats_the_environment_and_does_not_touch_it(registry):
     dead = f"127.0.0.1:{free_port()}"
     os.environ["TINYRAY_REGISTRY"] = dead
     try:
-        with tinyray.join("p", "churn", registry_url=registry.endpoint, timeout=20) as me:
-            me.ready(who="mine")
+        with tinyray.join("p", slot=0, registry_url=registry.endpoint, timeout=20) as me:
+            me.publish({"who": "mine"}, ready=True)
             assert me.stats()["beats_ok"] > 0, "参数没有压过环境变量"
         assert os.environ["TINYRAY_REGISTRY"] == dead, "join() 动了调用方的环境变量"
     finally:
@@ -213,7 +213,7 @@ def test_the_unreachable_message_names_the_address_it_actually_dialled():
     os.environ["TINYRAY_REGISTRY"] = misleading
     try:
         with pytest.raises(tinyray.Unreachable) as e:
-            tinyray.join("p", "churn", registry_url=asked, timeout=1.0)
+            tinyray.join("p", slot=0, registry_url=asked, timeout=1.0)
         assert asked in str(e.value), f"报错没说出实际拨的地址：{e.value}"
         assert misleading not in str(e.value), f"报错说的是环境变量里的地址：{e.value}"
     finally:
@@ -230,11 +230,11 @@ def test_a_list_of_registries_is_refused_instead_of_dialled():
     for where in ("param", "env"):
         with pytest.raises(ValueError, match="only ever one registry"):
             if where == "param":
-                tinyray.join("p", "churn", registry_url="127.0.0.1:1,127.0.0.1:2")
+                tinyray.join("p", slot=0, registry_url="127.0.0.1:1,127.0.0.1:2")
             else:
                 os.environ["TINYRAY_REGISTRY"] = "127.0.0.1:1,127.0.0.1:2"
                 try:
-                    tinyray.join("p", "churn")
+                    tinyray.join("p", slot=0)
                 finally:
                     os.environ.pop("TINYRAY_REGISTRY", None)
 
@@ -244,7 +244,7 @@ class Ping:
         return "pong"
 
 
-@pytest.mark.parametrize("failure", ["endpoint", "advertise", "native", "warning"])
+@pytest.mark.parametrize("failure", ["endpoint", "advertise", "slot-type", "seat-taken"])
 def test_failed_join_releases_every_acquired_resource(registry, monkeypatch, failure):
     servers = []
     original = tinyray._MethodServer
@@ -255,19 +255,19 @@ def test_failed_join_releases_every_acquired_resource(registry, monkeypatch, fai
         return server
 
     monkeypatch.setattr(tinyray, "_MethodServer", create)
-    kwargs = {}
+    kwargs = {"slot": 0}
     if failure == "endpoint":
         kwargs["registry_url"] = ""
     elif failure == "advertise":
         monkeypatch.setenv("TINYRAY_ADVERTISE", "http://not-a-host")
-    elif failure == "native":
-        kwargs.update(policy="stateful", slot=0.5)
+    elif failure == "slot-type":
+        kwargs["slot"] = 0.5
     else:
-        monkeypatch.setattr(tinyray.RegistryInfo, "FEATURES", {"long_poll": 999})
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", tinyray.OldRegistryWarning)
-        with pytest.raises((ValueError, TypeError, tinyray.OldRegistryWarning)):
-            tinyray.join("failed-start", serves=Ping(), **kwargs)
+        assert beat(registry.endpoint, {"pool": "failed-start", "slot": 0, "incarnation": 1})[
+            "accepted"
+        ]
+    with pytest.raises(tinyray.SeatTaken if failure == "seat-taken" else (ValueError, TypeError)):
+        tinyray.join("failed-start", serves=Ping(), **kwargs)
     assert tinyray._client is None
     assert tinyray._member is None
     for server in servers:
@@ -278,19 +278,20 @@ def test_failed_join_releases_every_acquired_resource(registry, monkeypatch, fai
     # Constructor, post-construction and post-registration failures all permit
     # another ordinary join in the same process.
     monkeypatch.setenv("TINYRAY_ADVERTISE", "127.0.0.1")
-    monkeypatch.setattr(tinyray.RegistryInfo, "FEATURES", {"long_poll": 1})
-    with tinyray.join("failed-start", serves=Ping()) as me:
-        me.ready().flush()
+    if failure == "seat-taken":
+        release_tenure(registry.endpoint, "failed-start", 0, 1)
+    with tinyray.join("failed-start", slot=0, serves=Ping()) as me:
+        me.publish(ready=True).flush()
         assert tinyray.pool(me.pool).pick().ping() == "pong"
 
 
 def test_joining_twice_is_refused_rather_than_leaking_a_heartbeat(registry):
-    me = tinyray.join("env", "churn")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     with pytest.raises(RuntimeError, match="already joined"):
-        tinyray.join("env", "churn")
+        tinyray.join("env", slot=0)
     me.leave()
-    again = tinyray.join("env", "churn")  # allowed once the first one left
+    again = tinyray.join("env", slot=0)  # allowed once the first one left
     again.leave()
 
 
@@ -306,11 +307,11 @@ def test_concurrent_join_cannot_register_a_second_member(registry, monkeypatch):
 
     monkeypatch.setattr(tinyray, "_Client", create)
     with ThreadPoolExecutor(max_workers=1) as threads:
-        first = threads.submit(tinyray.join, "first")
+        first = threads.submit(tinyray.join, "first", slot=0)
         try:
             assert entered.wait(5)
             with pytest.raises(RuntimeError, match="one process is one member"):
-                tinyray.join("second")
+                tinyray.join("second", slot=0)
         finally:
             release.set()
         with first.result(timeout=5) as member:
@@ -319,7 +320,7 @@ def test_concurrent_join_cannot_register_a_second_member(registry, monkeypatch):
 
 
 def test_rejoin_is_refused_during_previous_servers_teardown(registry, monkeypatch):
-    first = tinyray.join("first", serves=Ping())
+    first = tinyray.join("first", slot=0, serves=Ping())
     closing, release = threading.Event(), threading.Event()
     close = first._server.close
 
@@ -334,11 +335,11 @@ def test_rejoin_is_refused_during_previous_servers_teardown(registry, monkeypatc
         try:
             assert closing.wait(5)
             with pytest.raises(RuntimeError, match="one process is one member"):
-                tinyray.join("second")
+                tinyray.join("second", slot=0)
         finally:
             release.set()
         leaving.result(timeout=5)
-    with tinyray.join("second") as second:
+    with tinyray.join("second", slot=0) as second:
         assert second.accepted
 
 
@@ -346,7 +347,7 @@ def test_rejoin_is_refused_during_previous_servers_teardown(registry, monkeypatc
 def test_invalid_join_timeout_is_refused_before_starting_a_server(monkeypatch, timeout):
     monkeypatch.setattr(tinyray, "_MethodServer", lambda *a, **kw: pytest.fail("started a server"))
     with pytest.raises(ValueError, match="join timeout.*finite non-negative"):
-        tinyray.join("p", timeout=timeout, serves=Ping())
+        tinyray.join("p", slot=0, timeout=timeout, serves=Ping())
 
 
 def test_advertised_address_is_reachable_from_elsewhere(registry):

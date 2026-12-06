@@ -53,8 +53,8 @@ def run_queue(_: list[str]) -> None:
             }
 
     svc = Queue()
-    with tinyray.join("queue", "stateful", slot=0, serves=svc) as me:
-        me.ready(capacity=CAPACITY)
+    with tinyray.join("queue", slot=0, serves=svc) as me:
+        me.publish({"capacity": CAPACITY}, ready=True)
         total = PRODUCERS * PER_PRODUCER
         deadline = time.monotonic() + 25
         while svc.done < total and time.monotonic() < deadline:
@@ -72,14 +72,15 @@ def run_queue(_: list[str]) -> None:
         )
         assert s["refused"] > 0, "the producers never outran the consumer"
         assert s["depth"] <= CAPACITY, "the bound did not hold"
-        me.ready(finished=True)
+        me.publish({"finished": True}, ready=True)
         time.sleep(0.4)
 
 
 def run_producer(argv: list[str]) -> None:
-    name = argv[0]
-    with tinyray.join("producer", "churn") as me:
-        me.ready(name=name)
+    slot = int(argv[0])
+    name = f"p{slot}"
+    with tinyray.join("producer", slot=slot) as me:
+        me.publish({"name": name}, ready=True)
         queue = tinyray.pool("queue")
         queue.wait(count=1, timeout=20)
         sent = retried = 0
@@ -103,7 +104,7 @@ def driver() -> int:
         fleet.spawn(__file__, "queue", label="queue")
         time.sleep(0.5)
         for i in range(PRODUCERS):
-            fleet.spawn(__file__, "producer", f"p{i}", label=f"producer{i}")
+            fleet.spawn(__file__, "producer", i, label=f"producer{i}")
         return fleet.wait_all(timeout=90)
 
 

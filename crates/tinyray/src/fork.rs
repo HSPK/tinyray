@@ -61,14 +61,6 @@ impl<T: Send + Sync> ProcessLocal<T> {
     }
 
     pub(crate) fn get_or_init(&'static self, init: impl FnOnce() -> T) -> &'static T {
-        self.get_or_init_after_fork(|_| init())
-    }
-
-    /// Multiple initializing threads may see the same inherited entry.
-    pub(crate) fn get_or_init_after_fork(
-        &'static self,
-        init: impl FnOnce(Option<&'static T>) -> T,
-    ) -> &'static T {
         let pid = std::process::id();
         let old = self.0.load(Ordering::Acquire);
         // Published pointers are never freed, including the parent's copy.
@@ -78,10 +70,7 @@ impl<T: Send + Sync> ProcessLocal<T> {
                 return &entry.value;
             }
         }
-        let new = Box::into_raw(Box::new(Entry {
-            pid,
-            value: init(previous.map(|entry| &entry.value)),
-        }));
+        let new = Box::into_raw(Box::new(Entry { pid, value: init() }));
         let installed = match self
             .0
             .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)

@@ -2,17 +2,8 @@
 //! re-asserted by its owner each heartbeat, so a restart refills itself
 //! within one interval.
 //!
-//! An empty, unsized job with no seat watermarks is forgotten after a lease
-//! without subscribers, provided its goodbye fences have expired. Its policy
-//! and advertised methods are soft metadata, reasserted on the next join.
-//! Its name then looks unregistered to a fresh polling client; a held watch
-//! can still obtain a full empty roster. Returning clients with old rosters
-//! always receive a newer full snapshot, whether absent or already rejoined.
-//! Within a live pool each change still increments its version by one.
-//! Explicit sizes and permanent seat fences are retained for the epoch,
-//! together with their pool's shape, outside the sweep
-//! set once idle. Thus storage tracks recent jobs and durable declarations,
-//! not a hard cap on concurrent jobs, seats or actively parked callers.
+//! Once a pool goes idle its slot watermarks and last revision remain outside
+//! the sweep set. Merely watching an unknown name does not allocate a pool.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -45,40 +36,6 @@ pub use tinyray_proto::limits::MAX_STATE;
 
 /// Methods are stored once per pool and echoed to every subscriber too.
 const MAX_METHODS: usize = 256;
-
-fn seat_error(b: &Beat, size: Option<u64>) -> Option<String> {
-    let (slot, size) = b.slot.zip(size)?;
-    (slot >= size).then(|| {
-        format!(
-            "seat {slot} is outside a world of {size} in pool {:?}",
-            b.pool
-        )
-    })
-}
-
-/// What this beat says about the pool that the pool does not say about itself.
-/// Methods are left out on purpose: an empty list means "I do not serve", not
-/// "I disagree", and mixed pools where only some members serve are normal.
-fn disagreement(p: &Pool, b: &Beat) -> Option<String> {
-    if p.policy != b.policy {
-        return Some(format!(
-            "pool {:?} is running as {:?}, this member says {:?}",
-            b.pool, p.policy, b.policy
-        ));
-    }
-    if let Some(want) = b.size {
-        if p.size != Some(want) {
-            let held = p.size.map_or("no size".to_string(), |n| n.to_string());
-            return Some(format!(
-                "pool {:?} was opened with size {}, this member says {}",
-                b.pool, held, want
-            ));
-        }
-        None
-    } else {
-        seat_error(b, p.size)
-    }
-}
 
 struct Record {
     member: Arc<Member>,
@@ -126,13 +83,9 @@ impl Deferred {
 struct Pool {
     /// Bumped by any change a client should learn about. Drives delta sync.
     version: u64,
-    /// XOR of every member's seat+tenure hash. Only changes when the set of
-    /// occupants changes, so freezing a round cannot be invalidated by a
-    /// member merely updating its state.
+    /// XOR of every member's seat+tenure hash; independent of published state.
     roster: u64,
-    policy: String,
     methods: Vec<String>,
-    size: Option<u64>,
     members: HashMap<u64, Record>,
     member_bytes: u64,
     page_image: Mutex<Weak<paging::Image>>,
@@ -140,8 +93,6 @@ struct Pool {
     /// gone. Without it a superseded process could sit and wait for its
     /// replacement to die and then take the seat back -- the record vanishes
     /// on removal, so the pool would have no memory that the seat had moved on.
-    /// Only slotted pools need this; interchangeable members get a fresh id
-    /// each time, so an old id is never reused.
     high: HashMap<u64, u64>,
     /// Tenures that said goodbye, and when it stops mattering.
     ///
@@ -155,8 +106,7 @@ struct Pool {
     /// that member is alive and simply missed some beats, and soft state is
     /// supposed to let its next beat put it back.
     gone: HashMap<u64, (u64, Instant)>,
-    /// Start of the empty grace period, refreshed while subscribers still
-    /// use a pool which would otherwise be collected.
+    /// Start of the grace period before moving an empty pool out of the sweep set.
     empty_since: Option<Instant>,
     /// (version, member id) of each change, oldest first.
     log: VecDeque<(u64, u64)>,
@@ -175,16 +125,6 @@ struct Pool {
 }
 
 impl Pool {
-    fn collectible(&self) -> bool {
-        self.high.is_empty() && self.size.is_none()
-    }
-
-    fn watched(&mut self, now: Instant) {
-        if self.empty_since.is_some() && self.collectible() {
-            self.empty_since = Some(now);
-        }
-    }
-
     fn invalidate_cache(&mut self, deferred: &mut Deferred) {
         *self.page_image.get_mut().unwrap() = Weak::new();
         self.cache.get_mut().unwrap().clear(&mut deferred.retired);
@@ -237,9 +177,7 @@ impl Pool {
         PoolDelta {
             version: self.version,
             roster: self.roster,
-            policy: self.policy.clone(),
             methods: self.methods.clone(),
-            size: self.size,
             changed: Vec::new(),
             removed: Vec::new(),
             full: false,
@@ -257,9 +195,7 @@ impl Pool {
 
     fn build_delta(&self, since: Option<u64>) -> (PoolDelta, usize) {
         let mut d = self.metadata();
-        let mut bytes = 256
-            + self.policy.len() * 6
-            + self.methods.iter().map(|m| m.len() * 6 + 3).sum::<usize>();
+        let mut bytes = 256 + self.methods.iter().map(|m| m.len() * 6 + 3).sum::<usize>();
         match since {
             Some(v) => {
                 for id in self.changed_ids(v) {
@@ -295,30 +231,23 @@ impl Pool {
 #[derive(Default)]
 struct Directory {
     pools: HashMap<String, Pool>,
-    // These known empty pools retain shape and seat fences, but no members,
+    // These known empty pools retain methods and seat fences, but no members,
     // log, timers or waiters requiring a periodic scan.
     dormant: HashMap<String, Pool>,
     // Pin missing names' empty versions for active subscribers; also hold
     // notification addresses for parked callers on missing or dormant names.
     // Never allocate a Pool just for a lookup.
     waiting: HashMap<String, Watch>,
-    // Greater than every materialized version we've forgotten. New pools
-    // start above this floor, so no per-name generation tombstone is needed.
-    absent: u64,
 }
 
 struct Watch {
-    // Frozen until this name materializes or the last subscriber goes idle.
-    // Unrelated retirements cannot repeatedly invalidate a quiet watch.
-    version: u64,
     last_used: Instant,
     bells: Vec<Weak<Notify>>,
 }
 
 impl Watch {
-    fn new(version: u64, now: Instant) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
-            version,
             last_used: now,
             bells: Vec::new(),
         }
@@ -328,17 +257,17 @@ impl Watch {
 impl Directory {
     fn refresh_watches(&mut self, b: &Beat, now: Instant) {
         for name in &b.watch {
-            if let Some(p) = self.pools.get_mut(name) {
-                p.watched(now);
-            } else if let Some(w) = self.waiting.get_mut(name) {
+            if self.pools.contains_key(name) {
+                continue;
+            }
+            if let Some(w) = self.waiting.get_mut(name) {
                 w.last_used = now;
             } else if (b.hold_ms != 0 || b.seen.contains_key(name))
                 && !self.dormant.contains_key(name)
             {
                 // Pin the empty version before building the ack: a busy sibling
                 // can make a held beat return without ever parking.
-                self.waiting
-                    .insert(name.clone(), Watch::new(self.absent, now));
+                self.waiting.insert(name.clone(), Watch::new(now));
             }
         }
     }
@@ -363,17 +292,12 @@ impl Directory {
         if let Some(p) = self.pools.get(name).or_else(|| self.dormant.get(name)) {
             p.delta(seen, deferred)
         } else {
-            // A returning observer may still have members cached. Send
-            // a full, *newer* empty roster. An unheld first poll stays
-            // quiet for a name with no watch address.
+            // A name never registered in this registry epoch has revision zero.
             let watch = self.waiting.get(name);
-            let version = watch.map_or(self.absent, |w| w.version);
-            ((watch.is_some() || seen.is_some()) && seen != Some(version)).then(|| {
+            ((watch.is_some() || seen.is_some()) && seen != Some(0)).then(|| {
                 Arc::new(PoolDelta {
-                    version,
-                    policy: String::new(),
+                    version: 0,
                     roster: 0,
-                    size: None,
                     methods: Vec::new(),
                     changed: Vec::new(),
                     removed: Vec::new(),
@@ -430,14 +354,13 @@ impl Registry {
         self.beat_with_clock(b, Instant::now)
     }
 
-    fn refusal(&self, reason: Option<String>) -> SharedBeatAck {
+    fn refusal(&self) -> SharedBeatAck {
         SharedBeatAck {
             epoch: self.epoch,
             protocol: tinyray_proto::PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
             ttl_ms: self.ttl.as_millis() as u64,
             accepted: false,
-            refused: reason,
             pools: HashMap::new(),
         }
     }
@@ -453,14 +376,8 @@ impl Registry {
         sync: Option<&mut SyncState>,
     ) -> SharedBeatAck {
         let Some(state_bytes) = Self::admissible(b) else {
-            return self.refusal(None);
+            return self.refusal();
         };
-        if let Some(why) = seat_error(b, b.size) {
-            return self.refusal(Some(why));
-        }
-        if let Some(why) = tinyray_proto::collective_seat_error(&b.policy, b.id, b.slot) {
-            return self.refusal(Some(why));
-        }
         let mut deferred = Deferred::default();
         let mut directory = self.directory.write().unwrap();
         let now = clock();
@@ -468,33 +385,27 @@ impl Registry {
             pools,
             dormant,
             waiting,
-            absent,
         } = &mut *directory;
         let mut created = false;
         let p = pools.entry(b.pool.clone()).or_insert_with(|| {
             let mut p = dormant.remove(&b.pool).unwrap_or_else(|| {
                 created = true;
-                Pool {
-                    version: *absent,
-                    ..Pool::default()
-                }
+                Pool::default()
             });
             p.waiters = waiting.remove(&b.pool).map(|w| w.bells).unwrap_or_default();
             p
         });
-        if let Some(why) = (!p.members.is_empty())
-            .then(|| disagreement(p, b))
-            .flatten()
-        {
-            // Silently keeping the first arrival's word turns a config typo
-            // into a roll call that never completes: measured as every rank
-            // waiting out its timeout on "4 of 8 present", with no missing
-            // rank to find.
-            return self.refusal(Some(why));
+        let record = p.members.get(&b.slot);
+        let stored = record.map(|r| r.member.incarnation);
+        let other = record.filter(|r| r.member.incarnation != b.incarnation);
+        if other.is_some_and(|r| r.expires_at > now || b.leaving) {
+            return self.refusal();
         }
+        // An expired occupant need not wait for the sweeper. If it was the
+        // last member, the arriving job can publish new methods as usual.
+        let opening = p.members.is_empty() || (other.is_some() && p.members.len() == 1);
 
-        let stored = p.members.get(&b.id).map(|r| r.member.incarnation);
-        let watermark = p.high.get(&b.id).copied().unwrap_or(0);
+        let watermark = p.high.get(&b.slot).copied();
         // A beat this tenure sent before it said goodbye, arriving after it.
         // Measured at the 200ms lease floor: 6 of 300 leave() calls left the
         // member registered, with the goodbye itself reporting no failure.
@@ -502,25 +413,16 @@ impl Registry {
         // one and the beat loop may send another behind it.
         let straggler = !b.leaving
             && p.gone
-                .get(&b.id)
+                .get(&b.slot)
                 .is_some_and(|(tenure, _)| b.incarnation <= *tenure);
-        // Asking exclusively means "only if nobody holds it": the lease has
-        // not lapsed, so somebody does.
-        let occupied = b.exclusive && stored.is_some_and(|cur| cur != b.incarnation);
-        let superseded = occupied
-            || straggler
-            || b.incarnation < watermark
-            || stored.is_some_and(|cur| cur > b.incarnation);
+        let superseded = straggler || watermark.is_some_and(|high| b.incarnation < high);
 
         let accepted = !superseded;
         let mut learned_methods = false;
-        if accepted && p.members.is_empty() && (!b.leaving || created) {
-            // Only an admitted arrival can reshape a known empty pool. A
-            // ghost (or a repeated goodbye) cannot erase its declared shape.
-            if p.policy != b.policy || p.size != b.size || p.methods != b.methods {
+        if accepted && opening && (!b.leaving || created) {
+            // A ghost or repeated goodbye cannot erase a known pool's methods.
+            if p.methods != b.methods {
                 p.invalidate_cache(&mut deferred);
-                p.policy = b.policy.clone();
-                p.size = b.size;
                 p.methods = b.methods.clone();
             }
         } else if accepted && !b.leaving && p.methods.is_empty() && !b.methods.is_empty() {
@@ -531,27 +433,24 @@ impl Registry {
         if superseded {
             // A ghost: a later tenure holds this seat, or held it and left.
         } else if b.leaving {
-            if let Some(r) = p.members.remove(&b.id) {
+            if let Some(r) = p.members.remove(&b.slot) {
                 p.member_bytes -= r.wire_bound() as u64;
                 // XOR out what is actually stored. Using the beat's tenure
                 // would leave a permanently wrong fingerprint if they differ.
                 p.roster ^= r.member.roster_hash();
-                p.bump(b.id, &mut deferred);
+                p.bump(b.slot, &mut deferred);
             } else if created {
                 // A goodbye may be the first request to materialize a name.
-                p.bump(b.id, &mut deferred);
+                p.bump(b.slot, &mut deferred);
             }
             if p.members.is_empty() {
                 p.empty_since.get_or_insert(now);
             }
-            // Remembered for one lease: several times longer than any beat
-            // still in flight, since a beat gives up at three quarters of an
-            // interval and an interval is a quarter of the lease. The sweeper
-            // drops it afterwards, so a pool that churns for a week does not
-            // keep every id that ever left.
-            p.gone.insert(b.id, (b.incarnation, now + self.ttl));
+            // A one-lease goodbye fence rejects delayed beats of this tenure;
+            // the slot watermark continues to reject all older tenures.
+            p.gone.insert(b.slot, (b.incarnation, now + self.ttl));
         } else if stored == Some(b.incarnation) {
-            let r = p.members.get_mut(&b.id).unwrap();
+            let r = p.members.get_mut(&b.slot).unwrap();
             r.expires_at = now + self.ttl;
             let newer = match (r.publication, b.publication) {
                 (None, _) => true,
@@ -573,17 +472,17 @@ impl Registry {
                 }
             }
             if changed {
-                p.bump(b.id, &mut deferred);
+                p.bump(b.slot, &mut deferred);
             }
         } else {
             // New arrival, or a replacement taking over the seat.
-            if let Some(r) = p.members.remove(&b.id) {
+            if let Some(r) = p.members.remove(&b.slot) {
                 p.member_bytes -= r.wire_bound() as u64;
                 p.roster ^= r.member.roster_hash();
             }
             let m = Member {
-                id: b.id,
-                slot: b.slot,
+                id: b.slot,
+                slot: Some(b.slot),
                 incarnation: b.incarnation,
                 url: b.url.clone(),
                 state: b.state.clone(),
@@ -597,15 +496,14 @@ impl Registry {
                 state_bytes,
             };
             p.member_bytes += record.wire_bound() as u64;
-            p.members.insert(b.id, record);
+            p.members.insert(b.slot, record);
             p.empty_since = None;
-            p.bump(b.id, &mut deferred);
+            p.bump(b.slot, &mut deferred);
         }
-        if b.slot.is_some() && b.incarnation > watermark && !superseded {
-            p.high.insert(b.id, b.incarnation);
+        if !superseded && watermark.is_none_or(|high| b.incarnation > high) {
+            p.high.insert(b.slot, b.incarnation);
         }
 
-        let member_size = p.size;
         directory.refresh_watches(b, now);
         let ack = SharedBeatAck {
             epoch: self.epoch,
@@ -613,12 +511,8 @@ impl Registry {
             version: env!("CARGO_PKG_VERSION").to_string(),
             ttl_ms: self.ttl.as_millis() as u64,
             accepted,
-            refused: None,
             pools: match sync {
-                Some(sync) if accepted && !b.leaving => {
-                    sync.member_size = member_size;
-                    sync.deltas(&directory, b, &mut deferred)
-                }
+                Some(sync) if accepted && !b.leaving => sync.deltas(&directory, b, &mut deferred),
                 Some(_) => HashMap::new(),
                 None => directory.deltas(b, &mut deferred),
             },
@@ -635,16 +529,14 @@ impl Registry {
     pub fn park(&self, watch: &[String], bell: &Arc<Notify>) {
         let mut directory = self.directory.write().unwrap();
         let now = Instant::now();
-        let absent = directory.absent;
         for name in watch {
             let waiters = if let Some(p) = directory.pools.get_mut(name) {
-                p.watched(now);
                 &mut p.waiters
             } else {
                 let w = directory
                     .waiting
                     .entry(name.clone())
-                    .or_insert_with(|| Watch::new(absent, now));
+                    .or_insert_with(|| Watch::new(now));
                 w.last_used = now;
                 &mut w.bells
             };
@@ -686,7 +578,6 @@ impl Registry {
             pools,
             dormant,
             waiting,
-            absent,
         } = &mut *directory;
         waiting.retain(|_, w| {
             w.bells.retain(|w| w.strong_count() > 0);
@@ -718,9 +609,6 @@ impl Registry {
                     dropped += 1;
                 }
             }
-            // Unsized jobs have no durable declaration; their advertised
-            // methods belong to the job, not to the name. Never discard a
-            // goodbye fence, seat high-water mark, or parked caller.
             if !p
                 .empty_since
                 .is_some_and(|t| now.duration_since(t) >= self.ttl)
@@ -728,32 +616,20 @@ impl Registry {
             {
                 return true;
             }
-            if p.collectible() && !p.waiters.is_empty() {
-                return true;
-            }
             p.invalidate_cache(&mut deferred);
-            if p.collectible() {
-                *absent = (*absent).max(
-                    p.version
-                        .checked_add(1)
-                        .expect("registry version exhausted"),
+            if !p.waiters.is_empty() {
+                waiting.insert(
+                    name.clone(),
+                    Watch {
+                        last_used: now,
+                        bells: std::mem::take(&mut p.waiters),
+                    },
                 );
-            } else {
-                if !p.waiters.is_empty() {
-                    waiting.insert(
-                        name.clone(),
-                        Watch {
-                            version: p.version,
-                            last_used: now,
-                            bells: std::mem::take(&mut p.waiters),
-                        },
-                    );
-                }
-                p.members = HashMap::new();
-                p.gone = HashMap::new();
-                p.log = VecDeque::new();
-                dormant.insert(name.clone(), std::mem::take(p));
             }
+            p.members = HashMap::new();
+            p.gone = HashMap::new();
+            p.log = VecDeque::new();
+            dormant.insert(name.clone(), std::mem::take(p));
             false
         });
         // HashMap::retain walks capacity, including unused buckets. Give

@@ -8,12 +8,15 @@
 ```python
 import tinyray
 
-me = tinyray.join("engine", "serving")
-me.ready(model_version=17)
+me = tinyray.join("engine", slot=0)
+me.publish({"model_version": 17}, ready=True)
 
 engine = tinyray.pool("engine").pick(model_version=17)
-print(engine.url)
+print(engine.identity)
 ```
+
+同池每个 worker 的 slot 必须不同，编号不用连续。也可以不传 `slot=`，由启动器设置
+`TINYRAY_SLOT` 或 `RANK`。此接口要求注册中心和客户端都使用协议 v5，不支持新旧混部。
 
 ```bash
 pip install tinyray
@@ -28,10 +31,10 @@ tinyray --listen 127.0.0.1:8760
 ## 它替你解决什么
 
 - **谁在** —— 报到、租约、本地缓存的名册。查询不走网络，所以查多少次都不加压。
-- **还活着吗** —— 任期号与围栏。座位换了人，拿着旧地址的调用会被明确拒绝，
-  而不是打到错的进程上。
+- **谁持有座位** —— 新人不能抢占有效租约；原任期告别或租约到期，较新的任期
+  才能接手。租约到期不等于进程已死，旧进程得知座位换人后会拒绝发给旧地址的调用。
 - **我该找谁** —— 按名字、座位或 state 过滤找人，然后直接调它的方法。
-- **一起点名** —— 冻住本地名单，提供指纹让各 rank 在建组前核对。
+- **点名** —— 等符合条件的 ready 成员达到指定人数。建通信组前，由各 rank 核对所见身份。
 
 从 0.18 起，方法调用和注册中心都使用原生 TCP 长度前缀 MessagePack。方法端点是
 裸 `host:port`，连接会复用，两条传输都不提供 HTTP/JSON 兼容 listener。
@@ -47,8 +50,8 @@ job 是什么、结果能有多大、能不能重跑。
 
 ## 状态
 
-**0.19.0 已发布**（[PyPI](https://pypi.org/project/tinyray/)）。新增大名单分页同步，
-加固跨重启 watch、RPC 交付判定、并发退出与 fork 资源隔离。
+**0.20.0**（[PyPI](https://pypi.org/project/tinyray/)）统一用 `publish()` 发布成员状态和就绪标记，
+用 `watch()` 观察名单。RPC 只传普通 MessagePack 数据，不再支持 `BlobRef`。
 提供 py3.10–3.13 的 Linux x86_64 / aarch64 与 macOS universal2 wheel。
 
 多机与规模均已实测：三个容器跨网络命名空间互相发现并调用，指纹一致；10 万成员
@@ -63,7 +66,7 @@ job 是什么、结果能有多大、能不能重跑。
 | [API 参考](api.md) | 完整接口，对着实现写的 |
 | [基准](bench.md) | 它花多少钱，量出来的，以及量它时的坑 |
 | [为什么](01-why.md) | 问题、真实代价、现有工具为何不合身、事故与原则 |
-| [是什么](02-design.md) | pool 策略、边界与调用、scale 与保证 |
+| [是什么](02-design.md) | 座位语义、边界与调用、规模与保证 |
 
 英文版覆盖面向使用者的四篇（[English](en/index.md)）；「为什么」和「是什么」
 是设计笔记，只有中文。

@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import select
 import signal
+import socketserver
 import subprocess
 import sys
-import warnings
+import threading
 
+import msgspec
 import pytest
 import tinyray
 
-from tests.support.registry_wire import health
+from tests.support.registry_wire import decode_envelope, health, read_frame, write_frame
 
 
 def test_python_registry_cli_stops_on_sigint():
@@ -45,74 +47,81 @@ def test_health_names_the_registry(registry):
     body = health(registry.endpoint, timeout=2)
     assert body["status"] == "ok"
     assert body["version"] == tinyray.__version__
-    assert body["protocol"] >= 3
+    assert body["protocol"] >= 5
     assert body["connections_accepted"] >= 1
     assert body["connections_active"] >= 1
     assert body["frames_received"] >= 1
 
 
 def test_a_member_can_ask_what_the_registry_can_do(registry):
-    with tinyray.join("p", slot=0, size=1) as m:
-        m.ready()
+    with tinyray.join("p", slot=0) as m:
+        m.publish(ready=True)
         info = m.registry
         assert info.version == tinyray.__version__
-        assert info.protocol >= 3
+        assert info.protocol >= 5
         assert info.supports("long_poll") is True
         assert info.supports("publication_ordering") is True
         assert info.supports("native_registry") is True
         assert info.supports("paged_rosters") is True
+        assert info.supports("slotted_membership") is True
 
 
 def test_an_unknown_feature_is_an_error_not_a_false(registry):
     """猜错功能名要当场报错。返回 False 的话，写错一个名字就会安静地走进降级
     分支，而那正是这套机制要消灭的东西。"""
-    with tinyray.join("p", slot=0, size=1) as m:
-        m.ready()
+    with tinyray.join("p", slot=0) as m:
+        m.publish(ready=True)
         with pytest.raises(ValueError, match="no such feature"):
             m.registry.supports("teleportation")
 
 
-def test_a_registry_too_old_to_say_reads_as_zero():
-    """字段缺失必须解码成 0，而不是报错 —— 老注册中心根本不会发这个字段。"""
+def test_registry_info_describes_historical_feature_boundaries():
     assert tinyray.RegistryInfo(0, "").supports("long_poll") is False
     assert tinyray.RegistryInfo(1, "0.8.1").supports("long_poll") is True
     assert tinyray.RegistryInfo(1, "0.14.0").supports("publication_ordering") is False
     assert tinyray.RegistryInfo(2, "").supports("publication_ordering") is True
     assert tinyray.RegistryInfo(2, "").supports("native_registry") is False
     assert tinyray.RegistryInfo(3, "").supports("paged_rosters") is False
+    assert tinyray.RegistryInfo(4, "").supports("paged_rosters") is True
+    assert tinyray.RegistryInfo(4, "").supports("slotted_membership") is False
+    assert tinyray.RegistryInfo(5, "").supports("slotted_membership") is True
 
 
-@pytest.mark.parametrize("feature", list(tinyray.RegistryInfo.FEATURES))
-def test_wanting_more_than_the_registry_has_says_so_instead_of_degrading_quietly(
-    registry, monkeypatch, feature
-):
-    """降级是性能悬崖而不是报错，所以除了这条告警不会有任何东西说话。
+@pytest.mark.parametrize("protocol", [None, 4, 5], ids=["missing", "v4", "v5"])
+def test_client_checks_the_protocol_of_a_successful_beat_ack(protocol):
+    requests = []
 
-    这里不去搭一个老注册中心，而是把要求抬到当前注册中心之上 —— 要验的是
-    "本地要的比对面有的新时会不会出声"，那个比较跟具体差多少无关。字段缺失
-    解码成 0 由 `crates/tinyray-proto/tests/wire.rs` 那条守着。
-    """
-    monkeypatch.setitem(tinyray.RegistryInfo.FEATURES, feature, 9999)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        m = tinyray.join("p", slot=0, size=1)
-    try:
-        kinds = [w.category for w in caught]
-        assert tinyray.OldRegistryWarning in kinds, f"没有任何提示: {kinds}"
-        said = str(next(w.message for w in caught if isinstance(w.message, Warning)))
-        assert "9999" in said and registry.endpoint in said
-        assert feature in said
-        assert m.registry.supports(feature) is False
-    finally:
-        m.leave()
+    class Acknowledge(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(2)
+            envelope = decode_envelope(read_frame(self.request))
+            requests.append(envelope)
+            reply = {
+                "request_id": envelope["request_id"],
+                "operation": "beat_ack",
+                "payload": {"epoch": 1, "ttl_ms": 2000, "accepted": True},
+            }
+            if protocol is not None:
+                reply["payload"]["protocol"] = protocol
+            write_frame(self.request, msgspec.msgpack.encode(reply))
 
-
-def test_a_current_registry_says_nothing(registry):
-    """对偶：版本匹配时不能吵。一条每次 join 都出现的告警等于没有告警。"""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        m = tinyray.join("p", slot=0, size=1)
-    try:
-        assert tinyray.OldRegistryWarning not in [w.category for w in caught]
-    finally:
-        m.leave()
+    with socketserver.TCPServer(("127.0.0.1", 0), Acknowledge) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        endpoint = f"127.0.0.1:{server.server_address[1]}"
+        try:
+            if protocol != 5:
+                with pytest.raises(tinyray.Unreachable, match="protocol"):
+                    tinyray.join("probe", slot=7, registry_url=endpoint, timeout=1)
+            else:
+                with tinyray.join("probe", slot=7, registry_url=endpoint, timeout=2) as member:
+                    assert member.registry.protocol == protocol
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests
+    for envelope in requests:
+        assert envelope["operation"] == "beat_v5"
+        payload = envelope["payload"]
+        assert payload["slot"] == 7 and "incarnation" in payload
+        assert not {"policy", "id", "exclusive", "size"}.intersection(payload)

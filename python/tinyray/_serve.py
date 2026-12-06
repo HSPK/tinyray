@@ -12,22 +12,13 @@ import typing
 import weakref
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
+from functools import partial
 from typing import Any
 
 import msgspec
 
 from . import _tinyray as _native
-from ._msgpack import (
-    BlobError,
-    BlobRef,
-    blob_decode_scope,
-    convert,
-    convert_msgpack,
-    dumps,
-    dumps_with_blob_refs,
-    is_model_type,
-    loads,
-)
+from ._msgpack import convert, convert_msgpack, dumps, is_model_type, loads
 from ._rpc import MAX_BATCH, _batch_request_id, _identity_parts
 
 
@@ -90,11 +81,17 @@ class _RawCall(msgspec.Struct, forbid_unknown_fields=True):
 _decode_raw_call = msgspec.msgpack.Decoder(_RawCall).decode
 
 
-def _shape(fn: Callable[..., Any]) -> _MethodShape:
+def _shape(fn: Callable[..., Any], name: str) -> _MethodShape:
+    # Inspect the exposed signature, but resolve annotations on its implementation.
+    target = fn
+    while isinstance(target, partial):
+        target = target.func
+    if not inspect.isroutine(target):
+        target = type(target).__call__
     try:
-        hints = typing.get_type_hints(fn)
-    except Exception:
-        hints = {}
+        hints = typing.get_type_hints(target) if getattr(target, "__annotations__", None) else {}
+    except (NameError, TypeError, SyntaxError, AttributeError) as exc:
+        raise TypeError(f"cannot resolve type annotations for {name}: {exc}") from exc
     try:
         sig: inspect.Signature | None = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -113,12 +110,11 @@ def _coerce_value(value: Any, want: Any) -> Any:
 
 
 def _coerce(
-    fn: Callable[..., Any],
+    shape: _MethodShape,
     payload: Any,
     caller: str = "",
     request_id: str = "",
     caller_seated: bool | None = None,
-    shape: _MethodShape | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Unpack an argument envelope and validate it against the Python signature."""
     raw_values = isinstance(payload, _RawCall)
@@ -144,7 +140,7 @@ def _coerce(
     else:
         args, kwargs = [payload], {}
 
-    hints, sig, _ = shape if shape is not None else _shape(fn)
+    hints, sig, _ = shape
     if sig is None:
         return args, kwargs
     kinds = inspect.Parameter
@@ -160,7 +156,7 @@ def _coerce(
     try:
         public_kwargs = {key: value for key, value in kwargs.items() if key not in injected}
         bound = public.bind(*args, **public_kwargs)
-    except (BlobError, TypeError) as exc:
+    except TypeError as exc:
         raise msgspec.ValidationError(str(exc)) from None
 
     for name, value in bound.arguments.items():
@@ -245,16 +241,7 @@ class Counters:
             }
 
 
-_Reply = tuple[
-    int,
-    bytes,
-    str,
-    str,
-    str,
-    int | None,
-    int | None,
-    tuple[BlobRef, ...],
-]
+_Reply = tuple[int, bytes, str, str, str, int | None, int | None]
 
 
 def _reply(
@@ -266,18 +253,8 @@ def _reply(
     traceback_text: str = "",
     batch_index: int | None = None,
     completed: int | None = None,
-    blob_owners: tuple[BlobRef, ...] = (),
 ) -> _Reply:
-    return (
-        status,
-        payload,
-        error_type,
-        message,
-        traceback_text,
-        batch_index,
-        completed,
-        blob_owners,
-    )
+    return status, payload, error_type, message, traceback_text, batch_index, completed
 
 
 _loop_dispatchers: weakref.WeakSet[_Dispatch] = weakref.WeakSet()
@@ -305,12 +282,13 @@ class _Dispatch:
         dispatch: dict[str, Callable[..., Any]],
         identity: str,
         loop: asyncio.AbstractEventLoop | None,
+        service_name: str,
     ):
         self.dispatch = dispatch
         self.identity = identity
         self.loop = loop
         self.still_ours: Callable[[], bool] = lambda: True
-        self._shapes: dict[str, _MethodShape] = {}
+        self._shapes = {name: _shape(fn, f"{service_name}.{name}") for name, fn in dispatch.items()}
         self._active: ContextVar[list[bool] | None] = ContextVar("tinyray_handler", default=None)
         self._gate = threading.Lock()
         self._dispatching = 0
@@ -399,11 +377,6 @@ class _Dispatch:
     def owned(self) -> bool:
         return self.still_ours()
 
-    def _shape_for(self, name: str, fn: Callable[..., Any]) -> _MethodShape:
-        if name not in self._shapes:
-            self._shapes[name] = _shape(fn)
-        return self._shapes[name]
-
     def __call__(
         self,
         operation: str,
@@ -473,7 +446,7 @@ class _Dispatch:
         caller_seated: bool | None,
     ) -> _Reply:
         payload = None
-        if raw and self._shape_for(name, fn).raw_inputs:
+        if raw and self._shapes[name].raw_inputs:
             try:
                 payload = _decode_raw_call(raw)
             except msgspec.DecodeError:
@@ -481,7 +454,7 @@ class _Dispatch:
         if payload is None:
             try:
                 payload = loads(raw)
-            except (BlobError, TypeError) as exc:
+            except TypeError as exc:
                 return _reply(
                     _native.RPC_STATUS_CALLER_FAULT,
                     error_type="TypeError",
@@ -505,12 +478,8 @@ class _Dispatch:
         caller_seated: bool | None,
     ) -> _Reply:
         try:
-            # Raw model arguments are decoded individually but share one request budget.
-            with blob_decode_scope():
-                args, kwargs = _coerce(
-                    fn, payload, caller, request_id, caller_seated, self._shape_for(name, fn)
-                )
-        except (BlobError, msgspec.ValidationError, TypeError, ValueError) as exc:
+            args, kwargs = _coerce(self._shapes[name], payload, caller, request_id, caller_seated)
+        except (msgspec.ValidationError, TypeError, ValueError) as exc:
             return _reply(
                 _native.RPC_STATUS_CALLER_FAULT,
                 error_type="TypeError",
@@ -528,13 +497,8 @@ class _Dispatch:
                 traceback_text=traceback.format_exc(),
             )
         try:
-            payload, blob_owners = dumps_with_blob_refs(result)
-            return _reply(
-                _native.RPC_STATUS_SUCCESS,
-                payload,
-                blob_owners=blob_owners,
-            )
-        except (BlobError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            return _reply(_native.RPC_STATUS_SUCCESS, dumps(result))
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
             return _reply(
                 _native.RPC_STATUS_REMOTE_ERROR,
                 error_type="TypeError",
@@ -551,7 +515,7 @@ class _Dispatch:
     ) -> _Reply:
         try:
             payload = loads(raw)
-        except (BlobError, TypeError) as exc:
+        except TypeError as exc:
             return _reply(
                 _native.RPC_STATUS_CALLER_FAULT,
                 error_type="TypeError",
@@ -610,7 +574,6 @@ class _Dispatch:
                 )
 
         completed: list[msgspec.Raw] = []
-        blob_owners: list[BlobRef] = []
         for index, item in enumerate(calls):
             if not self.still_ours():
                 return _reply(
@@ -620,7 +583,6 @@ class _Dispatch:
                     message=f"{self.identity} is held by a later tenure",
                     batch_index=index,
                     completed=index,
-                    blob_owners=tuple(blob_owners),
                 )
             name = item["method"]
             fn = self.dispatch.get(name)
@@ -632,7 +594,6 @@ class _Dispatch:
                     message=f"no method {name!r}",
                     batch_index=index,
                     completed=index,
-                    blob_owners=tuple(blob_owners),
                 )
             result = self._invoke(
                 fn,
@@ -651,15 +612,9 @@ class _Dispatch:
                     traceback_text=result[4],
                     batch_index=index,
                     completed=index,
-                    blob_owners=tuple(blob_owners),
                 )
             completed.append(msgspec.Raw(result[1]))
-            blob_owners.extend(result[7])
-        return _reply(
-            _native.RPC_STATUS_SUCCESS,
-            dumps(completed),
-            blob_owners=tuple(blob_owners),
-        )
+        return _reply(_native.RPC_STATUS_SUCCESS, dumps(completed))
 
 
 class MethodServer:
@@ -679,7 +634,7 @@ class MethodServer:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        self._dispatch = _Dispatch(self.dispatch, identity, loop)
+        self._dispatch = _Dispatch(self.dispatch, identity, loop, type(obj).__qualname__)
         self._srv = _native.RpcServer(
             identity,
             sorted(self.dispatch),

@@ -25,9 +25,9 @@ from tests.support.registry_wire import beat, debug_pools
 BUMP = textwrap.dedent(
     """
     import sys, time, tinyray
-    with tinyray.join("w", "churn") as m:
+    with tinyray.join("w", slot=0) as m:
         for i in range(int(sys.argv[1])):
-            m.ready(n=i)
+            m.publish(dict(n=i), ready=True)
             time.sleep(0.002)
         print("DONE", flush=True)
         sys.stdin.readline()
@@ -37,8 +37,8 @@ BUMP = textwrap.dedent(
 NEWCOMER = textwrap.dedent(
     """
     import sys, tinyray
-    with tinyray.join("w", "churn") as m:
-        m.ready(who="newcomer")
+    with tinyray.join("w", slot=int(sys.argv[1])) as m:
+        m.publish(dict(who="newcomer"), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -47,8 +47,8 @@ NEWCOMER = textwrap.dedent(
 NAMED = textwrap.dedent(
     """
     import sys, tinyray
-    with tinyray.join("w", "churn") as m:
-        m.ready(who=sys.argv[1])
+    with tinyray.join("w", slot=int(sys.argv[2])) as m:
+        m.publish(dict(who=sys.argv[1]), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -59,8 +59,8 @@ NAMED = textwrap.dedent(
 OBSERVER = textwrap.dedent(
     """
     import json, sys, time, tinyray
-    with tinyray.join("obs", "churn") as me:
-        me.ready()
+    with tinyray.join("obs", slot=0) as me:
+        me.publish(ready=True)
         w = tinyray.pool("w")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and len(w.all()) != 1:
@@ -95,8 +95,8 @@ def _stop(p: subprocess.Popen) -> None:
 def test_a_restart_does_not_freeze_the_cache(registry):
     """The client's position has to be read against the registry that issued
     it, or a restart with fewer changes than before is invisible."""
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     watched = tinyray.pool("w")
 
     # Push the pool's counter well past what a fresh registry will reach.
@@ -118,7 +118,7 @@ def test_a_restart_does_not_freeze_the_cache(registry):
     registry.start()
 
     newcomer = subprocess.Popen(
-        [sys.executable, "-c", NEWCOMER],
+        [sys.executable, "-c", NEWCOMER, "0"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -156,9 +156,9 @@ def test_membership_regrows_after_a_restart(registry):
     after the restart cannot be in anybody's stale cache.
     """
     peers = []
-    for _ in range(3):
+    for slot in range(3):
         p = subprocess.Popen(
-            [sys.executable, "-c", NEWCOMER],
+            [sys.executable, "-c", NEWCOMER, str(slot)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -166,8 +166,8 @@ def test_membership_regrows_after_a_restart(registry):
         assert p.stdout.readline().strip() == "READY"
         peers.append(p)
 
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     try:
         assert len(tinyray.pool("w").wait(count=3, timeout=20)) == 3
         registry.stop()
@@ -176,7 +176,7 @@ def test_membership_regrows_after_a_restart(registry):
         assert len(tinyray.pool("w").all()) == 3
         registry.start()
 
-        peers.append(_spawn(NEWCOMER))
+        peers.append(_spawn(NEWCOMER, "3"))
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             if len(tinyray.pool("w").all()) == 4 and me.silence_ms < 2000:
@@ -223,22 +223,21 @@ def _await_version(endpoint: str, pool: str, at_least: int, timeout: float = 20)
     raise AssertionError(f"{pool} never reached version {at_least}")
 
 
-def test_collective_recovers_when_rank_without_explicit_size_returns_first(registry, monkeypatch):
-    for variable in tinyray._SIZE_VARS:
-        monkeypatch.delenv(variable, raising=False)
+def test_pool_recovers_when_sparse_slots_return_in_reverse_order(registry):
     name = "reverse-recovery"
-    first = dict(pool=name, policy="collective", id=0, slot=0, size=2, incarnation=1, ready=True)
+    first = dict(pool=name, slot=8, incarnation=1, ready=True)
     assert beat(registry.endpoint, first)["accepted"]
-    with tinyray.join(name, "collective", slot=1) as second:
-        second.ready().flush()
+    with tinyray.join(name, slot=21) as second:
+        second.publish(ready=True).flush()
         pool = tinyray.pool(name)
-        initial = pool.epoch(timeout=2)
+        initial = pool.all(wait=True, min=2, timeout=2)
         registry.stop()
         registry.start()
         _await_version(registry.endpoint, name, 1, timeout=5)
-        assert beat(registry.endpoint, first)["accepted"], "size=2 must still be compatible"
-        second.update(recovered=True).flush()
-        assert [h.slot for h in pool.epoch(timeout=5)] == [h.slot for h in initial] == [0, 1]
+        assert beat(registry.endpoint, first)["accepted"]
+        second.publish({"recovered": True}).flush()
+        recovered = pool.all(wait=True, min=2, timeout=5)
+        assert [h.slot for h in recovered] == [h.slot for h in initial] == [8, 21]
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP to remove the race")
@@ -258,16 +257,15 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
     date, so nothing ever asks again.
 
     Measured before the fix: two members present, the client holding one, and
-    -- worst of it -- the client's roster fingerprint equal to the registry's,
-    so an epoch would freeze on it and every rank would agree it was fine while
-    holding different member lists.
+    -- worst of it -- the cached wire roster fingerprint equal to the registry's
+    despite the missing member.
 
     The observer is stopped outright rather than raced against: at ttl/4 it
     would otherwise usually beat once before the new members were placed, take
     the recovering path, and hide the bug about nine times in ten.
     """
     endpoint = registry.endpoint
-    first = _spawn(NAMED, "m1")
+    first = _spawn(NAMED, "m1", "0")
     held = _await_version(endpoint, "w", 2)
 
     placed: list[subprocess.Popen] = []
@@ -291,7 +289,7 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
         # the observer had got before the restart. Two was enough while a
         # watcher lagged a beat behind; it syncs to the latest now, so it can
         # be holding a higher number than two members will reach.
-        placed.append(_spawn(NAMED, "mA"))
+        placed.append(_spawn(NAMED, "mA", "0"))
         _await_version(endpoint, "w", 1)
         extra = 0
         while _server_version(endpoint, "w") <= held:
@@ -300,7 +298,7 @@ def test_a_restart_whose_counter_climbs_past_ours_still_leaves_a_whole_roster(re
                 f"eight members did not take the fresh counter past {held}; "
                 f"it is at {_server_version(endpoint, 'w')}"
             )
-            placed.append(_spawn(NAMED, f"m{extra}"))
+            placed.append(_spawn(NAMED, f"m{extra}", str(extra)))
         assert extra >= 1, "nothing was placed above the observer's position"
         expected = {"mA"} | {f"m{i}" for i in range(1, extra + 1)}
 
@@ -334,8 +332,8 @@ FROZEN_OWNER = textwrap.dedent(
     import os, sys, time, tinyray
     class S:
         def whoami(self) -> str: return sys.argv[1]
-    m = tinyray.join("seat", "stateful", slot=0, size=1, serves=S())
-    m.ready(who=sys.argv[1])
+    m = tinyray.join("seat", slot=0, serves=S())
+    m.publish(dict(who=sys.argv[1]), ready=True)
     print("UP " + m.identity, flush=True)
     while True:
         print("ACC " + str(m.accepted), flush=True)   # 自己认为还持不持有座位
@@ -362,8 +360,8 @@ def test_a_frozen_owner_waking_after_a_restart_does_not_take_the_seat_back(regis
     也就是说：一个成员一旦被告知失去了座位，就再也不会忘记这件事，而注册中心
     重启**收不回**这句话。座位记忆丢在服务端，判断留在客户端手里。
     """
-    watcher = tinyray.join("obs", "churn")
-    watcher.ready()
+    watcher = tinyray.join("obs", slot=0)
+    watcher.publish(ready=True)
     first = subprocess.Popen(
         [sys.executable, "-c", FROZEN_OWNER, "A"], stdout=subprocess.PIPE, text=True
     )
@@ -408,14 +406,13 @@ def test_a_frozen_owner_waking_after_a_restart_does_not_take_the_seat_back(regis
 
 
 def _raw_beat(registry, seen: dict[str, int]) -> dict:
-    """一个手写的心跳，绕开客户端。老客户端看到的就是这个。"""
+    """直接指定 seen，独立检验注册中心的游标处理。"""
     return beat(
         registry.endpoint,
         {
             "pool": "probe",
-            "id": 987654321,
-            "incarnation": (int(time.time() * 1000) << 20) | 1,
-            "policy": "churn",
+            "slot": 987654321,
+            "incarnation": 1,
             "ttl_ms": registry.ttl_ms,
             "ready": True,
             "state": {},
@@ -424,7 +421,6 @@ def _raw_beat(registry, seen: dict[str, int]) -> dict:
             "seen": seen,
             "hold_ms": 0,
             "leaving": False,
-            "exclusive": False,
         },
         timeout=10,
     )
@@ -441,10 +437,9 @@ def test_asking_from_a_version_the_registry_never_issued_gets_the_whole_roster(r
     化"。
 
     我们自己的客户端靠 epoch 认出重启并清空缓存，所以这是第二道锁而不是第一道。
-    它值得存在，是因为注册中心自己就能判断，而一个早于 epoch 的老客户端不能。
     """
-    with tinyray.join("future", "churn") as me:
-        me.ready(tag="here")
+    with tinyray.join("future", slot=0) as me:
+        me.publish({"tag": "here"}, ready=True)
         current = _raw_beat(registry, {})["pools"]["future"]["version"]
 
         ahead = _raw_beat(registry, {"future": current + 500})["pools"].get("future")
@@ -482,9 +477,9 @@ def test_a_member_that_died_while_the_registry_was_down_is_gone_when_it_returns(
     我一度以为 examples/07 在 v0.12.0 上是靠陈旧名单蒙混过关的，这条测试
     证明不是。那个示例的检查在两个版本上都是竞态，只是输赢频率不同。
     """
-    peers = [_spawn(NEWCOMER) for _ in range(3)]
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    peers = [_spawn(NEWCOMER, str(slot)) for slot in range(3)]
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     try:
         assert len(tinyray.pool("w").wait(count=3, timeout=20)) == 3
 

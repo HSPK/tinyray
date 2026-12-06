@@ -18,12 +18,14 @@ import time
 
 import tinyray
 
+from tests.support.registry_wire import handoff
+
 LATE = textwrap.dedent(
     """
     import sys, time, tinyray
     time.sleep(float(sys.argv[1]))
-    with tinyray.join("late", "churn") as m:
-        m.ready(who="late")
+    with tinyray.join("late", slot=0) as m:
+        m.publish(dict(who="late"), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -32,10 +34,10 @@ LATE = textwrap.dedent(
 SEAT = textwrap.dedent(
     """
     import sys, tinyray
-    with tinyray.join("seats", "collective", slot=int(sys.argv[1]), size=2) as m:
+    with tinyray.join("seats", slot=int(sys.argv[1])) as m:
         print("JOINED", flush=True)
         sys.stdin.readline()
-        m.ready()
+        m.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -53,8 +55,8 @@ def _stop(p: subprocess.Popen) -> None:
 
 def test_a_wait_wakes_on_the_event_not_on_the_next_tick(registry):
     """唤醒延迟应当由心跳决定，而不是由 sleep 的粒度决定。"""
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("late")
     pool.snapshot()  # 先订阅，免得把首次同步的代价算进唤醒延迟
 
@@ -78,8 +80,8 @@ def test_a_wait_wakes_on_the_event_not_on_the_next_tick(registry):
 
 def test_changes_yields_a_snapshot_when_the_pool_moves(registry):
     """变化流：池子一动就给一份新快照，不动就一直阻塞。"""
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("late")
     start = pool.snapshot()
 
@@ -87,7 +89,7 @@ def test_changes_yields_a_snapshot_when_the_pool_moves(registry):
     done = threading.Event()
 
     def watcher() -> None:
-        for snap in pool.changes(since=start.revision, timeout=25):
+        for snap in pool.watch(since=start.revision, timeout=25):
             seen.append(len(snap.ready()))
             if snap.ready():
                 done.set()
@@ -116,8 +118,8 @@ def test_a_snapshot_holds_a_seat_that_has_not_said_it_is_ready(registry):
     prepare 阶段成员已经入座但还没 ready：座位被占着，别人拿不走，可是 all()
     会说它不在。快照要能同时回答"谁在座"和"谁能用"。
     """
-    me = tinyray.join("seats", "collective", slot=0, size=2)
-    me.ready()
+    me = tinyray.join("seats", slot=0)
+    me.publish(ready=True)
     peer = subprocess.Popen(
         [sys.executable, "-c", SEAT, "1"],
         stdin=subprocess.PIPE,
@@ -183,17 +185,6 @@ def test_the_library_never_sleeps_its_way_through_a_wait():
     assert not offenders, "等待必须靠事件唤醒，不能轮询:\n" + "\n".join(offenders)
 
 
-SUPERSEDE = textwrap.dedent(
-    """
-    import sys, tinyray
-    with tinyray.join("seats", "collective", slot=0, size=2) as m:
-        m.ready()
-        print("READY", flush=True)
-        sys.stdin.readline()
-    """
-)
-
-
 def test_a_superseded_member_does_not_leave_its_watcher_hanging(registry):
     """被顶替之后心跳循环就退出了，铃不会再响。
 
@@ -203,23 +194,14 @@ def test_a_superseded_member_does_not_leave_its_watcher_hanging(registry):
     有界的方式是抛 `Fenced` 而不是安静结束：安静结束和"超时到了、一切正常"
     长得一模一样，而这两件事需要的反应完全相反。
     """
-    me = tinyray.join("seats", "collective", slot=0, size=2)
-    me.ready()
+    me = tinyray.join("seats", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("seats")
     pool.snapshot()
 
-    # 另一个进程用更晚的任期抢走同一个座位，本进程随即被判出局。
-    thief = subprocess.Popen(
-        [sys.executable, "-c", SUPERSEDE],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
     try:
-        assert thief.stdout.readline().strip() == "READY"
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and me.accepted:
-            time.sleep(0.05)  # 测试自己等外部进程
+        handoff(registry.endpoint, me)
+        assert me.wait_fenced(timeout=5)
         assert not me.accepted, "没有被顶替，这条测试就没测到东西"
 
         done = threading.Event()
@@ -228,7 +210,7 @@ def test_a_superseded_member_does_not_leave_its_watcher_hanging(registry):
 
         def watcher() -> None:
             try:
-                for _ in pool.changes():  # 故意不给 timeout
+                for _ in pool.watch():  # 故意不给 timeout
                     pass
             except BaseException as exc:  # noqa: BLE001 - 要的就是它抛了什么
                 why.append(exc)
@@ -241,22 +223,18 @@ def test_a_superseded_member_does_not_leave_its_watcher_hanging(registry):
             f"被顶替后流安静地结束了，和超时无法区分: {why}"
         )
     finally:
-        _stop(thief)
-        try:
-            me.leave()
-        except Exception:
-            pass
+        me.leave()
 
 
 REPUBLISH = textwrap.dedent(
     """
     import sys, time, tinyray
-    with tinyray.join("pub", "churn") as me:
-        me.ready(v=0)
+    with tinyray.join("pub", slot=0) as me:
+        me.publish(dict(v=0), ready=True)
         print("READY", flush=True)
         for i in range(1, 4):
             time.sleep(1.5)
-            me.ready(v=i)          # 已经 ready 过，这次只是改 state
+            me.publish(dict(v=i), ready=True)          # 已经 ready 过，这次只是改 state
         print("DONE", flush=True)
         sys.stdin.readline()
     """
@@ -264,13 +242,13 @@ REPUBLISH = textwrap.dedent(
 
 
 def test_republishing_state_reaches_a_watcher(registry):
-    """ready() 之后再 ready 只改 state —— 名单没变，指纹也不变。
+    """成员就绪后只改 state —— 名单没变，指纹也不变。
 
     订阅方必须照样看得到：roster 指纹不动是有意的（「还是不是同一批人」），
-    但 version 会动，而 changes() 跟的是 version。
+    但 version 会动，而 watch() 跟的是 version。
     """
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("pub")
     start = pool.snapshot()
 
@@ -278,7 +256,7 @@ def test_republishing_state_reaches_a_watcher(registry):
     done = threading.Event()
 
     def watch() -> None:
-        for snap in pool.changes(since=start.revision, timeout=25):
+        for snap in pool.watch(since=start.revision, timeout=25):
             for h in snap:
                 if h.state.get("v") is not None:
                     seen.append(h.state["v"])
@@ -311,15 +289,15 @@ def test_a_quiet_pool_does_not_wake_its_watcher(registry):
     5000 成员时一份快照要 10.6ms，那些全是白烧的。消费者还得自己 diff 才能
     知道有没有变，等于把这个 API 的意义抵消掉了。
     """
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("quiet")
     start = pool.snapshot()
 
     got: list[int] = []
 
     def watch() -> None:
-        for snap in pool.changes(since=start.revision, timeout=4):
+        for snap in pool.watch(since=start.revision, timeout=4):
             got.append(snap.revision)
 
     t = threading.Thread(target=watch, daemon=True)
@@ -333,8 +311,8 @@ def test_a_quiet_pool_does_not_wake_its_watcher(registry):
 
 def test_the_revision_is_the_pools_own_and_not_a_local_tick(registry):
     """revision 要能跨进程对齐，才谈得上「从这个位置接着往下看」。"""
-    me = tinyray.join("obs", "churn")
-    me.ready()
+    me = tinyray.join("obs", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("obs")
     snap = pool.snapshot()
     assert snap.revision == pool._c.pool_info("obs")[0], (
@@ -347,9 +325,8 @@ def test_a_wait_handed_a_revision_already_passed_returns_at_once(long_lease):
     """这是上面所有等待站着的那块地基，却一直没人钉。
 
     Python 层每个等待循环都长这样：先 `cache_revision()`，做点事，再
-    `wait_revision(rev, ms)`。中间那段就是窗口 —— `_step` 里是 pool_info 加
-    field_digest 加一次 snapshot（5,000 成员时 8.78ms），`epoch()` 里是
-    pool_info 加 frozen。一拍心跳落在这段里，边沿就错过了。
+    `wait_revision(rev, ms)`。中间那段就是窗口：一拍心跳落在这段里，
+    边沿就错过了。
 
     电平触发把"错过边沿就睡满一拍"变成"看见电平就立刻返回"。实测（间隔
     5000ms，池子已安静 3 秒）：
@@ -360,8 +337,8 @@ def test_a_wait_handed_a_revision_already_passed_returns_at_once(long_lease):
     全量 389 条测试对这个改动全部通过 —— 默认 2s 租约下铃每 500ms 响一次，
     把它盖住了。所以这条测试要长租约。
     """
-    with tinyray.join("q", "churn") as me:
-        me.ready()
+    with tinyray.join("q", slot=0) as me:
+        me.publish(ready=True)
         me.flush()
         c = tinyray._client
         assert c is not None

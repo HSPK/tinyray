@@ -23,7 +23,7 @@ class Worker:
 
 
 def run(
-    worker_id: str,
+    slot: int,
     slots: int,
     capability: str,
     fingerprint: str,
@@ -31,10 +31,11 @@ def run(
     *,
     crash: bool = False,
 ) -> int:
+    worker_id = f"w{slot}"
     me_svc = Worker(worker_id)
     done = 0
-    with tinyray.join("agent", "churn", serves=me_svc) as me:
-        me.ready(worker=worker_id, slots=slots)
+    with tinyray.join("agent", slot=slot, serves=me_svc) as me:
+        me.publish({"worker": worker_id, "slots": slots}, ready=True)
         pool = tinyray.pool("agent_pool")
         pool.wait(count=1, timeout=30)
         pool.slot(0).announce(capability=capability, fingerprint=fingerprint, num_tasks=num_tasks)

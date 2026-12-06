@@ -1,5 +1,4 @@
-//! Protocol 4: optional continuation pages for persistent serial beat connections.
-//! Unaware peers ignore the new envelope keys and retain the one-frame limit.
+//! Optional continuation pages for persistent serial beat connections.
 //! Each accepted non-goodbye ACK still confirms the publication on that beat.
 //! `pools` contains only complete deltas. A page pins one version, even during
 //! churn; the client advances `seen` only after assembling its last page.
@@ -42,8 +41,6 @@ pub struct SyncReply<T> {
     pub payload: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<PoolPage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_size: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +65,12 @@ impl PageAssembly {
     /// Call once per correlated ACK. On an error retire the connection.
     pub fn accept(&mut self, beat: &Beat, reply: &mut SyncReply<BeatAck>) -> Result<(), String> {
         let ack = &mut reply.payload;
+        if ack.protocol < 5 {
+            return Err(format!(
+                "incompatible registry protocol {}; slot registration requires protocol 5",
+                ack.protocol
+            ));
+        }
         if !ack.accepted || beat.leaving {
             self.staged = None;
             return Ok(());
@@ -97,8 +100,6 @@ impl PageAssembly {
                 || prior.delta.version != page.delta.version
                 || prior.delta.roster != page.delta.roster
                 || prior.delta.methods != page.delta.methods
-                || prior.delta.size != page.delta.size
-                || prior.delta.policy != page.delta.policy
             {
                 return Err("inconsistent registry snapshot continuation".into());
             }

@@ -12,12 +12,11 @@ import tinyray
 
 DRIVER = textwrap.dedent(
     """
-    import json, os, sys, time
+    import json, os, sys
     import tinyray
-    pool_name, policy = sys.argv[1], sys.argv[2]
-    count, hold_s = int(sys.argv[3]), float(sys.argv[4])
-    me = tinyray.join(pool_name, policy)
-    me.ready(worker=os.getpid())
+    pool_name = sys.argv[1]
+    me = tinyray.join(pool_name, slot=int(sys.argv[2]))
+    me.publish(dict(worker=os.getpid()), ready=True)
     print("READY", flush=True)
     sys.stdin.readline()
     peers = tinyray.pool(pool_name).all()
@@ -27,11 +26,11 @@ DRIVER = textwrap.dedent(
 )
 
 
-def _spawn(n: int, pool_name: str, policy: str = "churn") -> list[subprocess.Popen]:
+def _spawn(n: int, pool_name: str) -> list[subprocess.Popen]:
     procs = []
-    for _ in range(n):
+    for slot in range(1, n + 1):
         p = subprocess.Popen(
-            [sys.executable, "-c", DRIVER, pool_name, policy, "1", "0"],
+            [sys.executable, "-c", DRIVER, pool_name, str(slot)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -57,8 +56,8 @@ def _shutdown(procs):
 
 
 def test_join_then_find_each_other(registry):
-    me = tinyray.join("env", "churn")
-    me.ready(role="driver")
+    me = tinyray.join("env", slot=0)
+    me.publish({"role": "driver"}, ready=True)
     procs = _spawn(3, "env")
     try:
         peers = tinyray.pool("env").wait(count=4, timeout=10)
@@ -94,8 +93,8 @@ def test_leaving_is_noticed_sooner_than_dying(registry):
         assert len(tinyray.pool("env").all()) == 1, f"{how} was never noticed"
         return time.monotonic() - t0
 
-    me = tinyray.join("env", "churn")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     try:
         graceful = time_departure("leave")
         killed = time_departure("kill")
@@ -108,8 +107,8 @@ def test_leaving_is_noticed_sooner_than_dying(registry):
 
 
 def test_dead_member_expires_without_a_supervisor(registry):
-    me = tinyray.join("env", "churn")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     procs = _spawn(2, "env")
     tinyray.pool("env").wait(count=3, timeout=10)
     for p in procs:  # SIGKILL: no farewell beat, only the lease can reap it
@@ -124,8 +123,8 @@ def test_dead_member_expires_without_a_supervisor(registry):
 
 
 def test_filter_by_state(registry):
-    me = tinyray.join("engine", "serving")
-    me.ready(model_version=17)
+    me = tinyray.join("engine", slot=0)
+    me.publish({"model_version": 17}, ready=True)
     tinyray.pool("engine").wait(count=1, timeout=10)
 
     assert len(tinyray.pool("engine").all(model_version=17)) == 1
@@ -133,7 +132,7 @@ def test_filter_by_state(registry):
     with pytest.raises(tinyray.NotFound):
         tinyray.pool("engine").pick(model_version=18)
 
-    me.ready(model_version=18)
+    me.publish({"model_version": 18}, ready=True)
     deadline = time.monotonic() + 5
     while not tinyray.pool("engine").all(model_version=18) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -142,21 +141,21 @@ def test_filter_by_state(registry):
 
 
 def test_unready_members_are_not_picked(registry):
-    me = tinyray.join("engine", "serving")
+    me = tinyray.join("engine", slot=0)
     # Registered but never declared ready: present, but not eligible.
     deadline = time.monotonic() + 5
     while tinyray.pool("engine")._c.pool_info("engine") is None and time.monotonic() < deadline:
         time.sleep(0.02)
     with pytest.raises(tinyray.NotFound):
         tinyray.pool("engine").pick()
-    me.ready()
+    me.publish(ready=True)
     assert len(tinyray.pool("engine").wait(count=1, timeout=5)) == 1
     me.leave()
 
 
 def test_missing_seat_raises_instead_of_substituting(registry):
-    me = tinyray.join("dispatcher", "stateful", slot=0)
-    me.ready()
+    me = tinyray.join("dispatcher", slot=0)
+    me.publish(ready=True)
     tinyray.pool("dispatcher").wait(count=1, timeout=10)
     assert tinyray.pool("dispatcher").slot(0).slot == 0
     with pytest.raises(tinyray.NotFound):
@@ -164,9 +163,24 @@ def test_missing_seat_raises_instead_of_substituting(registry):
     me.leave()
 
 
-def test_slotted_policy_requires_a_seat(registry):
-    with pytest.raises(tinyray.PolicyError):
-        tinyray.join("trainer", "collective")
+def test_join_requires_a_seat(registry, monkeypatch):
+    for variable in ("TINYRAY_SLOT", "RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK"):
+        monkeypatch.delenv(variable, raising=False)
+    with pytest.raises(tinyray.PolicyError, match="slot"):
+        tinyray.join("trainer")
+
+
+@pytest.mark.parametrize(
+    "variable", ["WORLD_SIZE", "TINYRAY_SIZE", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE"]
+)
+def test_launcher_rank_can_supply_a_high_seat_despite_invalid_size(registry, monkeypatch, variable):
+    monkeypatch.delenv("TINYRAY_SLOT", raising=False)
+    monkeypatch.setenv("RANK", "100003")
+    monkeypatch.setenv(variable, "-2")
+    with tinyray.join("trainer") as member:
+        member.publish(ready=True).flush()
+        handle = tinyray.pool("trainer").slot(100003)
+        assert handle.slot == handle.id == member.slot == 100003
 
 
 def test_lookup_before_join_is_explicit():
@@ -212,9 +226,9 @@ def test_leaving_lets_go_of_what_it_was_serving(registry, called):
         obj = Served()
         refs.append(weakref.ref(obj))
         name = f"letgo{'c' if called else 'n'}{i}"
-        m = tinyray.join(name, "stateful", slot=0, size=1, serves=obj)
+        m = tinyray.join(name, slot=0, serves=obj)
         members.append(weakref.ref(m))
-        m.ready()
+        m.publish(ready=True)
         if called:
             assert tinyray.pool(name).slot(0).echo(1) == 1
         del obj

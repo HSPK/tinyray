@@ -5,8 +5,8 @@ megabytes, so they never touch tinyray: workers write them to shared storage
 and hand over a path. Only the handover note -- a few hundred bytes -- goes
 over the control plane.
 
-    dataworker x 4   (churn)      read shards, produce batches
-    trainer    x 4   (collective) form a round, consume their own shard
+    dataworker x 4   read shards, produce batches
+    trainer    x 4   wait for the full count, consume their own shard
 
 Run it:  python examples/dataloader_to_trainer.py
 """
@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
 import tinyray
@@ -31,12 +31,12 @@ from _harness import Fleet  # noqa: E402
 WORLD = 4
 WORKERS = 4
 STEPS = 12
-BATCH_BYTES = 4 << 20  # 4 MB: four times the size the control plane is for
+BATCH_BYTES = 4 << 20
 
 
 # --------------------------------------------------------------------------
-# Data worker: interchangeable, so it has no seat. Trainers reach it by the
-# shard it advertises, which is what published state is for.
+# This launcher assigns one worker per shard. Trainers route by the shard
+# it advertises, not by its membership identity.
 # --------------------------------------------------------------------------
 def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
     class DataWorker:
@@ -44,11 +44,7 @@ def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
             self.served = 0
 
         def next_batch(self, step: int) -> dict:
-            """Returns where the batch is, not the batch.
-
-            Handing back the array itself would still work, but would warn
-            about sending a large payload over the control plane.
-            """
+            """Return where the batch is without copying its contents over RPC."""
             path = os.path.join(spool, f"shard{shard}-step{step}.pkl")
             with open(path, "wb") as fh:
                 pickle.dump({"shard": shard, "step": step, "data": b"\0" * BATCH_BYTES}, fh)
@@ -62,8 +58,8 @@ def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
             return len(batch)
 
     svc = DataWorker()
-    with tinyray.join("dataworker", "churn", serves=svc) as me:
-        me.ready(worker=worker_id, shard=shard)
+    with tinyray.join("dataworker", slot=shard, serves=svc) as me:
+        me.publish({"worker": worker_id, "shard": shard}, ready=True)
         trainers = tinyray.pool("trainer")
         # An empty pool means two opposite things -- not started yet, and
         # finished and gone home -- and the phone book cannot tell them apart,
@@ -84,35 +80,41 @@ def run_dataworker(worker_id: str, shard: int, spool: str) -> None:
 
 
 # --------------------------------------------------------------------------
-# Trainer: a seat is a rank, and every rank must agree on the same list before
-# a collective can be built.
+# This launcher runs one fixed set of ranks. A real collective also needs
+# a rendezvous to agree on the exact identities before building the group.
 # --------------------------------------------------------------------------
 def run_trainer(rank: int, spool: str) -> None:
-    with tinyray.join("trainer", "collective", slot=rank, size=WORLD) as me:
-        me.ready(step=0)
+    with tinyray.join("trainer", slot=rank) as me, ExitStack() as cleanup:
+        me.publish({"step": 0}, ready=True)
 
-        ep = tinyray.pool("trainer").epoch(timeout=30)
+        trainers = tinyray.pool("trainer")
+        members = trainers.all(wait=True, min=WORLD, timeout=30)
         if rank == 0:
-            print(f"[trainer/0] round open with ranks {sorted(h.slot for h in ep)}", flush=True)
+            print(f"[trainer/0] ready ranks: {sorted(h.slot for h in members)}", flush=True)
 
-        # Checking ep.valid inside the loop would be useless: a rank stuck in a
-        # collective never reaches the check. A separate thread can, because
-        # NCCL releases the GIL while it blocks.
+        # A rank blocked in a real collective cannot check membership itself.
+        # Its watchdog could also abort the collective when the identities change.
         broken = threading.Event()
 
         def watchdog() -> None:
-            while ep.valid and not broken.is_set():
-                time.sleep(0.05)
-            broken.set()
+            try:
+                while not broken.wait(0.05):
+                    if trainers.all() != members:
+                        break
+            finally:
+                broken.set()
 
-        threading.Thread(target=watchdog, daemon=True).start()
+        thread = threading.Thread(target=watchdog)
+        thread.start()
+        cleanup.callback(thread.join)
+        cleanup.callback(broken.set)
 
         workers = tinyray.pool("dataworker")
         workers.wait(shard=rank, count=1, timeout=30)
 
         consumed = 0
         for step in range(STEPS):
-            if broken.is_set() or not ep.valid:
+            if broken.is_set() or trainers.all() != members:
                 raise RuntimeError(f"[trainer/{rank}] round broke after {consumed}/{STEPS} batches")
             # Each rank takes its own shard: a data-parallel rank that reads
             # someone else's shard silently trains on the wrong data.
@@ -122,37 +124,34 @@ def run_trainer(rank: int, spool: str) -> None:
             assert batch["shard"] == rank and len(batch["data"]) == note["bytes"]
             os.unlink(note["path"])
             consumed += 1
-            me.ready(step=step + 1)
+            me.publish({"step": step + 1}, ready=True)
             time.sleep(0.02)  # stands in for forward/backward
 
-        if consumed != STEPS or not ep.valid:
+        if consumed != STEPS or broken.is_set() or trainers.all() != members:
             raise RuntimeError(f"[trainer/{rank}] could not finish this round")
         # Persistent acknowledgements: a fast rank may leave as soon as the
         # last rank finishes without racing a slow rank's final registry read.
-        markers = [Path(spool) / f"done-{ep.roster}-{r}" for r in range(WORLD)]
-        markers[rank].touch()
+        # Each launch has its own spool. A successor cannot acknowledge for
+        # a previous occupant of its slot.
+        markers = [Path(spool) / f"done-{h.slot}-{h.incarnation}" for h in members]
+        (Path(spool) / f"done-{rank}-{me.incarnation}").touch()
         deadline = time.monotonic() + 30
         while not all(marker.exists() for marker in markers):
-            if not ep.valid or time.monotonic() >= deadline:
+            if broken.is_set() or trainers.all() != members or time.monotonic() >= deadline:
                 # Check once more: a peer may have passed the barrier and
-                # left between our scan and the validity check.
+                # left between our scan and the membership check.
                 if all(marker.exists() for marker in markers):
                     break
                 raise RuntimeError(f"[trainer/{rank}] round broke before all ranks finished")
             time.sleep(0.02)
-        me.ready(done=True)
+        me.publish({"done": True}, ready=True)
         print(f"[trainer/{rank}] consumed {consumed} batches", flush=True)
 
 
-def show_the_nudge_is_real(spool: str) -> None:
-    """The rule comes from the machinery, not from a line in a document.
-
-    It nudges rather than refuses: the batch would go through. A payload that
-    crept from 900 KB to 1.1 MB should get slower and say so, not take the job
-    down -- but the saying so is what stops it becoming the habit.
-    """
-    with tinyray.join("prober", "churn") as me:
-        me.ready()
+def compare_batch_transfers() -> None:
+    """Compare a small handover note with sending the same batch inline."""
+    with tinyray.join("prober", slot=0) as me:
+        me.publish(ready=True)
         worker = tinyray.pool("dataworker").wait(count=1, timeout=30)[0]
         note = worker.next_batch(step=999)
         os.unlink(note["path"])
@@ -162,23 +161,15 @@ def show_the_nudge_is_real(spool: str) -> None:
             flush=True,
         )
         batch = b"\0" * BATCH_BYTES
-        with warnings.catch_warnings(record=True) as heard:
-            warnings.simplefilter("always", tinyray.OversizeWarning)
-            received = worker.inline_batch_size(batch=batch)
+        received = worker.inline_batch_size(batch=batch)
         assert received == len(batch), "the worker received the wrong number of bytes"
-        nudge = next(
-            (w.message for w in heard if issubclass(w.category, tinyray.OversizeWarning)), None
-        )
-        if nudge is None:
-            raise AssertionError("the payload nudge did not fire")
-        said = str(nudge)[:60]
-        print(f"[probe] oversized payload warned about: {said}...", flush=True)
+        print(f"[probe] inline batch delivered: {received} bytes", flush=True)
 
 
 ROLES = {
     "dataworker": lambda a: run_dataworker(a[0], int(a[1]), a[2]),
     "trainer": lambda a: run_trainer(int(a[0]), a[1]),
-    "probe": lambda a: show_the_nudge_is_real(a[0]),
+    "probe": lambda _: compare_batch_transfers(),
 }
 
 

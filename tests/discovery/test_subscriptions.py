@@ -21,8 +21,8 @@ import tinyray
 PEER = textwrap.dedent(
     """
     import sys, tinyray
-    with tinyray.join(sys.argv[1], "churn") as me:
-        me.ready(tag=sys.argv[1])
+    with tinyray.join(sys.argv[1], slot=0) as me:
+        me.publish(dict(tag=sys.argv[1]), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -44,8 +44,8 @@ def test_watching_a_new_pool_takes_effect_immediately(registry):
         assert p.stdout.readline().strip() == "READY"
         procs.append(p)
 
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     interval = registry.ttl_ms / 1000 / 4
     samples = []
     try:
@@ -75,16 +75,16 @@ def test_watching_a_new_pool_takes_effect_immediately(registry):
 
 
 def test_declaring_readiness_reaches_peers_promptly(registry):
-    """ready() publishes; it must not sit in a buffer until the next tick."""
+    """A publication must not sit in a buffer until the next tick."""
     random.seed(1)
-    me = tinyray.join("engine", "serving")
+    me = tinyray.join("engine", slot=0)
     tinyray.pool("engine")  # watch before anyone is ready
     interval = registry.ttl_ms / 1000 / 4
     samples = []
     for version in range(ROUNDS):
         time.sleep(random.uniform(0.0, interval))
         t0 = time.monotonic()
-        me.ready(model_version=version)
+        me.publish({"model_version": version}, ready=True)
         found = tinyray.pool("engine").wait(count=1, timeout=10, model_version=version)
         samples.append(time.monotonic() - t0)
         assert len(found) == 1

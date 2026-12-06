@@ -7,6 +7,7 @@ import select
 import socket
 import threading
 import time
+from collections.abc import Callable
 
 from tests.support.registry_wire import decode_envelope, read_exact, read_frame
 
@@ -24,6 +25,7 @@ class OrderingProxy:
         header_delay: float = 0,
         body_delay: float = 0,
         reply_gate: threading.Event | None = None,
+        hold_request: Callable[[dict], bool] | None = None,
     ):
         host, port = target.rsplit(":", 1)
         self.target = host, int(port)
@@ -31,6 +33,8 @@ class OrderingProxy:
         self.header_delay = header_delay
         self.body_delay = body_delay
         self.reply_gate = reply_gate
+        self.hold_request = hold_request
+        self.request_held = threading.Event()
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.release = threading.Event()
@@ -85,7 +89,10 @@ class OrderingProxy:
             while not self.stop.is_set():
                 request_payload = read_frame(downstream)
                 envelope = decode_envelope(request_payload)
-                beat = envelope.get("payload") if envelope.get("operation") == "beat" else None
+                beat = envelope.get("payload") if envelope.get("operation") == "beat_v5" else None
+                if isinstance(beat, dict) and self.hold_request and self.hold_request(beat):
+                    self.request_held.set()
+                    self.release.wait()
                 hold = False
                 with self.lock:
                     if self.hold_startup and self.selected is None and isinstance(beat, dict):

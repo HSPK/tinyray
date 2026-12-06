@@ -110,8 +110,8 @@ class AgentPool:
             record.result = {"status": "cancelled", "detail": detail}
             worker = record.worker
         # Reaching the worker directly rather than waiting for it to poll: a
-        # worker with every slot busy is not asking for anything. Fungible
-        # members have no seat; target only the tenure that took this dispatch.
+        # worker at capacity is not asking for anything. Target the tenure
+        # that took this dispatch, not a replacement on the same seat.
         if worker is not None:
             try:
                 owner = tinyray.pool("agent").snapshot().get(worker)
@@ -172,13 +172,13 @@ def serve(capacity: int, catalog: Catalog, total: int) -> AgentPool:
     for i in range(total):
         svc.submit_attempt(f"a-{i}", {"task": i})
 
-    with tinyray.join("agent_pool", "stateful", slot=0, serves=svc) as me:
-        me.ready(capability=catalog.capability, num_tasks=catalog.num_tasks)
+    with tinyray.join("agent_pool", slot=0, serves=svc) as me:
+        me.publish({"capability": catalog.capability, "num_tasks": catalog.num_tasks}, ready=True)
         agents = tinyray.pool("agent")
         grace = 2.0
         while not svc._stop_if_idle():
             svc.reclaim({h.identity for h in agents.snapshot()}, grace)
             time.sleep(0.1)
-        me.ready(finished=True)
+        me.publish({"finished": True}, ready=True)
         time.sleep(0.5)
     return svc

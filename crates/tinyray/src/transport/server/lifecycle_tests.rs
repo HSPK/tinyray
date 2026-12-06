@@ -161,7 +161,6 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
         .requests
         .lock()
         .unwrap()
-        .active
         .insert("first".into(), CancellationToken::default());
     let first = tokio::spawn({
         let connection = connection.clone();
@@ -172,7 +171,7 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
     });
     let length = peer.read_u32().await.unwrap();
     assert!(
-        connection.id_conflict("first").is_none(),
+        !connection.request_active("first"),
         "active ID outlived the first visible bytes"
     );
     let second = tokio::spawn({
@@ -189,7 +188,7 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
         }
     });
     tokio::time::timeout(Duration::from_secs(1), async {
-        while connection.replies.in_flight() != 2 {
+        while connection.replies.available_permits() != SERVER_FRAME_LIMIT - 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -211,19 +210,22 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
         .any(|bytes| bytes == b"second"));
     assert!(connection.closed.load(Ordering::Acquire));
     assert!(connection.writer.lock().await.is_none());
-    assert_eq!(connection.replies.in_flight(), 0);
+    assert_eq!(connection.replies.available_permits(), SERVER_FRAME_LIMIT);
 }
 
 #[tokio::test]
-async fn waiting_output_is_byte_bounded_and_request_id_retires_at_the_writer() {
+async fn waiting_output_holds_a_slot_and_request_id_retires_at_the_writer() {
     let (_server, mut connection, mut peer) = test_connection().await;
-    connection.replies = Arc::new(FrameBudgets::new(8, 1024, 1024));
-    let reply = RpcReply::success("same", vec![1; 600]);
+    connection.replies = Arc::new(Semaphore::new(10));
+    let reply = RpcReply::success("same", vec![1; 900 << 10]);
+    // Keep nine frames queued: the tenth crosses the former 8 MiB byte limit.
+    let _queued: Vec<_> = (0..9)
+        .map(|_| connection.prepare(&reply).unwrap())
+        .collect();
     connection
         .requests
         .lock()
         .unwrap()
-        .active
         .insert("same".into(), CancellationToken::default());
     let connection = Arc::new(connection);
     let lock = connection.writer.lock().await;
@@ -236,13 +238,13 @@ async fn waiting_output_is_byte_bounded_and_request_id_retires_at_the_writer() {
         }
     });
     tokio::time::timeout(Duration::from_secs(2), async {
-        while connection.replies.in_flight() != 1 {
+        while connection.replies.available_permits() != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert!(connection.id_conflict("same").is_some());
+    assert!(connection.request_active("same"));
     assert!(connection.prepare(&reply).is_none());
     drop(lock);
     let bytes = read_frame(&mut peer, MAX_RPC_FRAME_BYTES)
@@ -250,7 +252,7 @@ async fn waiting_output_is_byte_bounded_and_request_id_retires_at_the_writer() {
         .unwrap()
         .unwrap();
     assert_eq!(decode_message::<RpcReply>(&bytes).unwrap(), reply);
-    assert!(connection.id_conflict("same").is_none());
+    assert!(!connection.request_active("same"));
     assert!(connection.prepare(&reply).is_some());
     task.await.unwrap();
 }

@@ -28,12 +28,6 @@ class NativeMember:
 class NativeSnapshot:
     @property
     def revision(self) -> int: ...
-    @property
-    def fingerprint(self) -> int: ...
-    @property
-    def roster(self) -> int: ...
-    @property
-    def size(self) -> int | None: ...
     def __len__(self) -> int: ...
     def materialize(
         self,
@@ -62,14 +56,10 @@ class Client:
         self,
         endpoint: str,
         pool: str,
-        id: int,
+        slot: int,
         incarnation: int,
-        policy: str,
-        slot: int | None = ...,
-        size: int | None = ...,
         url: str | None = ...,
         methods: list[str] = ...,
-        exclusive: bool = ...,
         coalesce_ms: int = 50,
     ) -> None: ...
     @property
@@ -82,13 +72,11 @@ class Client:
     def watch(self, pools: list[str]) -> None:
         """Adds all subscriptions, or raises without changing the watch list."""
 
-    def set_state(self, state_msgpack: bytes, ready: bool) -> bool:
+    def set_state(self, state_msgpack: bytes, ready: bool | None = None) -> bool:
         """Validate the decoded state's compact JSON size; False if nothing changed."""
 
-    def set_state_only(self, state_msgpack: bytes) -> bool:
-        """Validate the same state budget and publish without touching readiness."""
-
-    def is_ready(self) -> bool: ...
+    @property
+    def ready(self) -> bool: ...
     def field_digest(self, pool: str, fields: list[str]) -> int | None:
         """A hash over only these fields of every member, plus who is present."""
 
@@ -126,14 +114,6 @@ class Client:
     def count_waiter(
         self, pool: str, count: int, filter_msgpack: bytes | None = ...
     ) -> NativeWait: ...
-    def departure_waiter(self, pool: str, identity: str) -> NativeWait: ...
-    def replacement_waiter(
-        self, pool: str, slot: int, previous: str | None = ..., capture: bool = ...
-    ) -> NativeWait: ...
-    def wait_epoch(
-        self, pool: str, timeout_ms: int, minimum: int | None = ...
-    ) -> tuple[int, NativeSnapshot | None, int, int, bool, bool, int]: ...
-    def epoch_valid(self, pool: str, roster: int) -> bool: ...
     def lookup(
         self, pool: str, filter_msgpack: bytes | None = ..., require_ready: bool = ...
     ) -> bytes:
@@ -157,15 +137,12 @@ class Client:
     ) -> NativeMember | None:
         """The occupant of a slot as a native member reference, or None."""
 
-    def pool_info(self, pool: str) -> tuple[int, int, int | None, list[str]] | None:
-        """(observer revision, roster, size, methods), or None if the pool is unseen."""
+    def pool_info(self, pool: str) -> tuple[int, int, list[str]] | None:
+        """(observer revision, roster, methods), or None if the pool is unseen."""
 
     def watch_view(
         self, pool: str, fields: list[str] | None, previous: int | None, *, baseline: bool = ...
     ) -> tuple[int, int | None, NativeSnapshot | None] | None: ...
-    def frozen(self, pool: str, require_ready: bool = ...) -> tuple[bytes, int, int, int] | None:
-        """(members MessagePack, their fingerprint, the pool's, the observer revision)."""
-
     def cache_revision(self) -> int:
         """Moves when cached membership or lifecycle state changes."""
 
@@ -178,7 +155,6 @@ class Client:
     def debug_wait_beat_revision(self, since: int, timeout_ms: int) -> int: ...
     def stats(self) -> dict[str, int]: ...
     def last_error(self) -> str: ...
-    def refused(self) -> str: ...
     def leave(self) -> None: ...
     def abandon(self) -> None:
         """Drop the runtime without shutting it down. Forked children only."""
@@ -224,16 +200,7 @@ class RpcServer:
         methods: list[str],
         callback: Callable[
             ...,
-            tuple[
-                int,
-                bytes,
-                str,
-                str,
-                str,
-                int | None,
-                int | None,
-                tuple[BlobRef, ...],
-            ],
+            tuple[int, bytes, str, str, str, int | None, int | None],
         ],
         owned: Callable[[], bool],
         host: str = "0.0.0.0",
@@ -257,7 +224,6 @@ def rpc_call_sync(
     timeout_ms: int,
     method: str | None = None,
     batch_len: int | None = None,
-    blob_owners: list[BlobRef] | tuple[BlobRef, ...] | None = None,
     caller_seated: bool | None = None,
 ) -> RpcOutcome: ...
 def rpc_call_async(
@@ -271,7 +237,6 @@ def rpc_call_async(
     timeout_ms: int,
     method: str | None = None,
     batch_len: int | None = None,
-    blob_owners: list[BlobRef] | tuple[BlobRef, ...] | None = None,
     caller_seated: bool | None = None,
 ) -> RpcCallTicket: ...
 def rpc_reset_after_fork() -> None: ...
@@ -295,42 +260,12 @@ RPC_STATUS_MALFORMED_PROTOCOL: int
 RPC_STATUS_INTERNAL: int
 RPC_PROTOCOL: int
 RPC_MAX_FRAME_BYTES: int
-BLOB_MAX_BYTES: int
-BLOB_MAX_REFS_PER_MESSAGE: int
-BLOB_MAX_MAPPED_BYTES_PER_MESSAGE: int
-BLOB_MAX_DECODED_HANDLES: int
-BLOB_MAX_DECODED_MAPPINGS: int
-BLOB_MAX_DECODED_BYTES: int
 WAIT_PENDING: int
 WAIT_READY: int
 WAIT_TIMEOUT: int
 WAIT_FENCED: int
 WAIT_CLOSED: int
-WAIT_STALE: int
-WAIT_NO_SIZE: int
-WAIT_MISMATCH: int
 
 version: str
 
 def serve_registry(listen: str, ttl_ms: int) -> None: ...
-
-class BlobError(RuntimeError): ...
-
-class BlobRef:
-    @classmethod
-    def create(cls, data: Any, max_bytes: int = ...) -> BlobRef: ...
-    @classmethod
-    def from_descriptor(cls, descriptor: bytes, max_bytes: int = ...) -> BlobRef: ...
-    @property
-    def closed(self) -> bool: ...
-    def descriptor(self) -> bytes: ...
-    def close(self) -> None: ...
-    def view(self) -> memoryview: ...
-    def __len__(self) -> int: ...
-    def __bytes__(self) -> bytes: ...
-    def __enter__(self) -> BlobRef: ...
-    def __exit__(self, type: Any, value: Any, traceback: Any) -> bool: ...
-    def _clone(self) -> BlobRef: ...
-    def _after_fork_close(self) -> None: ...
-
-def blob_close_after_fork() -> None: ...

@@ -20,8 +20,8 @@ def _wait_for_beats(client, target: int, timeout: float = 10) -> None:
 
 
 def test_idle_heartbeats_reuse_one_clean_connection(registry):
-    with tinyray.join("persistent", coalesce_ms=0) as me:
-        me.ready().flush(timeout=5)
+    with tinyray.join("persistent", slot=0, coalesce_ms=0) as me:
+        me.publish(ready=True).flush(timeout=5)
         client = me._c
         deadline = time.monotonic() + 5
         while client.debug_registry_transport()["reuses"] < 1:
@@ -49,13 +49,11 @@ def test_publication_cancels_and_discards_the_held_connection(long_lease):
     try:
         with tinyray.join(
             "cancel-held",
-            "stateful",
             slot=0,
-            size=1,
             registry_url=proxy.endpoint,
             coalesce_ms=0,
         ) as me:
-            me.ready(step=0).flush(timeout=5)
+            me.publish({"step": 0}, ready=True).flush(timeout=5)
             deadline = time.monotonic() + 5
             while True:
                 with proxy.lock:
@@ -70,7 +68,7 @@ def test_publication_cancels_and_discards_the_held_connection(long_lease):
                 revision = me._c.debug_beat_revision()
                 me._c.debug_wait_beat_revision(revision, 5000)
 
-            me.update(step=1).flush(timeout=5)
+            me.publish({"step": 1}).flush(timeout=5)
             with proxy.lock:
                 assert proxy.opened > opened, "cancelled held request reused its dirty socket"
             assert tinyray.pool(me.pool).slot(0).state["step"] == 1
@@ -79,9 +77,9 @@ def test_publication_cancels_and_discards_the_held_connection(long_lease):
 
 
 def test_registry_restart_reconnects_and_cleanup_releases_the_idle_stream(registry):
-    me = tinyray.join("persistent-restart", "stateful", slot=0, size=1, coalesce_ms=0)
+    me = tinyray.join("persistent-restart", slot=0, coalesce_ms=0)
     try:
-        me.ready(step=0).flush(timeout=5)
+        me.publish({"step": 0}, ready=True).flush(timeout=5)
         client = me._c
         before = client.debug_registry_transport()["connections"]
         failures = client.stats()["beats_failed"]
@@ -92,7 +90,7 @@ def test_registry_restart_reconnects_and_cleanup_releases_the_idle_stream(regist
             assert time.monotonic() < deadline
             client.debug_wait_beat_revision(revision, 5000)
         registry.start()
-        me.update(step=1).flush(timeout=15)
+        me.publish({"step": 1}).flush(timeout=15)
         assert client.debug_registry_transport()["connections"] > before
         assert tinyray.pool(me.pool).slot(0).state["step"] == 1
     finally:

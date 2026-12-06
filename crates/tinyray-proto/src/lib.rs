@@ -64,17 +64,6 @@ pub const MAX_WATCH: usize = 64;
 /// registry and FFI input contract before the MessagePack cutover.
 pub const MAX_VALUE_DEPTH: usize = 128;
 
-/// Collective ranks use their slot as the registry key for ownership and fencing.
-pub fn collective_seat_error(policy: &str, id: u64, slot: Option<u64>) -> Option<String> {
-    if policy != "collective" || slot == Some(id) {
-        return None;
-    }
-    Some(match slot {
-        None => "a collective member must declare a slot".into(),
-        Some(slot) => format!("collective member id {id} must equal its slot {slot}"),
-    })
-}
-
 pub fn value_within_depth_limit(value: &Value) -> bool {
     let mut pending = vec![(value, 0usize)];
     while let Some((value, depth)) = pending.pop() {
@@ -145,9 +134,7 @@ fn integer_matches_float(integer: &serde_json::Number, float: f64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Beat {
     pub pool: String,
-    #[serde(default)]
-    pub slot: Option<u64>,
-    pub id: u64,
+    pub slot: u64,
     pub incarnation: u64,
     /// Monotonic within one incarnation; covers state, readiness and URL.
     /// Missing means a legacy client without publication ordering. Once a
@@ -155,9 +142,6 @@ pub struct Beat {
     /// lease: delayed requests must not undo an acknowledged publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication: Option<u64>,
-    pub policy: String,
-    #[serde(default)]
-    pub size: Option<u64>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -166,11 +150,6 @@ pub struct Beat {
     pub ready: bool,
     #[serde(default)]
     pub leaving: bool,
-    /// Take the seat only if it is free. Restarting members want the opposite
-    /// -- a rank must reclaim its seat even while the dead one's lease runs --
-    /// so this is opt-in.
-    #[serde(default)]
-    pub exclusive: bool,
     #[serde(default)]
     pub methods: Vec<String>,
     /// Pools this process wants to hear about.
@@ -194,11 +173,8 @@ pub struct Beat {
 pub struct PoolDelta {
     pub version: u64,
     pub roster: u64,
-    pub policy: String,
     #[serde(default)]
     pub methods: Vec<String>,
-    #[serde(default)]
-    pub size: Option<u64>,
     #[serde(default)]
     pub changed: Vec<Member>,
     #[serde(default)]
@@ -230,13 +206,8 @@ pub struct BeatAck {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     pub ttl_ms: u64,
-    /// False means the seat was taken by a later incarnation. Give up.
+    /// False means this tenure was not admitted. It must not publish or serve.
     pub accepted: bool,
-    /// Set when the refusal was about the pool's shape rather than the seat,
-    /// so the caller can be told what it disagreed about instead of guessing
-    /// from a roll call that never completes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
     #[serde(default)]
     pub pools: HashMap<String, PoolDelta>,
 }
@@ -250,7 +221,8 @@ pub struct BeatAck {
 ///      state, readiness or URL of the same incarnation
 ///   3  uses the native length-prefixed MessagePack registry transport
 ///   4  supports opt-in, connection-scoped, bounded full snapshot pages
-pub const PROTOCOL: u32 = 4;
+///   5  requires a slot on every registration; no pool policy or declared size
+pub const PROTOCOL: u32 = 5;
 
 #[cfg(test)]
 mod tests {

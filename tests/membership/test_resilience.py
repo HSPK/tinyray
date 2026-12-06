@@ -12,8 +12,8 @@ import tinyray
 PEER = textwrap.dedent(
     """
     import os, sys, tinyray
-    me = tinyray.join("env", "churn")
-    me.ready(worker=os.getpid())
+    me = tinyray.join("env", slot=int(sys.argv[1]))
+    me.publish(dict(worker=os.getpid()), ready=True)
     print("READY", flush=True)
     sys.stdin.readline()
     """
@@ -22,13 +22,16 @@ PEER = textwrap.dedent(
 
 def test_registry_can_die_and_peers_still_find_each_other(registry):
     """The promise: kill every replica and already-connected work continues."""
-    me = tinyray.join("env", "churn")
-    me.ready(role="driver")
+    me = tinyray.join("env", slot=0)
+    me.publish({"role": "driver"}, ready=True)
     procs = [
         subprocess.Popen(
-            [sys.executable, "-c", PEER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            [sys.executable, "-c", PEER, str(slot)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
         )
-        for _ in range(3)
+        for slot in range(1, 4)
     ]
     try:
         for p in procs:
@@ -75,8 +78,8 @@ def test_heartbeat_survives_the_main_thread_holding_the_gil(registry):
     heartbeat thread would stall, the lease would expire, and a healthy rank
     would be declared dead. A native thread does not need the GIL.
     """
-    me = tinyray.join("trainer", "collective", slot=0, size=1)
-    me.ready()
+    me = tinyray.join("trainer", slot=0)
+    me.publish(ready=True)
     tinyray.pool("trainer").wait(count=1, timeout=10)
 
     hold = registry.ttl_ms / 1000 * 5  # 10s against a 2s lease

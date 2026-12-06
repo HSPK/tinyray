@@ -7,30 +7,18 @@ owns standard dataclass serialization and annotation conversion.
 from __future__ import annotations
 
 import sys
-import threading
 import typing
-from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
 from functools import lru_cache
 from typing import Any
 
 import msgspec
 
-from . import _tinyray as _native
-
 _EXT_BIG_INT = 121
 _EXT_BIG_DICT = 122
 _EXT_BIG_SET = 123
-_EXT_BLOB_REF = 124
 _EXT_TUPLE_KEY = 125
 _EXT_FROZENSET_KEY = 126
-
-BlobRef = _native.BlobRef
-BlobError = _native.BlobError
-_MAX_BLOB_REFS_PER_MESSAGE = _native.BLOB_MAX_REFS_PER_MESSAGE
-_MAX_BLOB_MAPPED_BYTES_PER_MESSAGE = _native.BLOB_MAX_MAPPED_BYTES_PER_MESSAGE
-_BLOB_HEADER_BYTES = 32
-_codec_local = threading.local()
 
 _PYDANTIC_ERROR = (
     "Pydantic models are unsupported in tinyray 0.18; use a standard "
@@ -38,38 +26,7 @@ _PYDANTIC_ERROR = (
 )
 
 
-class _BlobScopeRequired(Exception):
-    pass
-
-
 def _decode_ext(code: int, data: memoryview) -> Any:
-    if code == _EXT_BLOB_REF:
-        if len(data) > 4096:
-            raise BlobError("BlobRef descriptor exceeds 4096 bytes")
-        raw = bytes(data)
-        state = getattr(_codec_local, "decode", None)
-        if state is not None:
-            state["refs"] += 1
-            if state["refs"] > _MAX_BLOB_REFS_PER_MESSAGE:
-                raise BlobError(
-                    f"MessagePack contains more than {_MAX_BLOB_REFS_PER_MESSAGE} BlobRef values"
-                )
-            cached = state["cache"].get(raw)
-            if cached is not None:
-                return cached._clone()
-            size = _descriptor_size(raw)
-            if size is not None:
-                mapped = state["mapped_bytes"] + _BLOB_HEADER_BYTES + size
-                if mapped > _MAX_BLOB_MAPPED_BYTES_PER_MESSAGE:
-                    raise BlobError(
-                        "MessagePack BlobRef mappings exceed the "
-                        f"{_MAX_BLOB_MAPPED_BYTES_PER_MESSAGE}-byte aggregate limit"
-                    )
-                state["mapped_bytes"] = mapped
-        blob = BlobRef.from_descriptor(raw)
-        if state is not None:
-            state["cache"][raw] = blob
-        return blob
     raw = bytes(data)
     if code == _EXT_BIG_INT:
         return int(raw.decode("ascii"))
@@ -85,52 +42,7 @@ def _decode_ext(code: int, data: memoryview) -> Any:
     return msgspec.msgpack.Ext(code, raw)
 
 
-def _decode_ext_fast(code: int, data: memoryview) -> Any:
-    raise _BlobScopeRequired
-
-
 _decoder = msgspec.msgpack.Decoder(ext_hook=_decode_ext)
-_fast_decoder = msgspec.msgpack.Decoder(ext_hook=_decode_ext_fast)
-
-
-def _descriptor_size(raw: bytes) -> int | None:
-    try:
-        descriptor = msgspec.msgpack.decode(raw)
-    except msgspec.DecodeError:
-        return None
-    if not isinstance(descriptor, dict):
-        return None
-    size = descriptor.get("size")
-    return size if type(size) is int and size >= 0 else None
-
-
-@contextmanager
-def blob_decode_scope():
-    current = getattr(_codec_local, "decode", None)
-    if current is not None:
-        yield
-        return
-    _codec_local.decode = {"refs": 0, "mapped_bytes": 0, "cache": {}}
-    try:
-        yield
-    finally:
-        del _codec_local.decode
-
-
-def _decode_with_scope(decoder: msgspec.msgpack.Decoder[Any], raw: Any) -> Any:
-    with blob_decode_scope():
-        return decoder.decode(raw)
-
-
-def _decode_maybe_scoped(
-    decoder: msgspec.msgpack.Decoder[Any],
-    fast_decoder: msgspec.msgpack.Decoder[Any],
-    raw: Any,
-) -> Any:
-    try:
-        return fast_decoder.decode(raw)
-    except _BlobScopeRequired:
-        return _decode_with_scope(decoder, raw)
 
 
 def _is_pydantic_type(value: Any) -> bool:
@@ -303,108 +215,26 @@ def _prepare_bigints(value: Any, active: set[int]) -> Any:
 
 
 def _enc_hook(value: Any) -> Any:
-    if type(value) is BlobRef:
-        if value.closed:
-            raise BlobError("cannot encode a closed BlobRef")
-        state = getattr(_codec_local, "encode", None)
-        if state is not None and id(value) not in state["seen"]:
-            state["seen"].add(id(value))
-            state["owners"].append(value)
-        return msgspec.msgpack.Ext(_EXT_BLOB_REF, value.descriptor())
     if _is_pydantic_type(type(value)):
         raise TypeError(_PYDANTIC_ERROR)
     raise TypeError(f"Encoding objects of type {type(value).__name__} is unsupported")
 
 
-def _enc_hook_fast(value: Any) -> Any:
-    if type(value) is BlobRef:
-        raise _BlobScopeRequired
-    return _enc_hook(value)
-
-
 _encoder = msgspec.msgpack.Encoder(enc_hook=_enc_hook)
-_fast_encoder = msgspec.msgpack.Encoder(enc_hook=_enc_hook_fast)
-
-
-def _encode_with_blob_scope(value: Any) -> tuple[bytes, tuple[BlobRef, ...]]:
-    current = getattr(_codec_local, "encode", None)
-    own_scope = current is None
-    if own_scope:
-        current = {"owners": [], "seen": set()}
-        _codec_local.encode = current
-    assert current is not None
-    try:
-        try:
-            encoded = _encoder.encode(value)
-        except OverflowError:
-            encoded = _encoder.encode(_prepare_bigints(value, set()))
-        return encoded, tuple(current["owners"])
-    finally:
-        if own_scope:
-            del _codec_local.encode
-
-
-def _encode_prepared(value: Any) -> tuple[bytes, tuple[BlobRef, ...]]:
-    try:
-        return _fast_encoder.encode(value), ()
-    except (_BlobScopeRequired, OverflowError):
-        return _encode_with_blob_scope(value)
 
 
 def dumps(value: Any) -> bytes:
     """Encode one application value with native MessagePack semantics."""
     _reject_pydantic_values(value)
-    return _encode_prepared(value)[0]
-
-
-def dumps_with_blob_refs(value: Any) -> tuple[bytes, tuple[BlobRef, ...]]:
-    """Encode one value and return the exact BlobRef owners encountered."""
-    _reject_pydantic_values(value)
-    return _encode_prepared(value)
-
-
-def blob(data: Any, *, max_bytes: int = _native.BLOB_MAX_BYTES) -> BlobRef:
-    """Copy one bytes-like value into a sealed same-host Linux memfd."""
-    return BlobRef.create(data, max_bytes=max_bytes)
-
-
-def blob_refs(value: Any) -> tuple[BlobRef, ...]:
-    """BlobRefs nested in one outgoing application value, retained until delivery."""
-    pending = [value]
-    seen: set[int] = set()
-    found: list[BlobRef] = []
-    while pending:
-        current = pending.pop()
-        if type(current) is BlobRef:
-            if current.closed:
-                raise BlobError("cannot send a closed BlobRef")
-            found.append(current)
-            continue
-        if not isinstance(current, (list, tuple, set, frozenset, dict)) and not (
-            is_dataclass(current) and not isinstance(current, type)
-        ):
-            continue
-        marker = id(current)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        if isinstance(current, dict):
-            pending.extend(current.keys())
-            pending.extend(current.values())
-        elif isinstance(current, (list, tuple, set, frozenset)):
-            pending.extend(current)
-        else:
-            pending.extend(getattr(current, field.name) for field in fields(current))
-    return tuple(found)
-
-
-def close_blobs_after_fork() -> None:
-    _native.blob_close_after_fork()
+    try:
+        return _encoder.encode(value)
+    except OverflowError:
+        return _encoder.encode(_prepare_bigints(value, set()))
 
 
 def loads(raw: Any) -> Any:
     """Decode one complete application value."""
-    return _decode_maybe_scoped(_decoder, _fast_decoder, raw)
+    return _decoder.decode(raw)
 
 
 def convert(value: Any, want: Any) -> Any:
@@ -423,16 +253,11 @@ def _typed_decoder(want: Any) -> msgspec.msgpack.Decoder:
     return msgspec.msgpack.Decoder(want, strict=False, ext_hook=_decode_ext)
 
 
-@lru_cache(maxsize=128)
-def _typed_fast_decoder(want: Any) -> msgspec.msgpack.Decoder:
-    return msgspec.msgpack.Decoder(want, strict=False, ext_hook=_decode_ext_fast)
-
-
 def convert_msgpack(raw: Any, want: Any) -> Any:
     """Restore directly from one MessagePack value, avoiding an untyped graph."""
     _reject_pydantic_type(want)
     try:
-        return _decode_maybe_scoped(_typed_decoder(want), _typed_fast_decoder(want), raw)
+        return _typed_decoder(want).decode(raw)
     except msgspec.ValidationError:
         # Custom extensions for arbitrary-size integers and hashable composite
         # keys are materialized by ext_hook before ordinary conversion.

@@ -15,8 +15,8 @@ SERVER = textwrap.dedent(
     import sys, tinyray
     class S:
         def ping(self) -> str: return "pong"
-    with tinyray.join("s", "stateful", slot=0, size=1, serves=S()) as me:
-        me.ready(); print("READY", flush=True); sys.stdin.readline()
+    with tinyray.join("s", slot=0, serves=S()) as me:
+        me.publish(ready=True); print("READY", flush=True); sys.stdin.readline()
     """
 )
 
@@ -41,8 +41,8 @@ def served(registry):
 
 def test_first_lookup_does_not_call_a_full_pool_empty(served):
     """一个满员两秒的池子，首次查询不能说它是空的。"""
-    with tinyray.join("c", "churn") as me:
-        me.ready()
+    with tinyray.join("c", slot=0) as me:
+        me.publish(ready=True)
         assert len(tinyray.pool("s").all()) == 1
         assert tinyray.pool("s").slot(0).ping() == "pong"
         tinyray.pool("s").pick()
@@ -50,8 +50,8 @@ def test_first_lookup_does_not_call_a_full_pool_empty(served):
 
 def test_an_empty_pool_answers_fast_and_stays_fast(registry):
     """空池必须与冷缓存区分开，否则每次查询都要等满超时。"""
-    with tinyray.join("c", "churn") as me:
-        me.ready()
+    with tinyray.join("c", slot=0) as me:
+        me.publish(ready=True)
         t0 = time.monotonic()
         assert tinyray.pool("ghost").all() == []
         first = time.monotonic() - t0
@@ -68,8 +68,8 @@ def test_an_empty_pool_answers_fast_and_stays_fast(registry):
 
 def test_a_dead_registry_does_not_stall_lookups(registry):
     """注册中心可以死而不停工 —— 包括不把查询变成一连串超时。"""
-    with tinyray.join("c", "churn") as me:
-        me.ready()
+    with tinyray.join("c", slot=0) as me:
+        me.publish(ready=True)
         tinyray.pool("warm").all()
         registry.stop()
         time.sleep(1.5)

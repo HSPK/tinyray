@@ -11,7 +11,6 @@ import socket
 import struct
 import threading
 import time
-import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -339,6 +338,7 @@ def test_idle_connection_cap_is_process_global_not_per_endpoint():
                 "cap",
                 {
                     "id": index,
+                    "slot": index,
                     "incarnation": 1,
                     "url": server.url("127.0.0.1"),
                     "ready": True,
@@ -382,35 +382,19 @@ def test_silent_and_partial_prefix_connections_do_not_block_an_ordinary_call(ser
             connection.close()
 
 
-def test_bulk_frame_budget_refuses_before_body_read_and_preserves_small_calls(served):
-    service, server, handle = served
-    attackers = []
-    try:
-        for _ in range(2):
-            connection = _connect(handle.url)
-            connection.sendall(struct.pack(">I", MAX_FRAME))
-            attackers.append(connection)
-        deadline = time.monotonic() + 2
-        while server.counters.snapshot()["bulk_frame_bytes"] != 2 * MAX_FRAME:
-            assert time.monotonic() < deadline, "maximum frames never reserved their bounded budget"
-            time.sleep(0.005)
+def test_concurrent_calls_are_not_limited_by_their_combined_size(registry):
+    rendezvous = threading.Barrier(10, timeout=5)
 
-        with _connect(handle.url) as refused:
-            refused.sendall(struct.pack(">I", MAX_FRAME))
-            reply = recv_reply(refused)
-            assert reply["id"] == ""
-            assert reply["status"] == "concurrency_refused"
-            assert "byte budgets" in reply["error"]["message"]
-            assert refused.recv(1) == b""
+    class Echo:
+        def echo(self, data: bytes) -> bytes:
+            rendezvous.wait()
+            return data
 
-        assert handle.ping.timeout(2)() == "pong"
-        assert service.calls == 1
-        stats = server.counters.snapshot()
-        assert stats["bulk_frame_bytes"] == 2 * MAX_FRAME
-        assert stats["small_frame_bytes"] == 0
-    finally:
-        for connection in attackers:
-            connection.close()
+    data = b"x" * (900 << 10)
+    with tinyray.join("concurrent-frames", slot=0, serves=Echo()) as me:
+        call = tinyray.pool(me.pool).slot(0).echo
+        with ThreadPoolExecutor(max_workers=10) as workers:
+            assert list(workers.map(call, [data] * 10)) == [data] * 10
 
 
 class FakePeer:
@@ -870,9 +854,7 @@ def test_timeout_during_a_partial_write_is_not_delivered():
 
     peer = FakePeer(handler)
     handle = _fake_handle(peer.endpoint)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", tinyray.OversizeWarning)
-        with pytest.raises(tinyray.NotDelivered, match="not completely written"):
-            handle.echo.timeout(0.02)("x" * (8 << 20))
+    with pytest.raises(tinyray.NotDelivered, match="not completely written"):
+        handle.echo.timeout(0.02)("x" * (8 << 20))
     assert accepted.wait(1)
     peer.join()

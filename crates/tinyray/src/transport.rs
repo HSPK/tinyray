@@ -1,6 +1,3 @@
-use crate::blob::{
-    clear_inherited_rpc_blob_owners, decode, encode_with_blob_owners, BlobRef, RpcBlobOwners,
-};
 use crate::fds::{FdTable, RawFd};
 use crate::fork::{ProcessLocal, ProcessOwned};
 use crate::service::{CallContext, CancellationToken, Service, ServiceRequest};
@@ -32,7 +29,6 @@ use std::os::fd::AsRawFd;
 mod client;
 mod server;
 
-use client::BlobReplyAck;
 pub use client::{Client, ClientRequestCancellation, ReceivedRawReply, ReceivedRpcReply, Target};
 pub use server::{Server, ServerConfig, ServerStats};
 pub(crate) use server::{ServerDrain, SERVING};
@@ -46,31 +42,17 @@ const PREFERRED_INFLIGHT_PER_CONNECTION: usize = 2;
 const MAX_INFLIGHT_PER_ENDPOINT: usize = 256;
 const MAX_INFLIGHT_PROCESS: usize = 512;
 const MAX_ABANDONED_PER_CONNECTION: usize = 256;
-pub const MAX_BLOB_REFS_PER_REPLY: usize = crate::MAX_BLOB_REFS_PER_MESSAGE;
-pub const MAX_BLOB_BYTES_PER_REPLY: usize = crate::MAX_BLOB_MAPPED_BYTES_PER_MESSAGE;
-pub const MAX_UNACKED_BLOB_REFS_PER_CONNECTION: usize = 128;
-pub const MAX_UNACKED_BLOB_BYTES_PER_CONNECTION: usize = 512 << 20;
-pub const MAX_UNACKED_BLOB_REFS_PER_SERVER: usize = 512;
-pub const MAX_UNACKED_BLOB_BYTES_PER_SERVER: usize = 1 << 30;
-pub const MAX_UNACKED_BLOB_REFS_PROCESS: usize = 2_048;
-pub const MAX_UNACKED_BLOB_BYTES_PROCESS: usize = 2 << 30;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVER_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const SERVER_BLOB_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 const GLOBAL_CONNECTION_LIMIT: usize = 2_048;
 const SERVER_CONNECTION_LIMIT: usize = 512;
 const GLOBAL_FRAME_LIMIT: usize = 512;
 const SERVER_FRAME_LIMIT: usize = 128;
 const SMALL_FRAME_MAX_BYTES: usize = 1 << 20;
-const GLOBAL_SMALL_FRAME_BUDGET_BYTES: usize = 32 << 20;
-const SERVER_SMALL_FRAME_BUDGET_BYTES: usize = 8 << 20;
-const GLOBAL_BULK_FRAME_BUDGET_BYTES: usize = 4 * MAX_RPC_FRAME_BYTES;
-const SERVER_BULK_FRAME_BUDGET_BYTES: usize = 2 * MAX_RPC_FRAME_BYTES;
 
 static SERVER_GLOBAL_CONNECTIONS: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
-static SERVER_GLOBAL_FRAMES: ProcessLocal<Arc<FrameBudgets>> = ProcessLocal::new();
-static SERVER_GLOBAL_BLOB_REPLIES: ProcessLocal<Arc<BlobReplyBudget>> = ProcessLocal::new();
+static SERVER_GLOBAL_FRAMES: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
 
 fn server_global_connections() -> Arc<Semaphore> {
     SERVER_GLOBAL_CONNECTIONS
@@ -78,102 +60,10 @@ fn server_global_connections() -> Arc<Semaphore> {
         .clone()
 }
 
-fn server_global_frames() -> Arc<FrameBudgets> {
+fn server_global_frames() -> Arc<Semaphore> {
     SERVER_GLOBAL_FRAMES
-        .get_or_init(|| {
-            Arc::new(FrameBudgets::new(
-                GLOBAL_FRAME_LIMIT,
-                GLOBAL_SMALL_FRAME_BUDGET_BYTES,
-                GLOBAL_BULK_FRAME_BUDGET_BYTES,
-            ))
-        })
+        .get_or_init(|| Arc::new(Semaphore::new(GLOBAL_FRAME_LIMIT)))
         .clone()
-}
-
-fn server_global_blob_replies() -> Arc<BlobReplyBudget> {
-    SERVER_GLOBAL_BLOB_REPLIES
-        .get_or_init(|| {
-            Arc::new(BlobReplyBudget::new(
-                MAX_UNACKED_BLOB_REFS_PROCESS,
-                MAX_UNACKED_BLOB_BYTES_PROCESS,
-            ))
-        })
-        .clone()
-}
-
-pub fn reset_blob_reply_budgets_after_fork() {
-    // Install this process's fresh budget, without touching a mutex a
-    // vanished dispatch worker may have held.
-    server_global_blob_replies();
-}
-
-struct BlobReplyBudget {
-    max_refs: usize,
-    max_bytes: usize,
-    state: Mutex<BlobReplyBudgetState>,
-}
-
-#[derive(Default)]
-struct BlobReplyBudgetState {
-    refs: usize,
-    bytes: usize,
-}
-
-impl BlobReplyBudget {
-    fn new(max_refs: usize, max_bytes: usize) -> Self {
-        Self {
-            max_refs,
-            max_bytes,
-            state: Mutex::new(BlobReplyBudgetState::default()),
-        }
-    }
-
-    fn try_acquire(self: &Arc<Self>, refs: usize, bytes: usize) -> Option<BlobReplyPermit> {
-        let mut state = self.state.lock().unwrap();
-        if state.refs.checked_add(refs)? > self.max_refs
-            || state.bytes.checked_add(bytes)? > self.max_bytes
-        {
-            return None;
-        }
-        state.refs += refs;
-        state.bytes += bytes;
-        Some(BlobReplyPermit {
-            budget: self.clone(),
-            refs,
-            bytes,
-        })
-    }
-
-    fn usage(&self) -> (usize, usize) {
-        let state = self.state.lock().unwrap();
-        (state.refs, state.bytes)
-    }
-}
-
-struct BlobReplyPermit {
-    budget: Arc<BlobReplyBudget>,
-    refs: usize,
-    bytes: usize,
-}
-
-impl Drop for BlobReplyPermit {
-    fn drop(&mut self) {
-        let mut state = self.budget.state.lock().unwrap();
-        state.refs = state.refs.saturating_sub(self.refs);
-        state.bytes = state.bytes.saturating_sub(self.bytes);
-    }
-}
-
-struct BlobReplyAdmission {
-    _process: BlobReplyPermit,
-    _server: BlobReplyPermit,
-    _connection: BlobReplyPermit,
-}
-
-struct BlobResponseLease {
-    _owners: RpcBlobOwners,
-    _admission: BlobReplyAdmission,
-    expires_at: Instant,
 }
 
 struct RuntimeOwner {
@@ -222,88 +112,12 @@ impl Drop for RuntimeOwner {
     }
 }
 
-struct FrameBudgets {
-    frame_limit: usize,
-    small_limit: usize,
-    bulk_limit: usize,
-    frames: Arc<Semaphore>,
-    small_bytes: Arc<Semaphore>,
-    bulk_bytes: Arc<Semaphore>,
-}
+type SlotPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
-impl FrameBudgets {
-    fn new(frame_limit: usize, small_limit: usize, bulk_limit: usize) -> Self {
-        Self {
-            frame_limit,
-            small_limit,
-            bulk_limit,
-            frames: Arc::new(Semaphore::new(frame_limit)),
-            small_bytes: Arc::new(Semaphore::new(small_limit)),
-            bulk_bytes: Arc::new(Semaphore::new(bulk_limit)),
-        }
-    }
-
-    fn in_flight(&self) -> usize {
-        self.frame_limit - self.frames.available_permits()
-    }
-
-    fn small_bytes(&self) -> usize {
-        self.small_limit - self.small_bytes.available_permits()
-    }
-
-    fn bulk_bytes(&self) -> usize {
-        self.bulk_limit - self.bulk_bytes.available_permits()
-    }
-}
-
-struct FrameAdmission {
-    _global_frame: OwnedSemaphorePermit,
-    _endpoint_frame: OwnedSemaphorePermit,
-    _global_bytes: OwnedSemaphorePermit,
-    _endpoint_bytes: OwnedSemaphorePermit,
-}
-
-fn try_admit_frame(
-    global: &Arc<FrameBudgets>,
-    endpoint: &Arc<FrameBudgets>,
-    length: usize,
-) -> Option<FrameAdmission> {
-    let permits = u32::try_from(length).ok()?;
-    let global_frame = global.frames.clone().try_acquire_owned().ok()?;
-    let endpoint_frame = endpoint.frames.clone().try_acquire_owned().ok()?;
-    let (global_bytes, endpoint_bytes) = if length <= SMALL_FRAME_MAX_BYTES {
-        (
-            global
-                .small_bytes
-                .clone()
-                .try_acquire_many_owned(permits)
-                .ok()?,
-            endpoint
-                .small_bytes
-                .clone()
-                .try_acquire_many_owned(permits)
-                .ok()?,
-        )
-    } else {
-        (
-            global
-                .bulk_bytes
-                .clone()
-                .try_acquire_many_owned(permits)
-                .ok()?,
-            endpoint
-                .bulk_bytes
-                .clone()
-                .try_acquire_many_owned(permits)
-                .ok()?,
-        )
-    };
-    Some(FrameAdmission {
-        _global_frame: global_frame,
-        _endpoint_frame: endpoint_frame,
-        _global_bytes: global_bytes,
-        _endpoint_bytes: endpoint_bytes,
-    })
+fn try_admit_slots(global: &Arc<Semaphore>, local: &Arc<Semaphore>) -> Option<SlotPermits> {
+    let global = global.clone().try_acquire_owned().ok()?;
+    let local = local.clone().try_acquire_owned().ok()?;
+    Some((global, local))
 }
 
 #[derive(Clone, Debug)]
@@ -315,12 +129,11 @@ pub struct RemoteFailure {
     pub payload: Vec<u8>,
     pub batch_index: Option<u16>,
     pub completed: Option<u16>,
-    _blob_ack: Option<BlobReplyAck>,
 }
 
 impl RemoteFailure {
     pub fn decode_payload<T: DeserializeOwned>(&self) -> Result<T, CallError> {
-        decode(&self.payload).map_err(|error| {
+        decode_message(&self.payload).map_err(|error| {
             CallError::OutcomeUnknown(format!("error payload is malformed: {error}"))
         })
     }

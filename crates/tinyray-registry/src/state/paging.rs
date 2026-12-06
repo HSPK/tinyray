@@ -17,9 +17,7 @@ struct Snapshot {
 
 impl Pool {
     fn metadata_bytes(&self, name: &str) -> usize {
-        256 + name.len()
-            + self.policy.len()
-            + self.methods.iter().map(|m| m.len() + 5).sum::<usize>()
+        256 + name.len() + self.methods.iter().map(|m| m.len() + 5).sum::<usize>()
     }
 
     fn delta_bound(&self, name: &str, seen: Option<u64>) -> usize {
@@ -94,7 +92,6 @@ pub(crate) struct SyncState {
     next_watch: usize,
     next_large: usize,
     pub(crate) page: Option<PoolPage>,
-    pub(crate) member_size: Option<u64>,
 }
 
 impl SyncState {

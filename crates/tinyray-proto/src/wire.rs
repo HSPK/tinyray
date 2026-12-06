@@ -11,7 +11,7 @@ pub const LENGTH_PREFIX_BYTES: usize = 4;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 512 << 10;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 64 << 20;
 
-pub const OP_BEAT: &str = "beat";
+pub const OP_BEAT: &str = "beat_v5";
 pub const OP_BEAT_ACK: &str = "beat_ack";
 pub const OP_HEALTH: &str = "health";
 pub const OP_HEALTH_ACK: &str = "health_ack";

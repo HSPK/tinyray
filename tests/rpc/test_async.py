@@ -25,8 +25,8 @@ ASYNC_SERVER = textwrap.dedent(
             raise KeyError("no such rollout")
 
     async def main():
-        me = tinyray.join("acollector", "stateful", slot=0, serves=Collector())
-        me.ready(loop=id(asyncio.get_running_loop()))
+        me = tinyray.join("acollector", slot=0, serves=Collector())
+        me.publish(dict(loop=id(asyncio.get_running_loop())), ready=True)
         print("READY", flush=True)
         await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
 
@@ -37,8 +37,8 @@ ASYNC_SERVER = textwrap.dedent(
 
 @pytest.fixture
 def async_peer(registry):
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     proc = subprocess.Popen(
         [sys.executable, "-c", ASYNC_SERVER],
         stdin=subprocess.PIPE,
@@ -92,7 +92,7 @@ def test_external_loop_task_cannot_deadlock_an_active_handler(registry, shutdown
                         print("finalizer drained", flush=True)
 
             if shutdown == "member":
-                member = tinyray.join("drain", slot=0, serves=Service()).ready().flush()
+                member = tinyray.join("drain", slot=0, serves=Service()).publish(ready=True).flush()
                 peer = tinyray.apool("drain").slot(0)
             else:
                 server = MethodServer(Service(), "drain/0#1", host="127.0.0.1")
@@ -119,14 +119,14 @@ def test_external_loop_task_cannot_deadlock_an_active_handler(registry, shutdown
                     assert not closing.done()
                 if shutdown == "member":
                     with pytest.raises(RuntimeError, match="one process is one member"):
-                        tinyray.join("replacement")
+                        tinyray.join("replacement", slot=0)
             finally:
                 release.set()
             if shutdown != "finalizer":
                 await asyncio.wait_for(closing, 3)
             await asyncio.wait_for(finished.wait(), 3)
             if shutdown == "member":
-                with tinyray.join("replacement"):
+                with tinyray.join("replacement", slot=0):
                     pass
 
         asyncio.run(main(sys.argv[1]))
@@ -159,7 +159,8 @@ def test_exit_retires_coroutines_stranded_on_a_stopped_loop(registry, mode):
 
         async def submit():
             if sys.argv[1] == "paused-member":
-                owner = tinyray.join("stopped", slot=0, serves=Service()).ready().flush()
+                owner = tinyray.join("stopped", slot=0, serves=Service())
+                owner.publish(ready=True).flush()
                 peer = tinyray.apool("stopped").slot(0)
             else:
                 owner = MethodServer(Service(), "stopped/0#1", host="127.0.0.1")
@@ -291,8 +292,8 @@ STOPPED_LOOP_SERVER = textwrap.dedent(
         async def doubled(self, x: int) -> int: return x * 2
         def plain(self, x: int) -> int: return x + 1
     async def setup():
-        m = tinyray.join("stopped", "stateful", slot=0, size=1, serves=S(), max_concurrency=2)
-        m.ready()
+        m = tinyray.join("stopped", slot=0, serves=S(), max_concurrency=2)
+        m.publish(ready=True)
         return m
     if sys.argv[1] == "closed":
         m = asyncio.run(setup())              # 循环被关掉了
@@ -330,8 +331,8 @@ def test_a_member_still_answers_after_the_loop_it_joined_on_stops(registry, how)
     )
     try:
         p.stdout.readline()
-        with tinyray.join("asker", "churn") as me:
-            me.ready()
+        with tinyray.join("asker", slot=0) as me:
+            me.publish(ready=True)
             tinyray.pool("stopped").wait(count=1, timeout=15)
             h = tinyray.pool("stopped").slot(0)
             assert h.doubled.timeout(5)(21) == 42
@@ -352,8 +353,8 @@ ASYNC_PEER = textwrap.dedent(
     import sys, tinyray
     class S:
         def ping(self, x: int) -> int: return x
-    with tinyray.join("aconn", "stateful", slot=0, serves=S()) as me:
-        me.ready()
+    with tinyray.join("aconn", slot=0, serves=S()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -362,8 +363,8 @@ ASYNC_PEER = textwrap.dedent(
 
 def test_async_calls_reuse_one_connection(registry):
     """Two hundred awaited calls reuse the process-global native TCP pool."""
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     proc = subprocess.Popen(
         [sys.executable, "-c", ASYNC_PEER],
         stdin=subprocess.PIPE,

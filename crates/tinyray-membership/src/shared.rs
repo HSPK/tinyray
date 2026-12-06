@@ -4,18 +4,13 @@ use super::*;
 pub struct Shared {
     pub endpoint: String,
     pub pool: String,
-    pub id: u64,
-    pub slot: Option<u64>,
+    pub slot: u64,
     pub incarnation: u64,
-    pub policy: String,
-    pub size: Option<u64>,
-    pub(super) learned_size: OnceLock<u64>,
     pub methods: Vec<String>,
     /// The payload and its sequence are captured under one lock, including
     /// the URL: a sequence must never describe two different publications.
     pub published: Mutex<Published>,
     pub leaving: AtomicBool,
-    pub exclusive: bool,
     pub watch: Mutex<Vec<String>>,
     pub cache: RwLock<HashMap<String, CachedPool>>,
     /// Cursor of the unseen state after a reset, and starting point for the
@@ -28,26 +23,19 @@ pub struct Shared {
     /// so a refused connection, a timeout, a peer that only speaks HTTP/1.1
     /// and a malformed reply were all reported the same way: silence.
     pub last_error: Mutex<String>,
-    /// Set when the registry refused because the pool's shape was disagreed
-    /// with, as opposed to the seat being held by a later tenure.
-    pub refused: Mutex<String>,
     /// The published version the registry has acked. Only ever moves forward:
     /// a beat composed before a change can be answered after it, and that ack
     /// says nothing about the newer state.
     pub confirmed: AtomicU64,
     pub(super) publication_acked: AtomicBool,
     pub interval_ms: AtomicU64,
-    /// Conservative end of the last acknowledged lease, measured from send
-    /// rather than receipt (the registry may have held its reply).
-    pub(super) lease_until_ms: AtomicU64,
     pub coalesce_ms: u64,
     /// How long we let the registry sit on an answer that says nothing. Set to
     /// the interval we would otherwise have slept, so the request rate is the
     /// one the polling had and the delay before hearing about a change becomes
     /// a round trip instead of an interval.
     pub hold_ms: AtomicU64,
-    /// Monotonic ms of the last successful beat. Freezing a round on a stale
-    /// roster is unsafe, so epoch() needs to know when we are flying blind.
+    /// Monotonic ms of the last successful beat.
     pub last_ok_ms: AtomicU64,
     /// Which registry process the cache came from.
     pub seen_epoch: AtomicU64,
@@ -117,29 +105,20 @@ pub struct Published {
 }
 
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         endpoint: String,
         pool: String,
-        id: u64,
+        slot: u64,
         incarnation: u64,
-        policy: String,
-        slot: Option<u64>,
-        size: Option<u64>,
         url: Option<String>,
         methods: Vec<String>,
-        exclusive: bool,
         coalesce_ms: u64,
     ) -> Self {
         Self {
             endpoint,
             pool,
-            id,
             slot,
             incarnation,
-            policy,
-            size,
-            learned_size: OnceLock::new(),
             methods,
             published: Mutex::new(Published {
                 state: serde_json::Value::Object(Default::default()),
@@ -148,7 +127,6 @@ impl Shared {
                 version: 0,
             }),
             leaving: AtomicBool::new(false),
-            exclusive,
             watch: Mutex::new(Vec::new()),
             cache: RwLock::new(HashMap::new()),
             unseen_revision: AtomicU64::new(0),
@@ -156,11 +134,9 @@ impl Shared {
             beats_ok: AtomicU64::new(0),
             beats_failed: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
-            refused: Mutex::new(String::new()),
             confirmed: AtomicU64::new(0),
             publication_acked: AtomicBool::new(false),
             interval_ms: AtomicU64::new(1000),
-            lease_until_ms: AtomicU64::new(4000),
             coalesce_ms,
             hold_ms: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(0),
@@ -252,14 +228,14 @@ impl Shared {
     }
 
     pub fn publication_status(&self, wanted: u64) -> WaitStatus {
-        if self.publication_acked.load(Ordering::Acquire)
+        if !self.accepted.load(Ordering::Relaxed) {
+            WaitStatus::Fenced
+        } else if self.publication_acked.load(Ordering::Acquire)
             && self.confirmed.load(Ordering::Acquire) >= wanted
         {
             WaitStatus::Ready
         } else if self.leaving.load(Ordering::Relaxed) {
             WaitStatus::Closed
-        } else if !self.accepted.load(Ordering::Relaxed) {
-            WaitStatus::Fenced
         } else {
             WaitStatus::Pending
         }
@@ -306,137 +282,6 @@ impl Shared {
         now.saturating_sub(self.last_ok_ms.load(Ordering::Relaxed))
     }
 
-    pub fn epoch_valid(&self, pool: &str, roster: u64) -> bool {
-        self.accepted.load(Ordering::Relaxed)
-            && self
-                .cache
-                .read()
-                .unwrap()
-                .get(pool)
-                .is_none_or(|cached| cached.roster == roster)
-    }
-
-    pub fn wait_epoch(
-        &self,
-        pool: &str,
-        minimum: Option<i128>,
-        timeout: Duration,
-    ) -> EpochWaitResult {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let revision = self.revision.lock().unwrap();
-            let leaving = self.leaving.load(Ordering::Relaxed);
-            if leaving || !self.accepted.load(Ordering::Relaxed) {
-                return EpochWaitResult {
-                    status: if leaving {
-                        WaitStatus::Closed
-                    } else {
-                        WaitStatus::Fenced
-                    },
-                    view: None,
-                    found: 0,
-                    target: minimum.unwrap_or_default(),
-                    mismatched: false,
-                    seen_pool: false,
-                    silence_ms: self.silence_ms(),
-                };
-            }
-            let remaining_lease = self
-                .lease_until_ms
-                .load(Ordering::Acquire)
-                .saturating_sub(self.started.elapsed().as_millis() as u64);
-            let silence_ms = self.silence_ms();
-            if remaining_lease == 0 {
-                return EpochWaitResult {
-                    status: WaitStatus::Stale,
-                    view: None,
-                    found: 0,
-                    target: minimum.unwrap_or_default(),
-                    mismatched: false,
-                    seen_pool: false,
-                    silence_ms,
-                };
-            }
-
-            let mut result = {
-                let cache = self.cache.read().unwrap();
-                match cache.get(pool) {
-                    None => EpochWaitResult {
-                        status: WaitStatus::Pending,
-                        view: None,
-                        found: 0,
-                        target: minimum.unwrap_or_default(),
-                        mismatched: false,
-                        seen_pool: false,
-                        silence_ms,
-                    },
-                    Some(cached) => {
-                        let Some(target) = minimum.or(cached.size.map(i128::from)) else {
-                            return EpochWaitResult {
-                                status: WaitStatus::NoSize,
-                                view: None,
-                                found: 0,
-                                target: 0,
-                                mismatched: false,
-                                seen_pool: true,
-                                silence_ms,
-                            };
-                        };
-                        let view = cached.frozen(true);
-                        let found = view.members.len();
-                        let mismatched = view.members.roster() != view.roster
-                            || (cached.collective
-                                && !view.members.valid_collective_seats(view.size));
-                        let ready = (found as i128) >= target && !mismatched;
-                        EpochWaitResult {
-                            status: if ready {
-                                WaitStatus::Ready
-                            } else {
-                                WaitStatus::Pending
-                            },
-                            view: ready.then_some(view),
-                            found,
-                            target,
-                            mismatched,
-                            seen_pool: true,
-                            silence_ms,
-                        }
-                    }
-                }
-            };
-            if result.status == WaitStatus::Ready {
-                let status = if self.leaving.load(Ordering::Relaxed) {
-                    WaitStatus::Closed
-                } else if !self.accepted.load(Ordering::Relaxed) {
-                    WaitStatus::Fenced
-                } else if self.started.elapsed().as_millis()
-                    >= self.lease_until_ms.load(Ordering::Acquire) as u128
-                {
-                    WaitStatus::Stale
-                } else {
-                    WaitStatus::Ready
-                };
-                if status != WaitStatus::Ready {
-                    result.status = status;
-                    result.view = None;
-                }
-                return result;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                result.status = if result.mismatched && (result.found as i128) >= result.target {
-                    WaitStatus::Mismatch
-                } else {
-                    WaitStatus::Timeout
-                };
-                return result;
-            }
-            let stale_in = Duration::from_millis(remaining_lease);
-            let wait_for = (deadline - now).min(stale_in);
-            let _ = self.bell.wait_timeout(revision, wait_for).unwrap();
-        }
-    }
-
     pub(super) fn compose(&self) -> (Beat, u64) {
         let published = self.published.lock().unwrap().clone();
         let cache = self.cache.read().unwrap();
@@ -448,16 +293,12 @@ impl Shared {
         let beat = Beat {
             pool: self.pool.clone(),
             slot: self.slot,
-            id: self.id,
             incarnation: self.incarnation,
             publication: Some(published.version),
-            policy: self.policy.clone(),
-            size: self.size.or_else(|| self.learned_size.get().copied()),
             url: published.url,
             state: published.state,
             ready: published.ready,
             leaving: self.leaving.load(Ordering::Relaxed),
-            exclusive: self.exclusive,
             methods: self.methods.clone(),
             watch,
             seen,
@@ -498,9 +339,6 @@ impl Shared {
         }
         if !ack.accepted {
             changed |= self.accepted.swap(false, Ordering::Relaxed);
-            if let Some(why) = &ack.refused {
-                *self.refused.lock().unwrap() = why.clone();
-            }
             return (false, changed);
         }
         for (name, d) in &ack.pools {
@@ -518,11 +356,6 @@ impl Shared {
             }
             let previous = c.revision;
             c.apply(d);
-            if name == &self.pool {
-                if let Some(size) = d.size {
-                    let _ = self.learned_size.set(size);
-                }
-            }
             changed |= previous != c.revision;
         }
         // An omitted pool is not an authoritative empty roster. Only a full

@@ -23,7 +23,7 @@ from _harness import Fleet, role_main  # noqa: E402
 
 
 def run_worker(argv: list[str]) -> None:
-    node, advertise = argv[0], argv[1]
+    slot, node, advertise = int(argv[0]), argv[1], argv[2]
     if advertise != "auto":
         os.environ["TINYRAY_ADVERTISE"] = advertise
 
@@ -31,15 +31,15 @@ def run_worker(argv: list[str]) -> None:
         def where(self) -> str:
             return node
 
-    with tinyray.join("worker", "churn", serves=Worker()) as me:
-        me.ready(node=node)
+    with tinyray.join("worker", slot=slot, serves=Worker()) as me:
+        me.publish({"node": node}, ready=True)
         print(f"[{node}] joined", flush=True)
         time.sleep(6)
 
 
 def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         pool = tinyray.pool("worker")
         workers = pool.wait(count=2, timeout=20)
         for h in sorted(workers, key=lambda x: x.state["node"]):
@@ -70,8 +70,8 @@ def driver() -> int:
     # other is told explicitly -- the shape a container with a mapped port has.
     host_ip = tinyray._advertise()
     with Fleet() as fleet:
-        fleet.spawn(__file__, "worker", "node-a", "auto", label="node-a")
-        fleet.spawn(__file__, "worker", "node-b", host_ip, label="node-b")
+        fleet.spawn(__file__, "worker", 0, "node-a", "auto", label="node-a")
+        fleet.spawn(__file__, "worker", 1, "node-b", host_ip, label="node-b")
         time.sleep(0.6)
         fleet.spawn(__file__, "client", label="client")
         return fleet.wait_all(timeout=60)

@@ -39,8 +39,8 @@ SLOW = textwrap.dedent(
         def ran(self) -> int:
             return self.n
 
-    with tinyray.join("svc", "stateful", slot=0, serves=S(), max_concurrency=2) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=S(), max_concurrency=2) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -53,8 +53,8 @@ def served(registry):
         [sys.executable, "-c", SLOW], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     assert p.stdout.readline().strip() == "READY"
-    me = tinyray.join("c", "churn")
-    me.ready()
+    me = tinyray.join("c", slot=0)
+    me.publish(ready=True)
     tinyray.pool("svc").wait(count=1, timeout=15)
     try:
         yield me
@@ -116,7 +116,9 @@ def test_no_address_never_left_this_process(served):
     `join()` 时不给 `serves=` 就不会有地址，而这是个很常见的手误。错误必须
     点明这个原因，而不是让底层 host:port 解析失败来代替。
     """
-    urlless = tinyray.Handle("svc", {"id": 9, "incarnation": 1, "ready": True}, ("quick",))
+    urlless = tinyray.Handle(
+        "svc", {"id": 9, "slot": 9, "incarnation": 1, "ready": True}, ("quick",)
+    )
     with pytest.raises(tinyray.NotDelivered) as e:
         urlless.quick()
     assert "serves=" in str(e.value), f"报错没说清为什么没有地址：{e.value}"
@@ -183,8 +185,8 @@ def test_the_limit_is_opt_in(registry):
         [sys.executable, "-c", src], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     assert p.stdout.readline().strip() == "READY"
-    me = tinyray.join("c", "churn")
-    me.ready()
+    me = tinyray.join("c", slot=0)
+    me.publish(ready=True)
     try:
         h = tinyray.pool("svc").wait(count=1, timeout=15)[0]
         done: list[str] = []

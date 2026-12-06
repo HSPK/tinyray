@@ -27,9 +27,6 @@ fn member(id: u64, incarnation: u64) -> Member {
 
 #[test]
 fn the_roster_hash_ignores_everything_except_seat_and_tenure() {
-    // The point of the fingerprint is that a member updating its state cannot
-    // invalidate a frozen epoch. If any of these fields leaked into the hash,
-    // a trainer calling ready() mid-round would break the round.
     let bare = member(7, 3);
     let dressed = Member {
         id: 7,
@@ -151,22 +148,23 @@ fn a_beat_deserialises_from_only_its_required_fields() {
     // default were dropped from the wire type, beats would start failing to
     // parse as a 400 rather than as anything legible.
     let b: Beat = serde_json::from_value(json!({
-        "pool": "engine", "id": 1, "incarnation": 2, "policy": "serving"
+        "pool": "engine", "slot": 1, "incarnation": 2
     }))
     .expect("a minimal beat must parse");
     assert_eq!(b.pool, "engine");
-    assert_eq!(b.slot, None);
-    assert_eq!(b.size, None);
+    assert_eq!(b.slot, 1);
+    assert!(wire_value(&b).get("size").is_none());
+    assert!(serde_json::from_value::<Beat>(json!({"pool": "engine", "incarnation": 2})).is_err());
     assert_eq!(b.publication, None);
     assert_eq!(b.url, None);
     assert_eq!(b.state, Value::Null);
-    assert!(!b.ready && !b.leaving && !b.exclusive);
+    assert!(!b.ready && !b.leaving);
     assert!(b.methods.is_empty() && b.watch.is_empty() && b.seen.is_empty());
 }
 
 #[test]
 fn publication_sequence_distinguishes_zero_from_a_legacy_beat() {
-    let raw = json!({"pool": "p", "id": 1, "incarnation": 1, "policy": "churn"});
+    let raw = json!({"pool": "p", "slot": 1, "incarnation": 1});
     let mut beat: Beat = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(beat.publication, None);
     assert!(wire_value(&beat).get("publication").is_none());
@@ -273,23 +271,6 @@ fn a_member_on_the_wire_carries_no_lease_and_no_empty_optionals() {
     assert_eq!(wire["incarnation"], json!(3));
 }
 
-#[test]
-fn an_ack_omits_a_refusal_it_does_not_have() {
-    // The client distinguishes "refused for a stated reason" from "not
-    // accepted"; a null in the field would read as a reason that is missing.
-    let ack = BeatAck {
-        epoch: 1,
-        protocol: tinyray_proto::PROTOCOL,
-        version: String::new(),
-        ttl_ms: 2000,
-        accepted: true,
-        refused: None,
-        pools: Default::default(),
-    };
-    let wire = wire_value(&ack);
-    assert!(wire.get("refused").is_none(), "got {wire}");
-}
-
 /// A registry from before the field existed does not send it, and its absence
 /// has to read as "cannot do it" rather than as a broken reply. Getting this
 /// wrong would turn an upgrade-in-progress deployment into a hard failure,
@@ -303,7 +284,7 @@ fn an_ack_without_a_protocol_reads_as_protocol_zero() {
         "pools": {}
     }))
     .unwrap();
-    let ack: tinyray_proto::BeatAck = rmp_serde::from_slice(&raw).unwrap();
+    let ack: BeatAck = rmp_serde::from_slice(&raw).unwrap();
     assert_eq!(ack.protocol, 0);
     assert_eq!(ack.version, "");
     assert_eq!(ack.epoch, 7);
@@ -314,13 +295,12 @@ fn an_ack_without_a_protocol_reads_as_protocol_zero() {
 /// does not know the fields must still parse the rest.
 #[test]
 fn a_current_ack_carries_the_protocol_and_the_version() {
-    let ack = tinyray_proto::BeatAck {
+    let ack = BeatAck {
         epoch: 1,
         protocol: tinyray_proto::PROTOCOL,
         version: "9.9.9".into(),
         ttl_ms: 1000,
         accepted: true,
-        refused: None,
         pools: Default::default(),
     };
     let raw = rmp_serde::to_vec_named(&ack).unwrap();

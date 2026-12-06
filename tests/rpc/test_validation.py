@@ -43,8 +43,8 @@ SERVER = textwrap.dedent(
         def head_then_rest(self, first: int, *rest: int) -> list:
             return [type(first).__name__] + [type(x).__name__ for x in rest]
 
-    me = tinyray.join("typed", "stateful", slot=0, serves=Dispatcher())
-    me.ready()
+    me = tinyray.join("typed", slot=0, serves=Dispatcher())
+    me.publish(ready=True)
     print("READY", flush=True)
     sys.stdin.readline()
     """
@@ -53,8 +53,8 @@ SERVER = textwrap.dedent(
 
 @pytest.fixture
 def typed(registry):
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     proc = subprocess.Popen(
         [sys.executable, "-c", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
@@ -94,6 +94,19 @@ def test_a_bad_payload_is_the_callers_fault_not_a_business_failure(typed):
 def test_checking_does_not_get_in_the_way_of_untyped_methods(typed):
     assert typed.untyped({"anything": [1, 2]}) == "{'anything': [1, 2]}"
     assert typed.add(2, 3) == 5
+
+
+@pytest.mark.parametrize("annotation", ["steps", "return"])
+def test_join_rejects_an_unresolved_service_annotation(registry, annotation):
+    class Service:
+        def run(self, steps: int) -> int:
+            return steps
+
+    Service.run.__annotations__[annotation] = "MissingRpcType"
+    with pytest.raises(TypeError, match=r"Service\.run.*MissingRpcType") as error:
+        with tinyray.join("bad-schema", slot=0, serves=Service()):
+            pytest.fail("registered a method with an unresolved annotation")
+    assert isinstance(error.value.__cause__, NameError)
 
 
 def test_huge_finite_timeout_still_allows_delivery(typed):
@@ -145,8 +158,8 @@ def test_a_property_on_a_served_object_is_never_evaluated(registry):
     assert sorted(found) == ["ping"], f"多收或少收了: {sorted(found)}"
 
     # 整条路走一遍：带这种对象 join 不能失败。
-    with tinyray.join("svc", "stateful", slot=0, serves=Worker()) as me:
-        me.ready()
+    with tinyray.join("svc", slot=0, serves=Worker()) as me:
+        me.publish(ready=True)
         h = tinyray.pool("svc").wait(count=1, timeout=15)[0]
         assert h.ping() == 1
         assert fired == [], f"服务起来之后又求值了 {fired}"
@@ -215,7 +228,7 @@ def test_a_bare_host_is_taken_as_given(monkeypatch, value):
 @pytest.mark.parametrize("value", ["http://127.0.0.1:7", "tcp://node:7", "node", ""])
 def test_old_or_incomplete_method_endpoints_are_rejected_at_join(registry, value):
     with pytest.raises(ValueError, match="method endpoint"):
-        tinyray.join("bad-endpoint", url=value)
+        tinyray.join("bad-endpoint", slot=0, url=value)
 
 
 @pytest.mark.parametrize("bad", ["有中文", "a/b", "a?b", "a b", "a-b"])
@@ -384,8 +397,8 @@ class ContextSignatures:
 
 
 def test_context_injection_preserves_python_binding_and_conversion(registry):
-    with tinyray.join("signatures", serves=ContextSignatures()) as me:
-        me.ready().flush()
+    with tinyray.join("signatures", slot=0, serves=ContextSignatures()) as me:
+        me.publish(ready=True).flush()
         handle = tinyray.pool(me.pool).pick()
         assert handle.variadic("1", "2", "3", extra="4") == [
             1,
@@ -416,7 +429,7 @@ def test_a_return_annotation_is_not_an_injected_parameter():
     def identity(value: int) -> tinyray.CallContext:
         return tinyray.CallContext(f"p/{value}#1")
 
-    args, kwargs = _serve._coerce(identity, {"args": ["7"]})
+    args, kwargs = _serve._coerce(_serve._shape(identity, "identity"), {"args": ["7"]})
     assert identity(*args, **kwargs).identity == "p/7#1"
 
 
@@ -425,7 +438,7 @@ def test_callable_handlers_follow_the_service_lifetime(registry):
     class Increment:
         offset: int
 
-        def __call__(self, value):
+        def __call__(self, value: int):
             return self.offset + value
 
     class Service:
@@ -433,15 +446,15 @@ def test_callable_handlers_follow_the_service_lifetime(registry):
             self.step = Increment(1)
             self.double = functools.partial(self._multiply, 2)
 
-        def _multiply(self, factor, value):
+        def _multiply(self, factor, value: int):
             return factor * value
 
     service = Service()
     owner = weakref.ref(service)
-    with tinyray.join("callables", serves=service) as me:
-        me.ready().flush()
+    with tinyray.join("callables", slot=0, serves=service) as me:
+        me.publish(ready=True).flush()
         handle = tinyray.pool(me.pool).pick()
-        assert handle.step(2) == 3 and handle.double(3) == 6
+        assert handle.step("2") == 3 and handle.double("3") == 6
     del service
     gc.collect()
     assert owner() is None
@@ -452,8 +465,8 @@ def test_handles_keep_identity_and_can_call_shadowed_methods(registry):
         def ready(self):
             return "served"
 
-    with tinyray.join("shadow", serves=Service()) as me:
-        me.ready().flush()
+    with tinyray.join("shadow", slot=0, serves=Service()) as me:
+        me.publish(ready=True).flush()
         handle = tinyray.pool(me.pool).pick()
         keyed = {handle: "value"}
         for field in ("pool", "id", "incarnation", "slot"):

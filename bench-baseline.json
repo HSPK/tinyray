@@ -1,6 +1,22 @@
 {
   "calibration": {
     "aggregation": "per-metric median",
+    "all_wait_ms": {
+      "benchmark_revision": "b9cd2e21871e4e0eb84adc94263a8cc2a0cbe587",
+      "cpu": "AMD EPYC 7V13 64-Core Processor",
+      "library_fingerprint": "01aa60c946c5c32e985ad342112cba316e26b497a76f781986a0976c4984b7c3",
+      "load_average_1m_range": [
+        2.685546875,
+        4.06591796875
+      ],
+      "logical_cpus": 24,
+      "lookup_scaling_runs": 3,
+      "native_version": "0.19.0",
+      "point_lookup_runs": 5,
+      "python": "3.13.18",
+      "recorded_at": "2026-12-06T10:39:52.819798+00:00",
+      "worktree_dirty": true
+    },
     "host_idle": false,
     "load_average_1m_range": [
       6.08837890625,
@@ -45,113 +61,6 @@
       "p99_ms": 0.608501,
       "took_s": 0.5,
       "topology": "same_process"
-    },
-    "blobref": {
-      "python_same": {
-        "65536": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.314073,
-          "blob_wire_bytes": 165,
-          "creation_ms": 0.04859,
-          "ordinary_call_ms": 0.325289,
-          "ordinary_wire_bytes": 65556
-        },
-        "1048576": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.297082,
-          "blob_wire_bytes": 165,
-          "creation_ms": 0.388367,
-          "ordinary_call_ms": 1.108333,
-          "ordinary_wire_bytes": 1048596
-        },
-        "16777216": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.32863,
-          "blob_wire_bytes": 166,
-          "creation_ms": 6.985624,
-          "ordinary_call_ms": 24.44567,
-          "ordinary_wire_bytes": 16777236
-        }
-      },
-      "python_separate": {
-        "65536": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.288235,
-          "blob_wire_bytes": 167,
-          "creation_ms": 0.048305,
-          "ordinary_call_ms": 0.358211,
-          "ordinary_wire_bytes": 65556
-        },
-        "1048576": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.294838,
-          "blob_wire_bytes": 164,
-          "creation_ms": 0.396712,
-          "ordinary_call_ms": 1.318103,
-          "ordinary_wire_bytes": 1048596
-        },
-        "16777216": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.311178,
-          "blob_wire_bytes": 167,
-          "creation_ms": 7.256217,
-          "ordinary_call_ms": 24.629793,
-          "ordinary_wire_bytes": 16777236
-        }
-      },
-      "rust_same": {
-        "65536": {
-          "access_ms": 0.00003,
-          "blob_call_ms": 0.143005,
-          "blob_wire_bytes": 166,
-          "creation_ms": 0.045715,
-          "ordinary_call_ms": 0.785268,
-          "ordinary_wire_bytes": 65556
-        },
-        "1048576": {
-          "access_ms": 0.00003,
-          "blob_call_ms": 0.148435,
-          "blob_wire_bytes": 165,
-          "creation_ms": 0.760964,
-          "ordinary_call_ms": 9.781005,
-          "ordinary_wire_bytes": 1048596
-        },
-        "16777216": {
-          "access_ms": 0.00003,
-          "blob_call_ms": 0.149868,
-          "blob_wire_bytes": 165,
-          "creation_ms": 12.822915,
-          "ordinary_call_ms": 160.679009,
-          "ordinary_wire_bytes": 16777236
-        }
-      },
-      "rust_separate": {
-        "65536": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.208638,
-          "blob_wire_bytes": 169,
-          "creation_ms": 0.047804,
-          "ordinary_call_ms": 0.370618,
-          "ordinary_wire_bytes": 65556
-        },
-        "1048576": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.201269,
-          "blob_wire_bytes": 165,
-          "creation_ms": 0.414114,
-          "ordinary_call_ms": 3.424836,
-          "ordinary_wire_bytes": 1048596
-        },
-        "16777216": {
-          "access_ms": 0.00012,
-          "blob_call_ms": 0.178912,
-          "blob_wire_bytes": 168,
-          "creation_ms": 6.977839,
-          "ordinary_call_ms": 63.360404,
-          "ordinary_wire_bytes": 16777236
-        }
-      },
-      "took_s": 3.7
     },
     "discovery": {
       "changes": 10,
@@ -231,8 +140,8 @@
         "all_filtered_ms": 0.00513,
         "all_ms": 0.020012,
         "all_state_ms": 0.106618,
+        "all_wait_ms": 0.024681,
         "count_filtered_ms": 0.000511,
-        "epoch_ms": 0.001714,
         "field_digest_ms": 0.00037,
         "pick_filtered_ms": 0.001723,
         "pick_ms": 0.001192,
@@ -248,8 +157,8 @@
         "all_filtered_ms": 0.032865,
         "all_ms": 0.211878,
         "all_state_ms": 1.159398,
+        "all_wait_ms": 0.225491,
         "count_filtered_ms": 0.000511,
-        "epoch_ms": 0.001683,
         "field_digest_ms": 0.000371,
         "pick_filtered_ms": 0.001768,
         "pick_ms": 0.001223,
@@ -265,8 +174,8 @@
         "all_filtered_ms": 0.159821,
         "all_ms": 1.177803,
         "all_state_ms": 6.232065,
+        "all_wait_ms": 1.372011,
         "count_filtered_ms": 0.000541,
-        "epoch_ms": 0.001713,
         "field_digest_ms": 0.00037,
         "pick_filtered_ms": 0.001814,
         "pick_ms": 0.001242,
@@ -359,11 +268,10 @@
       "100": {
         "all_ms": 0.020202,
         "all_state_ms": 0.080404,
+        "all_wait_ms": 0.025097,
         "cached_all_state_ms": 0.003811,
         "cached_snapshot_state_ms": 0.005785,
         "count_filtered_ms": 0.000451,
-        "epoch_materialize_ms": 0.021635,
-        "epoch_ms": 0.001673,
         "pick_filtered_ms": 0.001603,
         "pick_ms": 0.001132,
         "pool_len_ms": 0.000612,
@@ -379,11 +287,10 @@
       "1000": {
         "all_ms": 0.222263,
         "all_state_ms": 0.882915,
+        "all_wait_ms": 0.223528,
         "cached_all_state_ms": 0.033321,
         "cached_snapshot_state_ms": 0.050263,
         "count_filtered_ms": 0.000461,
-        "epoch_materialize_ms": 0.227694,
-        "epoch_ms": 0.001648,
         "pick_filtered_ms": 0.001683,
         "pick_ms": 0.001212,
         "pool_len_ms": 0.000661,
@@ -399,11 +306,10 @@
       "5000": {
         "all_ms": 1.348003,
         "all_state_ms": 4.865796,
+        "all_wait_ms": 1.388232,
         "cached_all_state_ms": 0.164797,
         "cached_snapshot_state_ms": 0.249864,
         "count_filtered_ms": 0.000461,
-        "epoch_materialize_ms": 1.36464,
-        "epoch_ms": 0.001664,
         "pick_filtered_ms": 0.001693,
         "pick_ms": 0.001373,
         "pool_len_ms": 0.000671,

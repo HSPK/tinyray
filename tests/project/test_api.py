@@ -74,8 +74,8 @@ SERVER = textwrap.dedent(
     class S:
         def echo(self, x: int) -> int: return x
         def boom(self): raise ValueError("nope")
-    with tinyray.join("svc", "stateful", slot=0, size=1, serves=S()) as me:
-        me.ready(v=1)
+    with tinyray.join("svc", slot=0, serves=S()) as me:
+        me.publish(dict(v=1), ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -88,8 +88,8 @@ def svc(registry):
         [sys.executable, "-c", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     assert p.stdout.readline().strip() == "READY"
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     tinyray.pool("svc").wait(count=1, timeout=15)
     try:
         yield me
@@ -119,10 +119,8 @@ def test_nothing_public_is_missing_from_all():
         for n in dir(tinyray)
         if not n.startswith("_") and not inspect.ismodule(getattr(tinyray, n))
     }
-    # POLICIES is a constant, not part of the surface users compose with.
-    # POLICIES is a constant rather than something users compose with, and
     # `Any`/`annotations` are typing imports Python leaves in the namespace.
-    undeclared = public - set(tinyray.__all__) - {"POLICIES", "annotations", "Any"}
+    undeclared = public - set(tinyray.__all__) - {"annotations", "Any"}
     assert not undeclared, f"public but not in __all__: {sorted(undeclared)}"
 
 
@@ -140,15 +138,27 @@ def test_removed_rpc_framework_dependencies_stay_absent():
 
 
 def test_join_returns_a_member(registry):
-    me = tinyray.join("env", "churn")
+    me = tinyray.join("env", slot=0)
     assert isinstance(me, tinyray.Member)
-    assert me.pool == "env" and me.slot is None
+    assert me.pool == "env" and me.slot == 0
     me.leave()
 
 
-def test_join_rejects_an_unknown_policy(registry):
-    with pytest.raises(tinyray.PolicyError, match="policy must be one of"):
-        tinyray.join("env", "sideways")
+def test_join_accepts_only_the_pool_as_a_positional_argument():
+    with pytest.raises(TypeError):
+        tinyray.join("env", 0)
+    for obsolete in ({"policy": "serving"}, {"id": 0}, {"exclusive": False}):
+        with pytest.raises(TypeError):
+            tinyray.join("env", slot=0, **obsolete)
+    with pytest.raises(TypeError, match="exclusive"):
+        tinyray._tinyray.Client("127.0.0.1:1", "env", 0, 1, exclusive=False)
+
+
+def test_registration_does_not_accept_a_pool_size():
+    with pytest.raises(TypeError, match="size"):
+        tinyray.join("env", slot=0, size=1)
+    with pytest.raises(TypeError, match="size"):
+        tinyray._tinyray.Client("127.0.0.1:1", "env", 0, 1, size=1)
 
 
 def test_pool_and_apool_return_the_right_views(svc):
@@ -162,18 +172,18 @@ def test_pool_and_apool_return_the_right_views(svc):
 
 
 def test_member_ready_merges_state(registry):
-    me = tinyray.join("env", "churn")
-    me.ready(a=1)
-    me.ready(b=2)
+    me = tinyray.join("env", slot=0)
+    me.publish({"a": 1}, ready=True)
+    me.publish({"b": 2}, ready=True)
     assert me.state == {"a": 1, "b": 2}
     me.leave()
 
 
 def test_member_unready_hides_it_from_pick(registry):
-    me = tinyray.join("env", "serving")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     assert len(tinyray.pool("env").wait(count=1, timeout=10)) == 1
-    me.unready()
+    me.publish(ready=False)
     deadline = time.monotonic() + 5
     while tinyray.pool("env").all() and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -183,15 +193,15 @@ def test_member_unready_hides_it_from_pick(registry):
 
 
 def test_member_leave_is_idempotent(registry):
-    me = tinyray.join("env", "churn")
-    me.ready()
+    me = tinyray.join("env", slot=0)
+    me.publish(ready=True)
     me.leave()
     me.leave()
 
 
 def test_member_works_as_a_context_manager(registry):
-    with tinyray.join("env", "churn") as me:
-        me.ready()
+    with tinyray.join("env", slot=0) as me:
+        me.publish(ready=True)
         assert tinyray.pool("env").wait(count=1, timeout=10)
     assert tinyray._client is None
 
@@ -244,15 +254,15 @@ def test_pool_wait_times_out_with_a_useful_message(svc):
         tinyray.pool("nobody-here").wait(count=1, timeout=0.5)
 
 
-def test_pool_epoch_freezes_and_validates(svc):
-    ep = tinyray.pool("svc").epoch(timeout=10)
-    assert isinstance(ep, tinyray.Epoch)
-    assert len(ep) == 1 and ep.valid
-    assert [h.slot for h in ep] == [0]
-    assert ep.slot(0).slot == 0
-    assert "valid" in repr(ep)
-    with pytest.raises(tinyray.NotFound):
-        ep.slot(9)
+def test_retired_discovery_interfaces_are_absent():
+    assert not hasattr(tinyray, "Epoch")
+    assert not hasattr(tinyray.Pool, "epoch")
+    assert not hasattr(tinyray.Pool, "wait_replacement")
+    assert not hasattr(tinyray.AsyncPool, "await_replacement")
+    assert not hasattr(tinyray._tinyray.Client, "frozen")
+    assert not hasattr(tinyray._tinyray.NativeSnapshot, "roster")
+    assert not hasattr(tinyray._tinyray.NativeSnapshot, "fingerprint")
+    assert not hasattr(tinyray._tinyray.NativeSnapshot, "size")
 
 
 # ---- Handle --------------------------------------------------------------

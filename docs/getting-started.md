@@ -8,7 +8,9 @@
 pip install tinyray
 ```
 
-wheel 里带着注册中心，不用再装第二个东西。
+wheel 里带着注册中心，不用再装第二个东西。这里的接口使用注册协议 v5；
+升级时注册中心、Python 和 Rust 客户端要配套，不能与旧版混部。
+如果装到的 wheel 早于 v5，请在虚拟环境中从当前 checkout 执行 `maturin develop --release`。
 
 ### 嵌入式 Rust 服务
 
@@ -28,28 +30,18 @@ router.typed_arg("run", |context, job: Job| async move {
     Ok(Job { step: job.step + 1 })
 })?;
 
-let member = MemberBuilder::new("127.0.0.1:8760", "workers")
-    .policy("stateful")
-    .slot(0)
-    .size(1)
+let member = MemberBuilder::new("127.0.0.1:8760", "workers", 0)
     .router(router)
     .join(Duration::from_secs(15))?;
-member.ready(&serde_json::json!({"language": "rust"}))?;
+member.publish(Some(&serde_json::json!({"language": "rust"})), false, Some(true))?;
 member.flush(Duration::from_secs(5))?;
 ```
 
 它发布的 method metadata 与 Python `join(serves=...)` 完全相同；Python 和 Rust
 handle 通过同一套 framed MessagePack 协议调用。
 
-同一台 **Linux** 主机上的大 payload 可以显式使用：
-
-```python
-with tinyray.blob(weights) as ref:
-    worker.load(ref)
-```
-
-接收端得到只读映射的 `BlobRef`；`.view()` 零复制访问，只有 `bytes(ref)` 才明确
-复制。跨机器绝不会自动 fallback。
+普通 `bytes` 随 MessagePack 帧传输。模型权重等大对象应放在接收端可访问的存储中，
+调用只传对象的键或 URI。
 
 ```bash
 tinyray --listen 127.0.0.1:8760 --ttl-ms 20000
@@ -62,12 +54,13 @@ tinyray --listen 127.0.0.1:8760 --ttl-ms 20000
     注册中心是**一份**，由 supervisor 拉起来就够。不做副本是刻意的：它的状态
     是软的，丢了只是一段发现能力的空档，不是丢数据。
 
-## 三个概念
+## 四个概念
 
 | 概念 | 一句话 |
 |---|---|
 | **member** | 一个进程。`join()` 之后它在册，心跳停了它就出局。 |
 | **pool** | 一组同类进程。按名字找。 |
+| **slot**（座位） | pool 内的编号。替补复用原座位，新任期不同。 |
 | **incarnation**（任期） | 一次进程生命。同一个座位换了人，任期号就变。 |
 
 一个进程加入一个 pool。要多种角色就多起几个进程，别把逻辑组件都注册成成员。
@@ -77,14 +70,18 @@ tinyray --listen 127.0.0.1:8760 --ttl-ms 20000
 ```python
 import tinyray
 
-me = tinyray.join("collector", "stateful", slot=0)
-me.ready(model_version=17)
+me = tinyray.join("collector", slot=0)
+me.publish({"model_version": 17}, ready=True)
 ```
 
 `join()` 会**阻塞到第一拍落地**，返回即代表注册中心确实收下了你。联系不上会抛
 `Unreachable`，不会假装成功。
 
-`ready()` 是挂牌子：报的东西写进你的 state，别人查得到。
+同池并发运行的 worker 需要不同座位，例如 2 和 9，不要求连续。可以显式传 `slot=`，
+也可以让 Python 读 `TINYRAY_SLOT`、`RANK` 等启动器变量；两者都没有就无法报到。
+torchrun 已设置 `RANK`，所以可以直接 `tinyray.join("trainer")`。
+TinyRay 不读 `WORLD_SIZE`；应用可以在等待其他成员时使用它。
+`publish(..., ready=True)` 是挂牌子：报的东西写进你的 state，别人查得到。
 
 ## 让别人能调你
 
@@ -97,9 +94,9 @@ class Collector:
     def assign(self, task: str) -> dict:
         return {"took": task}
 
-with tinyray.join("collector", "stateful", slot=0,
+with tinyray.join("collector", slot=0,
                   serves=Collector(), max_concurrency=64) as me:
-    me.ready(model_version=17)
+    me.publish({"model_version": 17}, ready=True)
     ...
 ```
 
@@ -120,8 +117,8 @@ MessagePack envelope：
 ```python
 import tinyray
 
-me = tinyray.join("driver", "churn")
-me.ready()
+me = tinyray.join("driver", slot=0)
+me.publish(ready=True)
 
 pool = tinyray.pool("collector")
 engine = pool.wait(count=1, timeout=20)[0]
@@ -187,12 +184,12 @@ except tinyray.RemoteError as e:
 ```python
 snap = pool.snapshot(include_unready=True)
 
-for snap in pool.changes(since=snap.revision):
+for snap in pool.watch(since=snap.revision):
     print(snap.revision, len(snap), len(snap.ready()))
 ```
 
-`changes()` 阻塞在事件上，池子不动就一直不返回，**不烧 CPU**。异步用
-`AsyncPool.achanges()`。
+`watch()` 阻塞在事件上，池子不动就一直不返回，**不烧 CPU**。异步用
+`AsyncPool.awatch()`。
 
 循环安静地结束，意味着超时到了或者有人调了 `close()` —— 都没事。但如果**本进程
 被顶替**，它会抛 `Fenced`：那不是"看完了"，那是座位没了、缓存从此冻结，得停掉
@@ -200,7 +197,7 @@ for snap in pool.changes(since=snap.revision):
 
 ```python
 try:
-    for snap in pool.changes():
+    for snap in pool.watch():
         ...
 except tinyray.Fenced:
     ...   # 座位没了
@@ -218,8 +215,9 @@ except tinyray.Fenced:
 
 ## 被别人顶替了
 
-座位是后来者居上 —— 重启的进程要能把自己的座位拿回来，哪怕旧的租约还没过期。
-被顶替的一方需要主动知道，因为它手里可能还攥着 GPU、推理服务和自己的端口：
+旧租约还在时，重启的进程来报到会收到 `SeatTaken`。原任期告别，或一个 TTL 都
+没有续租后，较新的任期才能接手。注册中心分不清网络分区和进程崩溃；旧进程可能
+还攥着 GPU 或在提供推理服务。恢复联系后，它能得知座位已经换人：
 
 ```python
 if me.wait_fenced(timeout=60):
@@ -229,45 +227,54 @@ if me.wait_fenced(timeout=60):
 异步用 `await me.await_fenced()`。
 
 !!! warning "它防不了脑裂"
-    要知道自己被换了，得**联系得上注册中心**。网络分区时这里会一直等下去 ——
-    联系不上就无从得知。这和"注册中心挂了不停训练"是同一个取舍。
+    要知道自己被换了，得**联系得上注册中心**。分区期间即使座位已经换人，
+    设置了超时的等待仍可能返回 `False`。
 
 ## 发布状态并确认
 
 ```python
-me.set_ready({"weights": "v9"})   # 整体替换，不是合并
+me.publish({"weights": "v9"}, replace=True, ready=True)   # 整体替换，不是合并
 me.flush(timeout=10)              # 等到注册中心确实收下
 ```
 
-`ready(**kw)` 是**合并**语义，发出去的 key 拿不回来。要换掉整张图就用
-`set_ready()`。`flush()` 免得你发完再反查自己。
+`publish()` 默认按键合并。要换掉整张图就传 `replace=True`。
+`flush()` 免得你发完再反查自己。
 
 ## 一起点名
 
-要所有 rank 拿到**同一份名单**（比如建通信组），用 `epoch()`：
+建通信组需要所有 rank 拿到**同一份名单**。先等到足够多的 trainer 就绪，
+再让各 rank 核对身份：
 
 ```python
-me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
-me.ready()
+import os
 
-ep = tinyray.pool("trainer").epoch()   # 等人齐，然后冻住
+RANK = int(os.environ["RANK"])
+WORLD_SIZE = int(os.environ["WORLD_SIZE"])
+me = tinyray.join("trainer", slot=RANK)
+me.publish(ready=True)
+
+trainers = tinyray.pool("trainer")
+members = trainers.all(wait=True, min=WORLD_SIZE)
+identities = [h.identity for h in members]
 # 伪代码：启动器的独立 rendezvous 按轮次向每个 rank 各收一票；
 # 所有人拿到同一份结果，否则超时，不建组。
-votes = rendezvous.all_gather(round_id, RANK, ep.roster, timeout=30)
-if len(votes) != WORLD_SIZE or len(set(votes)) != 1:
+votes = rendezvous.all_gather(round_id, RANK, identities, timeout=30)
+if len(votes) != WORLD_SIZE or any(vote != identities for vote in votes):
     raise RuntimeError("各 rank 没有就训练名单达成一致")
-build_process_group(ep.members)
+pg = build_process_group(members)
 ```
 
-冻结的一轮带着一个指纹，各 rank 的指纹相同就代表名单相同 —— 因为一轮只有在
-指纹恰好是它自己那份名单算出来的时候才会被交出去。`epoch()` 只冻结本地视图，
-不做上述跨 rank 协商；两次冻结之间换人，得到的指纹就可能不同。
+`all(wait=True, min=WORLD_SIZE)` 只看本地人数，不保证新鲜或一致。它返回普通列表，不跟踪后续变化。
+后台线程可以用现在看到的 ready 身份和当初建组的成员比较。Handle 相等性包括
+任期号，所以同一座位换人也能区分，单纯的进度更新则不影响比较。
 
 ```python
-def watchdog():                        # 训练循环里查是没用的：卡住的 rank
-    while ep.valid:                    # 到不了那一行。后台线程可以，因为
-        time.sleep(0.5)                # NCCL 阻塞时会放开 GIL。
-    pg._abort()
+def watchdog():  # 单独开线程：卡在 NCCL 的 rank 无法自行检查
+    try:
+        while trainers.all() == members:
+            time.sleep(0.5)
+    finally:
+        pg._abort()
 ```
 
 ## 走之前
@@ -283,4 +290,4 @@ me.leave()
 
 - [API 参考](api.md) —— 完整接口
 - [为什么](01-why.md) —— 问题、代价、现有工具为何不合身
-- [是什么](02-design.md) —— 策略、边界、规模与保证
+- [是什么](02-design.md) —— 座位、边界、规模与保证

@@ -70,8 +70,8 @@ def test_async_bell_releases_child_and_retired_membership_pipe(registry):
         bell = tinyray._loop_bell(me._c)
         return _proc_fd_links([bell._reader.fileno(), bell._writer.fileno()])
 
-    with tinyray.join("bell-fds") as me:
-        me.ready().flush()
+    with tinyray.join("bell-fds", slot=0) as me:
+        me.publish(ready=True).flush()
         pipes = asyncio.run(open_bell(me))
         _assert_fork_drops(pipes)
     assert not (pipes & _proc_fd_links())
@@ -123,7 +123,7 @@ def test_fork_drops_listener_throughout_member_lifetime(registry, monkeypatch, s
         )
         try:
             if stage == "draining":
-                member = joining.result(timeout=5).ready().flush()
+                member = joining.result(timeout=5).publish(ready=True).flush()
                 inode = _listener_inode(ports[0])
                 caller = workers.submit(tinyray.pool(member.pool).slot(0).hold.timeout(8))
                 assert entered.wait(4)
@@ -146,7 +146,7 @@ def test_fork_drops_listener_throughout_member_lifetime(registry, monkeypatch, s
                 _assert_fork_drops(inherited)
                 assert not joining.done(), "fork waited for join"
                 release.set()
-                member = joining.result(timeout=5).ready().flush()
+                member = joining.result(timeout=5).publish(ready=True).flush()
                 assert tinyray.pool(member.pool).slot(0).ping() == "pong"
         finally:
             release.set()
@@ -239,15 +239,15 @@ def test_fork_closes_a_connect_in_progress_rpc_socket_and_parent_continues():
 def test_fork_child_gets_a_clear_error_not_a_frozen_client(registry):
     """fork 只带走调用线程。子进程继承的 client 看着像注册着的，
     实际心跳早没了 —— 这正是 DataLoader(num_workers>0) 的形状。"""
-    me = tinyray.join("f", "churn")
-    me.ready()
+    me = tinyray.join("f", slot=0)
+    me.publish(ready=True)
     r, w = os.pipe()
     if os.fork() == 0:
         os.close(r)
         bad = []
         for name, fn in [
             ("pool.all", lambda: tinyray.pool("f").all()),
-            ("member.ready", lambda: me.ready()),
+            ("member.publish", lambda: me.publish(ready=True)),
             ("member.stats", me.stats),
             ("member.leave", me.leave),
         ]:
@@ -258,7 +258,7 @@ def test_fork_child_gets_a_clear_error_not_a_frozen_client(registry):
                 pass
         # 子进程必须能重新开张
         try:
-            tinyray.join("f", "churn", slot=1).ready()
+            tinyray.join("f", slot=1).publish(ready=True)
         except Exception as e:
             bad.append(f"rejoin:{type(e).__name__}")
         os.write(w, ",".join(bad).encode())
@@ -273,8 +273,8 @@ def test_fork_child_gets_a_clear_error_not_a_frozen_client(registry):
 FORK_THEN_EXIT = textwrap.dedent(
     """
     import os, sys, warnings, tinyray
-    me = tinyray.join("f2", "churn")
-    me.ready()
+    me = tinyray.join("f2", slot=0)
+    me.publish(ready=True)
     # Fork is deliberate here; stderr below checks interpreter shutdown.
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -336,8 +336,8 @@ FORK_THEN_BOTH_CALL = textwrap.dedent(
     class S:
         def echo(self, x): return x
 
-    srv = tinyray.join("forksock", "stateful", slot=0, size=1, serves=S())
-    srv.ready()
+    srv = tinyray.join("forksock", slot=0, serves=S())
+    srv.publish(ready=True)
     loop = asyncio.new_event_loop()
 
     async def hammer(tag, n):
@@ -365,8 +365,8 @@ FORK_THEN_BOTH_CALL = textwrap.dedent(
             state = _tinyray.rpc_debug_state()
             carried = state["idle_connections"]
             reset = state["generation"] != parent_generation
-            kid = tinyray.join("forkcli", "churn")
-            kid.ready()
+            kid = tinyray.join("forkcli", slot=0)
+            kid.publish(ready=True)
             os.write(go_w, b"x")          # 加入完了再一起开打，让重叠最大
             # Leave the inherited loop untouched: its selector/wakeup fds are shared.
             child_loop = asyncio.new_event_loop()
@@ -417,8 +417,8 @@ FORK_THEN_BOTH_CALL_SYNC = textwrap.dedent(
     class S:
         def echo(self, x): return x
 
-    srv = tinyray.join("forksync", "stateful", slot=0, size=1, serves=S())
-    srv.ready()
+    srv = tinyray.join("forksync", slot=0, serves=S())
+    srv.publish(ready=True)
 
     def hammer(tag, n):
         h = tinyray.pool("forksync").slot(0)
@@ -445,8 +445,8 @@ FORK_THEN_BOTH_CALL_SYNC = textwrap.dedent(
             state = _tinyray.rpc_debug_state()
             carried = state["idle_connections"]
             reset = state["generation"] != parent_generation
-            kid = tinyray.join("forksynccli", "churn")
-            kid.ready()
+            kid = tinyray.join("forksynccli", slot=0)
+            kid.publish(ready=True)
             os.write(go_w, b"x")          # 加入完了再一起开打，让重叠最大
             bad = hammer("C", 400)
             os.write(
@@ -505,16 +505,14 @@ def test_a_forked_child_closes_inherited_registry_sockets_only(registry):
     proxy = OrderingProxy(registry.endpoint, reply_gate=reply_gate)
     me = tinyray.join(
         "forkbeat",
-        "stateful",
         slot=0,
-        size=1,
         serves=Service(),
         registry_url=proxy.endpoint,
     )
     try:
-        me.ready().flush()
+        me.publish(ready=True).flush()
         proxy.arm_reply.set()
-        me.ready(fork_probe=1)
+        me.publish({"fork_probe": 1}, ready=True)
         assert proxy.reply_held.wait(5), "no heartbeat was held across fork"
 
         fds = me._c.debug_registry_fds()

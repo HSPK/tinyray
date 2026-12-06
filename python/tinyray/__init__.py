@@ -16,13 +16,14 @@ import random
 import socket
 import threading
 import time
-import warnings
 import weakref
 from contextlib import ExitStack as _ExitStack
 from contextlib import contextmanager as _contextmanager
 from copy import deepcopy as _deepcopy
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
+from typing import Literal as _Literal
+from typing import overload as _overload
 
 from msgspec.msgpack import decode as _msgpack_decode
 from msgspec.msgpack import encode as _msgpack_encode
@@ -33,7 +34,6 @@ from ._errors import (
     Fenced,
     NotDelivered,
     NotFound,
-    OldRegistryWarning,
     OutcomeUnknown,
     OversizeWarning,
     PolicyError,
@@ -43,24 +43,16 @@ from ._errors import (
     TinyrayError,
     Unreachable,
 )
-from ._msgpack import BlobError, BlobRef, blob
-from ._msgpack import close_blobs_after_fork as _close_blobs_after_fork
 from ._rpc import AsyncHandleMixin as _AsyncHandleMixin
 from ._rpc import Call, abatch, batch, request_id
 from ._serve import CallContext
 from ._serve import MethodServer as _MethodServer
-from ._tinyray import BLOB_MAX_BYTES as MAX_BLOB_BYTES
-from ._tinyray import BLOB_MAX_MAPPED_BYTES_PER_MESSAGE as MAX_BLOB_MAPPED_BYTES_PER_MESSAGE
-from ._tinyray import BLOB_MAX_REFS_PER_MESSAGE as MAX_BLOB_REFS_PER_MESSAGE
 from ._tinyray import MAX_NAME as _MAX_NAME
 from ._tinyray import MAX_STATE
 from ._tinyray import WAIT_CLOSED as _WAIT_CLOSED
 from ._tinyray import WAIT_FENCED as _WAIT_FENCED
-from ._tinyray import WAIT_MISMATCH as _WAIT_MISMATCH
-from ._tinyray import WAIT_NO_SIZE as _WAIT_NO_SIZE
 from ._tinyray import WAIT_PENDING as _WAIT_PENDING
 from ._tinyray import WAIT_READY as _WAIT_READY
-from ._tinyray import WAIT_STALE as _WAIT_STALE
 from ._tinyray import WAIT_TIMEOUT as _WAIT_TIMEOUT
 from ._tinyray import Client as _Client
 from ._tinyray import NativeMember as _NativeMember
@@ -72,6 +64,7 @@ if _TYPE_CHECKING:
     # keeps those as strings. Importing them for real would put `Callable` and
     # `Sequence` in `tinyray.*`, where they are not part of anything.
     from collections.abc import Callable, Iterator, Sequence
+    from typing import NoReturn
 
 try:
     __version__ = _metadata.version("tinyray")
@@ -87,12 +80,8 @@ __all__ = [
     "Handle",
     "AsyncHandle",
     "AsyncPool",
-    "Epoch",
     "CallContext",
     "Call",
-    "BlobRef",
-    "BlobError",
-    "blob",
     "batch",
     "abatch",
     "BatchError",
@@ -105,7 +94,6 @@ __all__ = [
     "SeatTaken",
     "NotFound",
     "PolicyError",
-    "OldRegistryWarning",
     "OversizeWarning",
     "TinyrayError",
     "Unreachable",
@@ -115,17 +103,12 @@ __all__ = [
     "RemoteError",
     "apool",
     "MAX_STATE",
-    "MAX_BLOB_BYTES",
-    "MAX_BLOB_MAPPED_BYTES_PER_MESSAGE",
-    "MAX_BLOB_REFS_PER_MESSAGE",
     "FIRST_BEAT_S",
 ]
 
-POLICIES = ("churn", "serving", "stateful", "collective")
 
 # Seats are declared by the launcher, never handed out by tinyray.
 _RANK_VARS = ("TINYRAY_SLOT", "RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK")
-_SIZE_VARS = ("TINYRAY_SIZE", "WORLD_SIZE", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE")
 
 
 def _endpoint(explicit: str | None = None) -> str:
@@ -230,20 +213,19 @@ def _checked_method_endpoint(endpoint: str) -> str:
     return endpoint
 
 
-# Seats and world sizes are unsigned on the wire, and a launcher that got one
-# wrong should hear about the variable rather than about the conversion.
+# Seats are unsigned on the wire.
 _MAX_SEAT = (1 << 63) - 1
 
 
-def _from_env(names: tuple[str, ...]) -> int | None:
-    """A seat or world size from the launcher's environment, or None.
+def _launcher_slot() -> int | None:
+    """The slot from the launcher's environment, or None.
 
     Refuses what cannot be one. A negative or oversized value used to reach the
     Rust boundary and come back as `OverflowError: can't convert negative int
     to unsigned` -- an error about a conversion, naming neither the variable
     nor the value, from a call the application never made.
     """
-    for n in names:
+    for n in _RANK_VARS:
         v = os.environ.get(n)
         if v is None:
             continue
@@ -253,8 +235,7 @@ def _from_env(names: tuple[str, ...]) -> int | None:
         got = int(raw)
         if not 0 <= got <= _MAX_SEAT:
             raise ValueError(
-                f"{n}={v!r} is not a usable seat or world size: it has to be "
-                f"between 0 and {_MAX_SEAT}."
+                f"{n}={v!r} is not a usable seat: it has to be between 0 and {_MAX_SEAT}."
             )
         return got
     return None
@@ -368,7 +349,7 @@ class Handle:
     def identity(self) -> str:
         if self._native is not None and getattr(self, "_overrides", None) is None:
             return self._native.identity
-        return _identity(self.pool, self.slot, self.id, self.incarnation)
+        return _identity(self.pool, self.id if self.slot is None else self.slot, self.incarnation)
 
     def __getattr__(self, name: str) -> Any:
         if name == "state":
@@ -417,94 +398,11 @@ class AsyncHandle(_AsyncHandleMixin, Handle):
     """A Handle whose methods return awaitables."""
 
 
-class Epoch:
-    """A frozen roster.
-
-    `all()` is live: two ranks calling it 50ms apart can get different lists,
-    build different process groups, and deadlock. Freezing pins this observer's
-    list. Ranks must agree on its fingerprint before building a group.
-    """
-
-    __slots__ = ("pool", "roster", "_c", "_view", "_materialized", "_handle_cls")
-
-    def __init__(self, pool_name: str, client: _Client, members: Sequence[Handle], roster: int):
-        self.pool = pool_name
-        self.roster = roster
-        self._c = client
-        self._view: _NativeSnapshot | None = None
-        # A tuple, because "frozen" has to mean it. Handed to every rank to
-        # build the same process group from, a list is one in-place sort or
-        # filter away from the ranks disagreeing -- which is the deadlock this
-        # type exists to prevent, arrived at through the type meant to prevent
-        # it. Measured before: `epoch.members.append(...)` changed `len(epoch)`.
-        self._materialized: tuple[Handle, ...] | None = tuple(members)
-        self._handle_cls: type[Handle] = Handle
-
-    @classmethod
-    def _from_native(
-        cls,
-        pool_name: str,
-        client: _Client,
-        view: _NativeSnapshot,
-        handle_cls: type[Handle],
-    ) -> Epoch:
-        epoch = cls.__new__(cls)
-        epoch.pool = pool_name
-        epoch.roster = view.roster
-        epoch._c = client
-        epoch._view = view
-        epoch._materialized = None
-        epoch._handle_cls = handle_cls
-        return epoch
-
-    @property
-    def members(self) -> tuple[Handle, ...]:
-        if self._materialized is None:
-            assert self._view is not None
-            self._materialized = self._view.materialize(
-                self._handle_cls._from_native, _StateBatch, immutable=True
-            )
-        return self._materialized
-
-    @property
-    def valid(self) -> bool:
-        """False once the occupants change. Checking this in a training loop is
-        useless -- a stuck rank never reaches the check. Use a watchdog thread;
-        NCCL releases the GIL while it blocks, so one can still run."""
-        # Losing the registry does not invalidate a group that is still
-        # running; it only costs fast detection. Killing the round here would
-        # contradict "the registry can die without stopping training".
-        return self._c is _client and self._c.epoch_valid(self.pool, self.roster)
-
-    def __len__(self) -> int:
-        return len(self._view) if self._view is not None else len(self.members)
-
-    def __iter__(self):
-        return iter(self.members)
-
-    def slot(self, k: int) -> Handle:
-        if self._materialized is not None:
-            for h in self._materialized:
-                if h.slot == k:
-                    return h
-        elif self._view is not None:
-            seat = _native_seat(k)
-            if seat is not None:
-                found = self._view.slot(seat, self._handle_cls._from_native)
-                if found is not None:
-                    return found
-        raise NotFound(f"seat {k} is not in this round of {self.pool!r}")
-
-    def __repr__(self) -> str:
-        state = "valid" if self.valid else "broken"
-        return f"<Epoch {self.pool} members={len(self)} roster={self.roster} {state}>"
-
-
 class Snapshot:
     """One pool as it stood at a revision, unready members included.
 
     Revisions are monotonic on this observer, even across registry restarts.
-    Pass one back to `changes(since=...)` on the same client and pool.
+    Pass one back to `watch(since=...)` on the same client and pool.
 
     `all()` answers "who can I use", so it leaves out anyone who has taken a
     seat and not yet said it is ready. That is the wrong question while a round
@@ -523,8 +421,6 @@ class Snapshot:
         self.pool = pool_name
         self.revision = revision
         self._view: _NativeSnapshot | None = None
-        # Same reason as `Epoch`: a snapshot names one moment, and a moment
-        # that can be edited afterwards is not one.
         self._materialized: tuple[Handle, ...] | None = tuple(members)
         self._handle_cls: type[Handle] = Handle
 
@@ -593,7 +489,7 @@ class Snapshot:
 class _LoopBell:
     """One pipe per event loop, written to whenever the client's bell rings.
 
-    achanges() used to wait on `asyncio.to_thread`. Cancelling the awaitable
+    awatch() used to wait on `asyncio.to_thread`. Cancelling the awaitable
     does not stop the thread underneath it, so watchers that came and went left
     workers blocked in the Rust wait until the next beat: measured at 40
     cancelled watchers stalling the very next asyncio.to_thread by 3,092ms on a
@@ -638,7 +534,7 @@ class _LoopBell:
         Running out is an ordinary answer, not an error: callers loop and
         re-check the thing they actually care about, exactly as the
         synchronous `wait_revision` lets them. Letting the TimeoutError out
-        instead turned `achanges(timeout=...)` into a raise where the stream
+        instead turned `awatch(timeout=...)` into a raise where the stream
         should simply have ended.
 
         Deliberately not `asyncio.wait_for`, which answers a cancellation that
@@ -782,7 +678,13 @@ class RegistryInfo:
     #: table rather than a per-feature flag: the registry says one number and
     #: the meaning of that number lives here, in the package that depends on
     #: it, so an old client never has to be taught about a future feature.
-    FEATURES = {"long_poll": 1, "publication_ordering": 2, "native_registry": 3, "paged_rosters": 4}
+    FEATURES = {
+        "long_poll": 1,
+        "publication_ordering": 2,
+        "native_registry": 3,
+        "paged_rosters": 4,
+        "slotted_membership": 5,
+    }
 
     def __init__(self, protocol: int, version: str):
         self.protocol = protocol
@@ -803,7 +705,7 @@ class RegistryInfo:
 
 
 class _Watching:
-    """The bookkeeping behind changes() and achanges().
+    """The bookkeeping behind watch() and awatch().
 
     Both walk the same ground -- has the pool moved, may we still wait, has
     anybody asked us to stop -- and differ only in how they wait, so only the
@@ -834,20 +736,29 @@ class _Watching:
         self._c = pool._c
         self._deadline = None if timeout is None else time.monotonic() + timeout
         self._closed = False
+        if isinstance(fields, str):
+            fields = (fields,)
         self._fields = None if fields is None else list(fields)
         # An explicit cursor has no historical digest: yield once if behind,
         # then compare fields against the snapshot actually handed over.
         self._digest = None
         self._seen = since
-        if since is None:
-            _check_wait_client(self._c)
-            pool._settle()
-            initial = self._c.watch_view(pool._name, self._fields, None, baseline=True)
-            assert initial is not None
-            self._seen, self._digest, _ = initial
+        if since is None and self._c.accepted:
+            self._read_view()
         with _membership_lock:
             _check_wait_client(self._c)
             _live_watches.add(self)
+
+    def _read_view(self) -> Snapshot | None:
+        # Without a cursor, the first observed roster is the baseline, not a change.
+        result = self._c.watch_view(
+            self._pool._name, self._fields, self._digest, baseline=self._seen is None
+        )
+        if result is not None:
+            self._seen, self._digest, view = result
+            if view is not None:
+                return Snapshot._from_native(self._pool._name, view, self._pool._handle_cls)
+        return None
 
     def close(self) -> None:
         """End the stream, including from another thread or task.
@@ -855,7 +766,7 @@ class _Watching:
         A watcher blocked waiting for the pool to move cannot be interrupted by
         setting a flag, because it is not running. Ringing the bell is what
         gets it back to a point where it can see the flag -- without it, a
-        non-daemon thread iterating changes() kept the process alive for good,
+        non-daemon thread iterating watch() kept the process alive for good,
         and leave() did not release it either.
         """
         with _membership_lock:
@@ -878,19 +789,7 @@ class _Watching:
         if self._closed:
             return None, 0
         if not self._c.accepted:
-            # A superseded member stops beating, so the bell stops ringing and
-            # nothing more is coming -- but ending quietly here made losing the
-            # seat look exactly like the timeout running out, and the cache is
-            # frozen from this moment on, so every later lookup is stale
-            # without saying so. The only way to tell used to be asking
-            # `Member.accepted` afterwards, which is the guessing this is
-            # supposed to remove.
-            raise Fenced(
-                f"cannot watch {self._pool._name!r} any further: this process "
-                f"lost its seat to a later tenure, so its view of the pool is "
-                f"frozen. Nothing here can recover; the process has to stop "
-                f"using whatever the seat entitled it to."
-            )
+            _fenced_wait(self._pool._name)
         # Expiry also wins when the pool changes faster than it is consumed.
         if _left_ms(self._deadline) is None:
             return None, 0
@@ -899,11 +798,9 @@ class _Watching:
         # pool or a lifecycle change can still ring it. The local pool cursor is
         # therefore what decides whether this stream yields.
         if info is not None and info[0] != self._seen:
-            result = self._c.watch_view(self._pool._name, self._fields, self._digest)
-            if result is not None:
-                self._seen, self._digest, view = result
-                if view is not None:
-                    return Snapshot._from_native(self._pool._name, view, self._pool._handle_cls), 0
+            snap = self._read_view()
+            if snap is not None:
+                return snap, 0
         ms = _left_ms(self._deadline)
         return (None, 0) if ms is None else (None, ms)
 
@@ -1044,7 +941,7 @@ async def _await_native(
 
 
 class Pool:
-    """One group. Lookups read the local cache: no network, so no timeouts."""
+    """Look up members in the local cache, or wait for membership changes."""
 
     _handle_cls = Handle
 
@@ -1069,6 +966,8 @@ class Pool:
         while True:
             _check_wait_client(self._c)
             rev = self._c.cache_revision()
+            if not self._c.accepted:
+                raise SeatTaken(f"cannot read {self._name!r}: this process lost its seat")
             if self._c.pool_info(self._name) is not None:
                 return
             # A registry that is not answering will not answer this either, and
@@ -1094,16 +993,14 @@ class Pool:
     def snapshot(self, include_unready: bool = True) -> Snapshot:
         """The pool as it stands, with the revision it stood at.
 
-        Read under one lock, so the members and the revision cannot come from
-        two different moments -- which is the same reason epoch() takes its
-        list and its fingerprint together.
+        The members and revision are read under one lock.
         """
         self._settle()
         view = self._c.snapshot_view(self._name, None, not include_unready, empty_if_missing=True)
         assert view is not None
         return Snapshot._from_native(self._name, view, self._handle_cls)
 
-    def changes(
+    def watch(
         self,
         since: int | None = None,
         timeout: float | None = None,
@@ -1115,54 +1012,35 @@ class Pool:
         only way to stop a watcher that is blocked waiting for the pool to
         move:
 
-            with pool.changes() as w:
+            with pool.watch() as w:
                 for snap in w:
                     ...
         """
         return Watch(self, since, timeout, fields)
 
-    def _replacement_target(
-        self, slot: int | None, identity: str | None, who: str
-    ) -> tuple[int, str | None, bool]:
-        """The seat to watch and the tenure that must give way."""
-        if (slot is None) == (identity is None):
-            raise TypeError(f"{who}() takes exactly one of slot= or identity=")
-        if identity is not None:
-            return _seat_of(identity), identity, False
-        assert slot is not None
-        seat = _native_seat(slot)
-        if seat is None:
-            raise ValueError(f"{slot!r} is not a usable seat")
-        return seat, None, True
+    @_overload
+    def all(
+        self, wait: _Literal[False] = False, min: None = None, timeout: float = 60.0, **filt: Any
+    ) -> list[Handle]: ...
 
-    def wait_replacement(
-        self,
-        slot: int | None = None,
-        identity: str | None = None,
-        timeout: float | None = None,
-    ) -> Handle | None:
-        """Block until a *different* tenure holds this seat, and return it.
+    @_overload
+    def all(
+        self, wait: _Literal[True], min: int, timeout: float = 60.0, **filt: Any
+    ) -> list[Handle]: ...
 
-        `Member.wait_fenced()` answers the same question from the inside, for
-        a process that has to stop using a GPU it no longer owns. This is the
-        outside view, for whoever was talking to that member: a seat going
-        quiet, a seat changing hands and a member merely dropping out of ready
-        are three different things, and only the incarnation tells them apart.
+    def all(
+        self, wait: bool = False, min: int | None = None, timeout: float = 60.0, **filt: Any
+    ) -> list[Handle]:
+        """Return all ready matches, optionally waiting for a minimum count.
 
-        Pass a canonical identity from this pool or a slot number. None means
-        the timeout ran out with the original tenure still present or the seat empty.
+        With wait=True, min is required. The threshold never truncates the list.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
-        seat, was, capture = self._replacement_target(slot, identity, "wait_replacement")
-        waiter = self._c.replacement_waiter(self._name, seat, was, capture)
-        result = _wait_native(self._c, waiter, deadline)
-        if result[0] == _WAIT_FENCED:
-            _fenced_wait(self._name)
-        if result[0] != _WAIT_READY or result[1] is None:
-            return None
-        return result[1].slot(seat, self._handle_cls._from_native)
-
-    def all(self, **filt: Any) -> list[Handle]:
+        if wait:
+            if min is None:
+                raise TypeError("all(wait=True) requires an explicit min")
+            return self._wait_count(min, timeout, filt)
+        if min is not None:
+            raise ValueError("min requires wait=True")
         return self._members(filt, require_ready=True)
 
     def pick(self, **filt: Any) -> Handle:
@@ -1171,9 +1049,10 @@ class Pool:
         if member is None:
             raise NotFound(f"no ready member of {self._name!r} matching {filt}")
         info = self._c.pool_info(self._name)
-        return self._handle_cls._from_native(member, tuple(info[3]) if info else ())
+        return self._handle_cls._from_native(member, tuple(info[2]) if info else ())
 
     def slot(self, k: int, require_ready: bool = False) -> Handle:
+        """Return the occupant. With require_ready=True, an unready occupant raises NotFound."""
         self._settle()
         seat = _native_seat(k)
         member = (
@@ -1181,11 +1060,36 @@ class Pool:
         )
         if member is not None:
             info = self._c.pool_info(self._name)
-            methods = tuple(info[3]) if info else ()
+            methods = tuple(info[2]) if info else ()
             return self._handle_cls._from_native(member, methods)
         # Never silently substitute another member: routing a keyed request to
         # the wrong seat corrupts data instead of raising.
         raise NotFound(f"seat {k} of {self._name!r} is empty")
+
+    def _until_start(self, since: int | None) -> tuple[Snapshot | None, int]:
+        _check_wait_client(self._c)
+        if not self._c.accepted:
+            _fenced_wait(self._name)
+        view = self._c.snapshot_view(self._name)
+        if view is None:
+            # Revisions are unsigned. Deliver the first real answer, even an empty roster.
+            return None, -1
+        snap = Snapshot._from_native(self._name, view, self._handle_cls)
+        return snap, snap.revision if since is None else since
+
+    def _raise_until_ended(
+        self, timeout: float | None, describe: str, snap: Snapshot | None
+    ) -> NoReturn:
+        # A plain watch ends quietly on leave; a predicate wait must distinguish it from expiry.
+        _check_wait_client(self._c)
+        detail = (
+            "no roster received"
+            if snap is None
+            else f"the pool holds {len(snap)} member(s), last seen at revision {snap.revision}"
+        )
+        raise TimeoutError(
+            f"waited {timeout}s for {describe or 'a condition'} in {self._name!r}; {detail}"
+        )
 
     def until(
         self,
@@ -1209,9 +1113,8 @@ class Pool:
         passing: "waited 30s" without saying for what is a bad error.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
-        # Already true? Then no waiting, and no chance to miss anything.
-        snap = self.snapshot()
-        if predicate(snap):
+        snap, cursor = self._until_start(since)
+        if snap is not None and predicate(snap):
             return snap
         # Hand over the revision this snapshot stood at, so a change that
         # landed while the predicate was running is still delivered. The watch
@@ -1220,58 +1123,20 @@ class Pool:
         # handing the raw number on made `deadline` a decoration on the error
         # message rather than a deadline. Measured with a predicate that runs
         # 1s, until(timeout=0.3) took 1300ms.
-        with self.changes(
-            since=snap.revision if since is None else since,
+        with self.watch(
+            since=cursor,
             timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         ) as w:
             for snap in w:
                 if predicate(snap):
                     return snap
-        raise TimeoutError(
-            f"waited {timeout}s for {describe or 'a condition'} in "
-            f"{self._name!r}; the pool holds {len(snap)} member(s)"
-            + (f", last seen at revision {snap.revision}" if deadline else "")
-        )
-
-    def wait_departure(self, identity: str, timeout: float | None = None) -> bool:
-        """Block until this exact tenure is no longer in the pool. True if it left.
-
-        A different question from `wait_replacement()`, which only answers once
-        somebody takes the seat: an owner that simply leaves and is not
-        replaced makes that one sit out its whole timeout and return None.
-        Whoever is waiting to take over the work usually only needs to know the
-        previous owner is gone -- whether anyone succeeded it is a separate
-        matter, and often nobody has yet.
-
-        Gone covers all the ways: left, lease expired, or the seat changed
-        hands. It is the tenure that is being watched, not the seat.
-        """
-        deadline = None if timeout is None else time.monotonic() + timeout
-        result = _wait_native(
-            self._c,
-            self._c.departure_waiter(self._name, identity),
-            deadline,
-        )
-        if result[0] == _WAIT_FENCED:
-            _fenced_wait(self._name)
-        return result[0] == _WAIT_READY
+        self._raise_until_ended(timeout, describe, snap)
 
     def wait(self, count: int = 1, timeout: float = 30.0, **filt: Any) -> list[Handle]:
-        """Block until `count` members match. Bounded, and the failure names them.
+        """Block until at least `count` ready members match."""
+        return self._wait_count(count, timeout, filt)
 
-        The condition and event handoff run in Rust. Its old Python loop was
-        the only wait in the library that could not say it had been fenced: a
-        process whose seat had been taken sat out the whole timeout and then
-        blamed the pool, because a frozen cache reports nobody. Measured on a
-        fenced process asking for five members with a 4s budget:
-
-            wait()          TimeoutError after 4000ms, "saw 0"
-            await_ready()   Fenced after 1ms
-            until()         Fenced after 0ms
-
-        The pool was not empty -- a replacement was in it. Only this process
-        could no longer see it, which is a different thing to be told.
-        """
+    def _wait_count(self, count: int, timeout: float, filt: dict[str, Any]) -> list[Handle]:
         deadline = time.monotonic() + timeout
         waiter = self._c.count_waiter(
             self._name,
@@ -1285,74 +1150,13 @@ class Pool:
             return result[1].materialize(
                 self._handle_cls._from_native, _StateBatch, immutable=False
             )
+        if result[0] == _WAIT_CLOSED:
+            raise RuntimeError("cannot wait on a membership that has left")
         raise TimeoutError(
             f"waited {timeout}s for {count} ready member(s) matching {filt} in "
             f"{self._name!r}; the pool holds {result[3]} member(s), "
             f"last seen at revision {result[4]}"
         )
-
-    def epoch(self, min: int | None = None, timeout: float = 60.0) -> Epoch:
-        """Wait for the round to be complete, then freeze it.
-
-        Every rank that freezes the same fingerprint holds the same list,
-        because a round is only handed over carrying the fingerprint its own
-        list adds up to.
-
-        That last clause is load-bearing. The registry computes the fingerprint
-        from seats and tenures, so readiness deliberately does not move it --
-        but the list frozen here is filtered by readiness. While someone has
-        taken a seat and not yet declared itself ready, those two disagree, and
-        two ranks freezing either side of that moment used to get the *same*
-        fingerprint with *different* lists, both reporting valid. Measured:
-        three occupants, two ready, a round of two carrying the fingerprint of
-        three. Different lists is a deadlock, and an equal fingerprint is
-        exactly what stops anyone noticing.
-
-        Reading the list and the fingerprint together also closes a narrower
-        hole: they used to be two calls with the beat loop free to land between
-        them, so the fingerprint could describe occupants the list never saw.
-        """
-        deadline = time.monotonic() + timeout
-        ms = _left_ms(deadline)
-        _check_wait_client(self._c)
-        minimum = None if min is None else _native_threshold(min)
-        result = self._c.wait_epoch(self._name, 0 if ms is None else ms, minimum)
-        status, view, found, target, _mismatched, seen_pool, silence_ms = result
-        if status == _WAIT_CLOSED:
-            raise RuntimeError("cannot wait on a membership that has left")
-        if status == _WAIT_FENCED:
-            self._check_fenced()
-        if status == _WAIT_STALE:
-            raise Stale(
-                f"cannot open a round of {self._name!r}: no contact with the "
-                f"registry for {silence_ms}ms"
-            )
-        if status == _WAIT_NO_SIZE:
-            raise PolicyError(f"{self._name!r} declares no size; pass min= or join with size=")
-        if status == _WAIT_READY and view is not None:
-            return Epoch._from_native(self._name, self._c, view, self._handle_cls)
-        if not seen_pool:
-            raise TimeoutError(
-                f"waited {timeout}s to open a round of {self._name!r}: "
-                f"the registry has said nothing about it"
-            )
-        if status == _WAIT_MISMATCH:
-            raise TimeoutError(
-                f"waited {timeout}s to open a round of {self._name!r}: "
-                f"{found} member(s) ready, but the ready roster is not a valid round: "
-                f"an occupant has not declared itself ready, the fingerprint differs, "
-                f"or the collective does not have one occupant per rank"
-            )
-        raise TimeoutError(
-            f"waited {timeout}s to open a round of {self._name!r}: {found} of {target} present"
-        )
-
-    def _check_fenced(self) -> None:
-        if not self._c.accepted:
-            raise Fenced(
-                f"cannot open a round of {self._name!r}: this process lost its "
-                f"seat and its cached roster can no longer be trusted"
-            )
 
     def _lease_ms(self) -> int:
         return max(int(self._c.stats().get("interval_ms", 1000)) * 4, 1000)
@@ -1364,8 +1168,12 @@ class Pool:
     def __repr__(self) -> str:
         if self._c is not _client:
             return f"<Pool {self._name} membership closed>"
+        try:
+            count = len(self)
+        except SeatTaken:
+            return f"<Pool {self._name} membership fenced>"
         info = self._c.pool_info(self._name)
-        return f"<Pool {self._name} members={len(self)} version={info[0] if info else None}>"
+        return f"<Pool {self._name} members={count} version={info[0] if info else None}>"
 
 
 class Member:
@@ -1375,23 +1183,15 @@ class Member:
         self,
         client: _Client,
         pool_name: str,
-        slot: int | None,
+        slot: int,
         incarnation: int,
         server: _MethodServer | None = None,
-        ident: int = 0,
     ):
         self._c = client
         self._server = server
         self.pool = pool_name
         self.slot = slot
         self.incarnation = incarnation
-        # Seat or id, never neither: this is what the fencing token is built
-        # from, and a member with no seat is keyed by its id. The parameter
-        # used to default to None and fall back to `slot`, which typed as
-        # `int | None` and would have spelled the token `pool/None#tenure` --
-        # a token nothing can ever match. join() is the only caller and always
-        # passes an id, so say so.
-        self._ident = ident
         self._state: dict[str, Any] = {}
         # Merging into the published state is a read-modify-write, and two
         # publishers racing through it lose each other's keys. Not reachable
@@ -1407,7 +1207,7 @@ class Member:
     def identity(self) -> str:
         """The same string a peer holding a Handle to this process would use,
         and the same one that rides on every call this process makes."""
-        return _identity(self.pool, self.slot, self._ident, self.incarnation)
+        return _identity(self.pool, self.slot, self.incarnation)
 
     def _mine(self) -> None:
         self._check_process()
@@ -1427,46 +1227,31 @@ class Member:
         with self._lock:
             if self._left:
                 raise RuntimeError("cannot publish on a membership that has left; join again")
+            if not self._c.accepted:
+                raise SeatTaken(f"cannot publish: lost seat {self.slot} of {self.pool!r}")
             yield
 
-    def ready(self, **state: Any) -> Member:
-        """Hang out a sign. Sends nothing now; the next heartbeat carries it.
+    def publish(
+        self,
+        state: dict[str, Any] | None = None,
+        *,
+        replace: bool = False,
+        ready: bool | None = None,
+    ) -> Member:
+        """Merge top-level state keys, optionally changing readiness in the same publication.
 
-        This declares readiness as well as publishing, so it belongs to
-        whichever part of the process decides whether the member should be
-        used. Anything that only reports progress wants `update()`.
+        With replace=True the supplied state replaces all keys (default: empty).
+        Omitting ready preserves readiness. The heartbeat sends the change; flush() waits for it.
         """
         with self._publishing():
-            # Check before mutating: an over-budget call used to leave the blob
-            # in place, so every later ready() failed too and one bad call
-            # poisoned the member for good.
-            raw, merged = self._encode_state({**self._state, **state})
-            self._c.set_state(raw, True)
-            self._state = merged
-        return self
-
-    def update(self, **state: Any) -> Member:
-        """Publish state, merging into what is there, and leave readiness alone.
-
-        `ready(**kw)` asserts both at once, and until this existed that was the
-        only way to publish anything: a component reporting progress had no
-        choice but to also declare the member ready, silently lifting a pause
-        another component had just applied. Measured -- unready() then
-        ready(step=1) put ready=True back in front of peers.
-        """
-        with self._publishing():
-            raw, merged = self._encode_state({**self._state, **state})
-            self._c.set_state_only(raw)
-            self._state = merged
-        return self
-
-    def replace(self, state: dict[str, Any] | None = None) -> Member:
-        """`update()` but replacing the published state outright, so keys can
-        be taken back. Readiness is left alone."""
-        with self._publishing():
-            raw, fresh = self._encode_state(dict(state or {}))
-            self._c.set_state_only(raw)
-            self._state = fresh
+            if state is not None and not isinstance(state, dict):
+                raise TypeError("state must be a dict or None")
+            if not isinstance(replace, bool) or (ready is not None and not isinstance(ready, bool)):
+                raise TypeError("replace must be a bool and ready must be a bool or None")
+            base = {} if replace else self._state
+            raw, snapshot = self._encode_state({**base, **(state or {})})
+            self._c.set_state(raw, ready)
+            self._state = snapshot
         return self
 
     def _encode_state(self, state: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
@@ -1475,24 +1260,10 @@ class Member:
         snapshot = json.loads(json.dumps(state, allow_nan=False))
         return _msgpack_encode(snapshot), snapshot
 
-    def set_ready(self, state: dict[str, Any] | None = None) -> Member:
-        """Replace the published state outright, rather than merging into it.
-
-        `ready(**kw)` merges, which means there has been no way to take a key
-        back: publish `stale=True` once and it is there for the life of the
-        process. A weight switch wants the whole picture replaced at once, not
-        layered over the last one.
-        """
-        with self._publishing():
-            raw, fresh = self._encode_state(dict(state or {}))
-            self._c.set_state(raw, True)
-            self._state = fresh
-        return self
-
     def flush(self, timeout: float = 10.0) -> Member:
         """Block until the registry has been told what was last published.
 
-        ready() and set_ready() only write locally and nudge the heartbeat, so
+        publish() only writes locally and nudges the heartbeat, so
         "published" and "visible to peers" are a beat apart. Reading your own
         state back to find out is a round trip that says what this does.
 
@@ -1545,10 +1316,10 @@ class Member:
             self._c.wait_revision(rev, ms)
 
     async def await_fenced(self, timeout: float | None = None) -> bool:
-        """`wait_fenced()` for an event loop, on the same pipe achanges uses.
+        """`wait_fenced()` for an event loop, on the same pipe awatch uses.
 
         It waited on a thread until 0.9.1, which meant cancelling it did not
-        release the worker -- the executor problem achanges was moved off, left
+        release the worker -- the executor problem awatch was moved off, left
         behind in the one other place that had it.
         """
         self._mine()
@@ -1562,13 +1333,6 @@ class Member:
                 return False
             await bell.wait(ms / 1000)
 
-    def unready(self) -> Member:
-        """Withdraw the sign, keeping the published state. Pairs with ready()
-        and set_ready(), and like them belongs to the readiness owner."""
-        with self._publishing():
-            self._c.set_state(_msgpack_encode(self._state), False)
-        return self
-
     @property
     def registry(self) -> RegistryInfo:
         """What the registry this member is talking to can do.
@@ -1581,9 +1345,9 @@ class Member:
         return RegistryInfo(protocol, version)
 
     @property
-    def is_ready(self) -> bool:
-        """What this member is currently telling the pool about itself."""
-        return self._c.is_ready()
+    def ready(self) -> bool:
+        """Local readiness, as last set by publish(ready=...), not a registry acknowledgment."""
+        return self._c.ready
 
     @property
     def state(self) -> dict[str, Any]:
@@ -1717,8 +1481,7 @@ class Member:
         self.leave()
 
     def __repr__(self) -> str:
-        seat = self.slot if self.slot is not None else "-"
-        return f"<Member {self.pool}/{seat}#{self.incarnation & 0xFFF:03x}>"
+        return f"<Member {self.pool}/{self.slot}#{self.incarnation & 0xFFF:03x}>"
 
 
 # One beat plus slack: long enough for the registry's first answer, short
@@ -1794,7 +1557,6 @@ def _after_fork() -> None:
     global _client, _member, _left, _membership_lock, _transitioning
     _membership_lock = threading.Lock()
     _transitioning = False
-    _close_blobs_after_fork()
     if _fork_client is not None:
         _fork_client.abandon()
         _forget_fork_client()
@@ -1818,19 +1580,20 @@ if hasattr(os, "register_at_fork"):
 
 def join(
     pool: str,
-    policy: str = "churn",
     *,
     slot: int | None = None,
-    size: int | None = None,
     url: str | None = None,
     serves: Any = None,
-    exclusive: bool = False,
     max_concurrency: int | None = None,
     timeout: float = FIRST_BEAT_S,
     registry_url: str | None = None,
     coalesce_ms: int = 50,
 ) -> Member:
     """Report in. One line per process.
+
+    `slot` identifies this member within the pool; pass it explicitly or set
+    a launcher rank such as `TINYRAY_SLOT`. Slots may be sparse. A new tenure cannot join an
+    occupied slot until its holder leaves or its lease expires.
 
     `max_concurrency` bounds how many calls this process will run at once.
     Past it callers are refused rather than queued, and a refusal is bounded
@@ -1863,31 +1626,17 @@ def join(
     if isinstance(coalesce_ms, bool) or not isinstance(coalesce_ms, int) or coalesce_ms < 0:
         raise ValueError("coalesce_ms must be a nonnegative integer")
     pool = _checked_pool_name(pool)
-    if policy not in POLICIES:
-        raise PolicyError(f"policy must be one of {POLICIES}, got {policy!r}")
-    slotted = policy in ("stateful", "collective")
-    if slotted and slot is None:
-        slot = _from_env(_RANK_VARS)
+    if slot is None:
+        slot = _launcher_slot()
         if slot is None:
             raise PolicyError(
-                f"policy={policy!r} needs a seat number; pass slot= or set one of {_RANK_VARS}"
+                f"every member needs a seat number; pass slot= or set one of {_RANK_VARS}"
             )
-    if slotted and size is None:
-        size = _from_env(_SIZE_VARS)
-    if slot is not None and not 0 <= slot <= _MAX_SEAT:
+    if isinstance(slot, bool) or not isinstance(slot, int):
+        raise TypeError("slot must be an integer")
+    if not 0 <= slot <= _MAX_SEAT:
         raise PolicyError(f"seat number has to be between 0 and {_MAX_SEAT}, got {slot}")
-    if size is not None and not 1 <= size <= _MAX_SEAT:
-        # Zero is the dangerous one, and it does not announce itself: a pool
-        # that declares no seats makes `epoch()` freeze on whoever happens to
-        # be there. Measured -- a lone member froze a round in 82ms against a
-        # world that was supposed to have several, so "wait for everyone"
-        # quietly became "carry on alone".
-        raise PolicyError(f"a world has at least one seat, got size={size}")
-    if slot is not None and size is not None and slot >= size:
-        raise PolicyError(f"seat {slot} is outside a world of {size}")
 
-    # Fungible members have no seat, so their key is just a fresh identity.
-    ident = slot if slot is not None else random.getrandbits(63)
     # Tenure must increase when a seat is re-taken. Milliseconds alone collide
     # when a process restarts inside the same millisecond, which would let the
     # old one keep the seat; the random low bits break those ties. This assumes
@@ -1895,18 +1644,13 @@ def join(
     # cluster running collectives already needs.
     incarnation = ((time.time_ns() // 1_000_000) << 20) | random.getrandbits(20)
 
-    # Resolved once. Every later mention -- the client, the unreachable
-    # message, the old-registry warning -- reads this and not the environment,
-    # so there is one spelling of where we actually dialled.
     endpoint = _endpoint(registry_url)
-    # Transfer ownership only after every initialization step succeeds.
-    # This also cleans up validation errors and warnings promoted to errors.
     with _joining(), _ExitStack() as cleanup:
         server = None
         methods: list[str] = []
         if serves is not None:
             server = _MethodServer(
-                serves, _identity(pool, slot, ident, incarnation), max_concurrency=max_concurrency
+                serves, _identity(pool, slot, incarnation), max_concurrency=max_concurrency
             )
             cleanup.callback(server.close)
             methods = server.methods
@@ -1918,14 +1662,10 @@ def join(
         c = _Client(
             endpoint=endpoint,
             pool=pool,
-            id=ident,
             incarnation=incarnation,
-            policy=policy,
             slot=slot,
-            size=size,
             url=url,
             methods=methods,
-            exclusive=exclusive,
             coalesce_ms=min(coalesce_ms, (1 << 64) - 1),
         )
         _fork_client = c
@@ -1952,43 +1692,13 @@ def join(
         if not c.accepted:
             # A refusal stops the beat loop: never hand back a member whose
             # apparently live cache will remain frozen forever.
-            if c.refused():
-                raise PolicyError(c.refused())
-            if exclusive:
-                raise SeatTaken(f"seat {slot} of {pool!r} is already held")
             raise SeatTaken(
-                f"the registry refused tenure {incarnation} for seat {slot} of "
-                f"{pool!r}: a later one holds it. A restarting process normally "
-                f"carries the newer tenure, so the usual cause is a clock that "
-                f"went backwards on this node."
+                f"seat {slot} of {pool!r} is already held or tenure {incarnation} is stale"
             )
-        seen = RegistryInfo(*c.registry())
-        missing = [feature for feature in RegistryInfo.FEATURES if not seen.supports(feature)]
-        if missing:
-            required = max(RegistryInfo.FEATURES[feature] for feature in missing)
-            effects = []
-            if "long_poll" in missing:
-                effects.append(
-                    "changes take up to a heartbeat interval and requests are more frequent"
-                )
-            if "publication_ordering" in missing:
-                effects.append("delayed requests can roll back already-confirmed state")
-            if "paged_rosters" in missing:
-                effects.append("full roster synchronization is limited to one response frame")
-            warnings.warn(
-                f"the registry at {endpoint} reports protocol {seen.protocol} "
-                f"({seen.version or 'version not reported'}) but tinyray "
-                f"{__version__} expects {required} for {', '.join(missing)}: "
-                f"{'; '.join(effects)}. Upgrade the registry, or silence this with "
-                f"warnings.filterwarnings('ignore', "
-                f"category=tinyray.OldRegistryWarning).",
-                OldRegistryWarning,
-                stacklevel=2,
-            )
-        member = Member(c, pool, slot, incarnation, server, ident)
+        member = Member(c, pool, slot, incarnation, server)
         # A normal exit releases the seat; SIGKILL still falls back to expiry.
         atexit.register(member._leave_at_exit)
-        _rpc.set_identity(member.identity, seated=slot is not None)
+        _rpc.set_identity(member.identity, seated=True)
         _member = member
         _owner_pid = os.getpid()
         _left = False
@@ -2014,13 +1724,13 @@ class AsyncPool(Pool):
 
     _handle_cls = AsyncHandle
 
-    def achanges(
+    def awatch(
         self,
         since: int | None = None,
         timeout: float | None = None,
         fields: Sequence[str] | None = None,
     ) -> AsyncWatch:
-        """`changes()` for an event loop.
+        """`watch()` for an event loop.
 
         Waits on a pipe the heartbeat writes to, so no executor thread is held
         and cancelling the iteration is immediate. Closeable and usable as an
@@ -2037,22 +1747,18 @@ class AsyncPool(Pool):
     ) -> Snapshot:
         """`until()` for an event loop."""
         deadline = None if timeout is None else time.monotonic() + timeout
-        snap = self.snapshot()
-        if predicate(snap):
+        snap, cursor = self._until_start(since)
+        if snap is not None and predicate(snap):
             return snap
-        watch = self.achanges(
-            since=snap.revision if since is None else since,
+        watch = self.awatch(
+            since=cursor,
             timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
         async with watch as w:
             async for snap in w:
                 if predicate(snap):
                     return snap
-        raise TimeoutError(
-            f"waited {timeout}s for {describe or 'a condition'} in "
-            f"{self._name!r}; the pool holds {len(snap)} member(s)"
-            + (f", last seen at revision {snap.revision}" if deadline else "")
-        )
+        self._raise_until_ended(timeout, describe, snap)
 
     async def await_ready(self, count: int = 1, timeout: float = 30.0, **filt: Any) -> list[Handle]:
         """`Pool.wait()` for an event loop.
@@ -2070,6 +1776,8 @@ class AsyncPool(Pool):
             None if not filt else _msgpack_encode(filt),
         )
         result = await _await_native(self._c, waiter, deadline)
+        if result[0] == _WAIT_CLOSED:
+            raise RuntimeError("cannot wait on a membership that has left")
         if result[0] == _WAIT_FENCED:
             _fenced_wait(self._name)
         if result[0] == _WAIT_READY and result[1] is not None:
@@ -2082,61 +1790,10 @@ class AsyncPool(Pool):
             f"last seen at revision {result[4]}"
         )
 
-    async def await_departure(self, identity: str, timeout: float | None = None) -> bool:
-        """`wait_departure()` for an event loop."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        result = await _await_native(
-            self._c,
-            self._c.departure_waiter(self._name, identity),
-            deadline,
-        )
-        if result[0] == _WAIT_FENCED:
-            _fenced_wait(self._name)
-        return result[0] == _WAIT_READY
 
-    async def await_replacement(
-        self,
-        slot: int | None = None,
-        identity: str | None = None,
-        timeout: float | None = None,
-    ) -> Handle | None:
-        """`wait_replacement()` for an event loop."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        seat, was, capture = self._replacement_target(slot, identity, "await_replacement")
-        result = await _await_native(
-            self._c,
-            self._c.replacement_waiter(self._name, seat, was, capture),
-            deadline,
-        )
-        if result[0] == _WAIT_FENCED:
-            _fenced_wait(self._name)
-        if result[0] != _WAIT_READY or result[1] is None:
-            return None
-        return result[1].slot(seat, self._handle_cls._from_native)
-
-
-def _identity(pool: str, slot: int | None, ident: int, incarnation: int) -> str:
-    """The fencing token: which pool, which seat, which tenure.
-
-    Written once. It used to be spelled out in three places -- the handle a
-    peer holds, the member's view of itself, and the header that rides on every
-    call -- and those three have to agree letter for letter or a superseded
-    member passes a check it should fail. The same argument `frozen()` makes
-    about the roster hash: a second implementation drifts silently, and this
-    one drifts into the security check.
-
-    A member with no seat is keyed by its own id instead, and `slot` is tested
-    against None rather than for truth because seat 0 is a seat.
-    """
-    return f"{pool}/{slot if slot is not None else ident}#{incarnation}"
-
-
-def _seat_of(identity: str) -> int:
-    """The seat number out of `pool/slot#tenure`."""
-    _, seat, _ = _rpc._identity_parts(identity)
-    if not seat.isdigit():
-        raise ValueError(f"{identity!r} does not name a numbered seat")
-    return int(seat)
+def _identity(pool: str, slot: int, incarnation: int) -> str:
+    """Fencing token shared by local members, discovered handles and RPC calls."""
+    return f"{pool}/{slot}#{incarnation}"
 
 
 def _require_client() -> _Client:

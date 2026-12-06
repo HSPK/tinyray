@@ -5,6 +5,43 @@
 
 ---
 
+## 0.20.0
+
+- 注册协议从 v4 升到 v5：每次注册都必须提供 `slot`，不再声明池策略或大小。
+  升级时请同步更新注册中心和客户端。
+
+- **破坏性变更**：移除 Python 和 Rust SDK 的 `BlobRef` 同机共享内存传输，
+  包括 `tinyray.blob()`、描述符编码及 RPC 确认。普通 `bytes` 仍走 MessagePack；
+  超出帧上限的大对象应存放在应用管理的存储中，RPC 只传键或 URI。
+- 删除方法 RPC 在客户端和服务端对并发帧的累计字节预算。请求和响应仍各限
+  32 MiB/帧；连接数、在途帧数和 `max_concurrency` 上限不变。
+- 删除 Python 方法 RPC 的 1 MiB 大小警告。请求和响应仍各有 32 MiB 的帧上限。
+  `OversizeWarning` 类型保留，已有的警告过滤器无需改动。
+- 观察者主动 `leave()` 打断 `until()`、`auntil()` 或 `await_ready()` 时，抛出
+  成员已离开的 `RuntimeError`，不再误报超时。普通 watch 仍正常结束迭代。
+- 成员发布统一为 `publish(state=None, *, replace=False, ready=None)`，删除 Python
+  `Member.ready/update/replace/set_ready/unready`。默认合并顶层字段并保留就绪状态；
+  `replace=True` 整体替换，`ready=True/False` 与状态在同一次发布中生效。
+  本地就绪状态改读只读属性 `me.ready`（原 `me.is_ready`），不再调用 `me.ready()`。
+  Rust `Member` 也只保留 `publish(state, replace, ready)`。
+- 删除 Python 和 Rust SDK 的专用离场等待。Python 改用
+  `pool.until(lambda s: s.get(identity) is None, timeout=...)`（异步用 `auntil`）；
+  返回快照，超时抛 `TimeoutError`，不再返回布尔值。首份名单也计入超时，
+  不会把尚未收到名单误判为离场。
+- `Pool.changes()` 和 `AsyncPool.achanges()` 分别改名为 `watch()` 和 `awatch()`。
+  参数和快照流行为不变。
+- Python `join()` 和 Rust `MemberBuilder` 不再接受 `size`。注册只需座位号，
+  不声明池大小，也不按 `WORLD_SIZE` 等启动器变量限制座位号。原来传入的预期
+  成员数如用于等待，请改为在查询时显式传 `min`（Rust 为 `Some(n)`）。
+- Python 用 `Pool.all(wait=False, min=None, timeout=60, **filt)` 取代 `Pool.epoch()`
+  和 `Epoch`。默认查询不变；`wait=True` 等到至少 `min` 个 ready 成员匹配，
+  返回全部匹配者的普通列表。等待时必须显式传 `min`。
+  `wait`、`min`、`timeout` 不再是 `all()` 的 state 过滤键。人数达标不保证新鲜、
+  跨 rank 一致或持续有效。
+- 移除 `wait_replacement` / `await_replacement`；要等指定座位换人，可用
+  `until` / `auntil` 在快照中比较前后任期。Rust SDK 用 `DiscoveryPool::all`
+  返回 `Result<Vec<MemberRef>, MemberError>`，移除 `Epoch`、接任等待及快照指纹接口。
+
 ## 0.19.0
 
 - 注册中心协议升到 4，新增可选 `paged_rosters`：同一连接上的多拍同步固定同一
@@ -935,8 +972,8 @@ tag 留着，那个版本号在 PyPI 上不存在；要 0.8.0 的内容请装 0.
 **状态发布和就绪声明分开了。**
 
 ```python
-me.update(**state)      # 只发布状态，不碰就绪
-me.replace(state)       # 整体替换，不碰就绪
+me.publish(state)      # 只发布状态，不碰就绪
+me.publish(state, replace=True)       # 整体替换，不碰就绪
 me.is_ready             # 此刻对外宣称的就绪状态
 ```
 

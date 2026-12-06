@@ -10,7 +10,11 @@ Ten minutes, from install to two processes finding and calling each other.
 pip install tinyray
 ```
 
-The registry ships in the wheel; there is no second thing to install.
+The registry ships in the wheel; there is no second thing to install. This API
+uses registry protocol v5: upgrade the registry and all Python and Rust clients
+together. Older versions do not interoperate.
+If the installed wheel predates v5, run `maturin develop --release` from this
+checkout in a virtual environment instead.
 
 ### Embedded Rust service
 
@@ -31,29 +35,19 @@ router.typed_arg("run", |context, job: Job| async move {
     Ok(Job { step: job.step + 1 })
 })?;
 
-let member = MemberBuilder::new("127.0.0.1:8760", "workers")
-    .policy("stateful")
-    .slot(0)
-    .size(1)
+let member = MemberBuilder::new("127.0.0.1:8760", "workers", 0)
     .router(router)
     .join(Duration::from_secs(15))?;
-member.ready(&serde_json::json!({"language": "rust"}))?;
+member.publish(Some(&serde_json::json!({"language": "rust"})), false, Some(true))?;
 member.flush(Duration::from_secs(5))?;
 ```
 
 The member advertises the same method metadata as `join(serves=...)`; Python
 and Rust handles call it through the same framed MessagePack protocol.
 
-For large payloads on the **same Linux host**, opt in explicitly:
-
-```python
-with tinyray.blob(weights) as ref:
-    worker.load(ref)
-```
-
-The receiver gets a read-only mapped `BlobRef`; use `.view()` for zero-copy
-access and `bytes(ref)` only when a copy is intentional. This never falls back
-across hosts.
+Ordinary `bytes` travel in the MessagePack frame. For large objects such as
+model weights, put the data in storage accessible to the receiver and pass the
+object key or URI in the call.
 
 ```bash
 tinyray --listen 127.0.0.1:8760 --ttl-ms 20000
@@ -68,12 +62,13 @@ start it again** -- it refills itself within one heartbeat interval.
     deliberate: its state is soft, so losing it is a gap in discovery, not
     lost data.
 
-## Three concepts
+## Four concepts
 
 | Concept | In one line |
 |---|---|
 | **member** | A process. After `join()` it is on the roster; when its heartbeats stop it is out. |
 | **pool** | A group of like processes. Found by name. |
+| **slot** | A numbered seat within a pool. A replacement takes the same seat for a new tenure. |
 | **incarnation** | One process lifetime. When a seat changes hands, the tenure number changes. |
 
 One process joins one pool. If you need several roles, start several
@@ -84,15 +79,21 @@ processes; do not register logical components as members.
 ```python
 import tinyray
 
-me = tinyray.join("collector", "stateful", slot=0)
-me.ready(model_version=17)
+me = tinyray.join("collector", slot=0)
+me.publish({"model_version": 17}, ready=True)
 ```
 
 `join()` **blocks until the first beat lands**, so returning means the registry
 really has you. If it cannot be reached you get `Unreachable`; it does not
 pretend to have succeeded.
 
-`ready()` hangs out the sign: what you pass goes into your state, where others
+Give concurrent workers in one pool distinct slots; 2 and 9 are fine.
+Pass `slot=` explicitly or set a launcher variable such as `TINYRAY_SLOT` or
+`RANK`. Without either, registration fails. Under torchrun, `RANK` is already
+set, so a trainer can simply call `tinyray.join("trainer")`. TinyRay does not
+read `WORLD_SIZE`; the application can use it when waiting for peers.
+
+`publish(..., ready=True)` hangs out the sign: what you pass goes into your state, where others
 can see it.
 
 ## Letting others call you
@@ -110,9 +111,9 @@ class Collector:
 
 
 with tinyray.join(
-    "collector", "stateful", slot=0, serves=Collector(), max_concurrency=64
+    "collector", slot=0, serves=Collector(), max_concurrency=64
 ) as me:
-    me.ready(model_version=17)
+    me.publish({"model_version": 17}, ready=True)
     ...
 ```
 
@@ -134,8 +135,8 @@ calls, or `examples/15_native_rpc.py` when inspecting frames by hand.
 ```python
 import tinyray
 
-me = tinyray.join("driver", "churn")
-me.ready()
+me = tinyray.join("driver", slot=0)
+me.publish(ready=True)
 
 pool = tinyray.pool("collector")
 engine = pool.wait(count=1, timeout=20)[0]
@@ -209,12 +210,12 @@ The first two are subclasses of `Unreachable`, so existing
 ```python
 snap = pool.snapshot(include_unready=True)
 
-for snap in pool.changes(since=snap.revision):
+for snap in pool.watch(since=snap.revision):
     print(snap.revision, len(snap), len(snap.ready()))
 ```
 
-`changes()` blocks on an event. While the pool is still it does not return and
-**burns no CPU**. The async form is `AsyncPool.achanges()`.
+`watch()` blocks on an event. While the pool is still it does not return and
+**burns no CPU**. The async form is `AsyncPool.awatch()`.
 
 The loop ending quietly means the timeout ran out or somebody called
 `close()` -- both fine. But if **this process is superseded** it raises
@@ -224,7 +225,7 @@ again.
 
 ```python
 try:
-    for snap in pool.changes():
+    for snap in pool.watch():
         ...
 except tinyray.Fenced:
     ...  # the seat is gone
@@ -245,10 +246,11 @@ hands".
 
 ## Being superseded
 
-Seats are last-writer-wins: a restarting process has to be able to reclaim its
-seat even while the old lease is still running. The superseded side needs to
-find out on its own, because it may still be holding a GPU, an inference
-server and a port:
+A restart that joins before the old lease expires gets `SeatTaken`. A newer
+tenure can take the seat after the holder says goodbye or stops renewing for
+a full TTL. The old process might still be running: a network partition looks
+just like a crash to the registry. When it reconnects, it can learn that it
+must release its GPU or stop its inference server:
 
 ```python
 if me.wait_fenced(timeout=60):
@@ -259,49 +261,56 @@ The async form is `await me.await_fenced()`.
 
 !!! warning "It does not protect against a split brain"
     Learning that you were replaced needs **contact with the registry**.
-    During a partition this waits forever -- out of contact there is no way to
-    know. That is the same trade as "losing the registry does not stop a
-    training run".
+    During a partition the old holder cannot know whether it has been
+    replaced. A wait with a timeout can return `False` even then.
 
 ## Publishing state, and confirming it
 
 ```python
-me.set_ready({"weights": "v9"})  # replaces the whole map, does not merge
+me.publish({"weights": "v9"}, replace=True, ready=True)  # replaces the whole map, does not merge
 me.flush(timeout=10)  # wait until the registry really has it
 ```
 
-`ready(**kw)` **merges**, so a key you have published cannot be taken back.
-Use `set_ready()` to replace the whole map. `flush()` saves you from
+`publish()` merges top-level keys by default. Pass `replace=True` to replace
+the whole map. `flush()` saves you from
 publishing and then looking yourself up to find out.
 
 ## Roll call together
 
-When every rank must be handed the **same list** -- building a communication
-group, say -- use `epoch()`:
+When every rank needs the **same list** to build a communication group, first
+wait for enough ready trainers, then have the ranks compare identities:
 
 ```python
-me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
-me.ready()
+import os
 
-ep = tinyray.pool("trainer").epoch()  # wait for everyone, then freeze
+RANK = int(os.environ["RANK"])
+WORLD_SIZE = int(os.environ["WORLD_SIZE"])
+me = tinyray.join("trainer", slot=RANK)
+me.publish(ready=True)
+
+trainers = tinyray.pool("trainer")
+members = trainers.all(wait=True, min=WORLD_SIZE)
+identities = [h.identity for h in members]
 # Pseudocode: the launcher's independent rendezvous gathers one value per
 # distinct rank for this attempt; every rank gets the same result or times out.
-votes = rendezvous.all_gather(round_id, RANK, ep.roster, timeout=30)
-if len(votes) != WORLD_SIZE or len(set(votes)) != 1:
+votes = rendezvous.all_gather(round_id, RANK, identities, timeout=30)
+if len(votes) != WORLD_SIZE or any(vote != identities for vote in votes):
     raise RuntimeError("ranks did not agree on the training roster")
-build_process_group(ep.members)
+pg = build_process_group(members)
 ```
 
-A frozen round carries a fingerprint, and matching fingerprints across ranks
-mean matching lists -- because a round is only handed out when the fingerprint
-is the one computed from that very list. `epoch()` freezes the local view; it
-does not run this rendezvous. A takeover between two freezes can change the list.
+`all(wait=True, min=WORLD_SIZE)` checks a local count, not freshness or agreement. Its ordinary
+list does not track later changes. A watchdog can compare the ready identities
+it sees now with the ones the group used. Handle equality includes incarnation,
+so a replacement in the same seat is a change, but a progress update is not.
 
 ```python
-def watchdog():  # checking inside the training loop is useless: a stuck rank
-    while ep.valid:  # never reaches that line. A background thread works,
-        time.sleep(0.5)  # because NCCL releases the GIL while it blocks.
-    pg._abort()
+def watchdog():  # run separately: a rank blocked in NCCL cannot check
+    try:
+        while trainers.all() == members:
+            time.sleep(0.5)
+    finally:
+        pg._abort()
 ```
 
 ## Before you go
@@ -318,5 +327,5 @@ work; they differ only in how fast.
 
 - [API reference](api.md) -- the whole surface
 - The design notes are Chinese only: [为什么](../01-why.md) (the problem and
-  why existing tools do not fit) and [是什么](../02-design.md) (policies,
+  why existing tools do not fit) and [是什么](../02-design.md) (seats,
   boundaries, scale and guarantees)

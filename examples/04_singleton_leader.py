@@ -1,10 +1,9 @@
 """Leader election.
 
-Seats are last-writer-wins by default, because a rank that restarts has to
-reclaim its seat while the dead one's lease is still running. An election wants
-the opposite, so it asks for the seat `exclusive=True`: first to take seat 0
-wins, and the standby only gets in once that lease lapses. The old leader
-cannot come back, because the seat remembers how far it has moved on.
+The first candidate to take seat 0 wins. While it renews, the standby gets
+SeatTaken. Here the leader crashes without saying goodbye, so the standby
+must wait for TTL expiry. A new registry lease does not prove that a
+partitioned leader has stopped doing work outside tinyray.
 
     python examples/04_singleton_leader.py
 """
@@ -31,17 +30,14 @@ def run_candidate(argv: list[str]) -> None:
     started = time.monotonic()
     while True:
         try:
-            # exclusive=: take seat 0 only if it is free. Without it seats are
-            # last-writer-wins, which is what a restarting rank needs and the
-            # opposite of what an election needs.
-            me = tinyray.join("controller", "stateful", slot=0, serves=Controller(), exclusive=True)
+            me = tinyray.join("controller", slot=0, serves=Controller())
         except tinyray.SeatTaken:
             time.sleep(0.1)
             if time.monotonic() - started > 20:
                 raise
             continue
-        me.ready(leader=name)
-        # accepted goes false the moment a later tenure takes the seat.
+        me.publish({"leader": name}, ready=True)
+        # A disconnected holder learns it was replaced only after reconnecting.
         if me.accepted:
             print(f"[{name}] elected after {time.monotonic() - started:.1f}s", flush=True)
         # A leader that is never challenged holds the seat forever, so the
@@ -52,14 +48,16 @@ def run_candidate(argv: list[str]) -> None:
                 print(f"[{name}] dying while leader", flush=True)
                 os._exit(0)  # no farewell: only the lease can notice
             time.sleep(0.05)
+        if die_after:
+            raise RuntimeError(f"{name} lost its seat before its planned crash")
         print(f"[{name}] {'lost the seat' if not me.accepted else 'stepping down'}", flush=True)
         me.leave()
         return
 
 
 def run_watcher(_: list[str]) -> None:
-    with tinyray.join("watcher", "churn") as me:
-        me.ready()
+    with tinyray.join("watcher", slot=0) as me:
+        me.publish(ready=True)
         pool = tinyray.pool("controller")
         seen: list[str] = []
         deadline = time.monotonic() + 9

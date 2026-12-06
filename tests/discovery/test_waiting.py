@@ -23,12 +23,14 @@ import time
 import pytest
 import tinyray
 
+from tests.support.registry_wire import handoff
+
 PEER = textwrap.dedent(
     """
     import os, sys, tinyray
     os.environ["TINYRAY_REGISTRY"] = "{endpoint}"
-    m = tinyray.join("{pool}", "churn")
-    m.ready(who="{who}")
+    m = tinyray.join("{pool}", slot=1)
+    m.publish(dict(who="{who}"), ready=True)
     print(m.identity, flush=True)
     sys.stdin.readline()
     m.leave()
@@ -58,8 +60,8 @@ def _stop(p: subprocess.Popen) -> None:
 
 def test_until_returns_at_once_when_it_is_already_true(registry):
     """已经成立就不该等。等一拍才发现"本来就成立"，是每个手写循环的第一个坑。"""
-    with tinyray.join("p", "churn") as me:
-        me.ready(role="a")
+    with tinyray.join("p", slot=0) as me:
+        me.publish({"role": "a"}, ready=True)
         me.flush()
         pool = tinyray.pool("p")
         t0 = time.monotonic()
@@ -76,8 +78,8 @@ def test_until_does_not_miss_a_change_that_lands_while_it_looks(registry):
     交接的是快照当时的 revision，不是订阅那一刻的。差别只在几微秒，但丢掉的
     是"条件刚好在这一瞬成立"的那一次 —— 于是等待白等满整个超时。
     """
-    with tinyray.join("p", "churn") as me:
-        me.ready(role="a")
+    with tinyray.join("p", slot=0) as me:
+        me.publish({"role": "a"}, ready=True)
         pool = tinyray.pool("p")
         peer = _spawn(registry, "p", "b")
         try:
@@ -91,8 +93,8 @@ def test_until_does_not_miss_a_change_that_lands_while_it_looks(registry):
 
 
 def test_until_says_what_it_was_waiting_for(registry):
-    with tinyray.join("p", "churn") as me:
-        me.ready()
+    with tinyray.join("p", slot=0) as me:
+        me.publish(ready=True)
         pool = tinyray.pool("p")
         with pytest.raises(TimeoutError) as caught:
             pool.until(lambda s: len(s) >= 9, timeout=0.4, describe="nine members")
@@ -102,77 +104,41 @@ def test_until_says_what_it_was_waiting_for(registry):
 
 def test_until_lets_fenced_through(registry):
     """丢座位不是"条件还没满足"，不能被当成超时吞掉。"""
-    me = tinyray.join("seats", "collective", slot=0, size=2)
-    me.ready()
+    me = tinyray.join("seats", slot=0)
+    me.publish(ready=True)
     pool = tinyray.pool("seats")
     pool.snapshot()
-    thief = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            textwrap.dedent(
-                f"""
-                import os, sys, tinyray
-                os.environ["TINYRAY_REGISTRY"] = "{registry.endpoint}"
-                m = tinyray.join("seats", "collective", slot=0, size=2)
-                m.ready()
-                print("READY", flush=True)
-                sys.stdin.readline()
-                """
-            ),
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
     try:
-        assert thief.stdout.readline().strip() == "READY"
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and me.accepted:
-            time.sleep(0.05)
+        handoff(registry.endpoint, me)
+        assert me.wait_fenced(timeout=5)
         assert not me.accepted
         with pytest.raises(tinyray.Fenced):
             pool.until(lambda s: len(s) >= 99, timeout=10)
     finally:
-        thief.stdin.write("\n")
-        thief.stdin.close()
-        thief.wait(timeout=10)
-        try:
-            me.leave()
-        except Exception:
-            pass
+        me.leave()
 
 
-def test_wait_departure_answers_when_nobody_takes_over(registry):
-    """旧 owner 只是走了、没人接任 —— `wait_replacement` 回答不了这个问题。
-
-    实测：它会等满整个超时然后返回 None，因为它等的是接任者。而要接手工作的
-    那一方通常只需要知道前任已经不在了。
-    """
-    with tinyray.join("bq", "churn") as me:
-        me.ready(role="waiter")
+def test_until_observes_departure_when_nobody_takes_over(registry):
+    """The owner can depart without anyone taking the seat."""
+    with tinyray.join("bq", slot=0) as me:
+        me.publish({"role": "waiter"}, ready=True)
         pool = tinyray.pool("bq")
         owner = _spawn(registry, "bq", "old")
         who = owner.stdout.readline().strip()
         pool.wait(count=2, timeout=15)
 
-        # 先证明这个问题用 wait_replacement 问不出来。
-        t0 = time.monotonic()
-        assert pool.wait_replacement(identity=who, timeout=1.0) is None
-        assert time.monotonic() - t0 >= 0.9, "它应该是等满了超时"
-
         _stop(owner)
         t0 = time.monotonic()
-        assert pool.wait_departure(who, timeout=15) is True
+        pool.until(lambda s: s.get(who) is None, timeout=15)
         took = time.monotonic() - t0
         # 对方主动 leave()，注册中心立刻知道，不必等租约到期。
         assert took < registry.ttl_ms / 1000, f"等了 {took:.1f}s，像是在等租约过期"
 
 
-def test_wait_departure_is_about_the_tenure_not_the_seat(registry):
+def test_until_can_distinguish_tenures_on_the_same_seat(registry):
     """座位换人了，原来那一任同样算"走了"。"""
-    with tinyray.join("seats", "collective", slot=1, size=2) as me:
-        me.ready()
+    with tinyray.join("seats", slot=1) as me:
+        me.publish(ready=True)
         pool = tinyray.pool("seats")
         first = subprocess.Popen(
             [
@@ -182,8 +148,8 @@ def test_wait_departure_is_about_the_tenure_not_the_seat(registry):
                     f"""
                     import os, sys, tinyray
                     os.environ["TINYRAY_REGISTRY"] = "{registry.endpoint}"
-                    m = tinyray.join("seats", "collective", slot=0, size=2)
-                    m.ready()
+                    m = tinyray.join("seats", slot=0)
+                    m.publish(ready=True)
                     print(m.identity, flush=True)
                     sys.stdin.readline()
                     """
@@ -206,8 +172,8 @@ def test_wait_departure_is_about_the_tenure_not_the_seat(registry):
                     f"""
                     import os, sys, tinyray
                     os.environ["TINYRAY_REGISTRY"] = "{registry.endpoint}"
-                    m = tinyray.join("seats", "collective", slot=0, size=2)
-                    m.ready()
+                    m = tinyray.join("seats", slot=0)
+                    m.publish(ready=True)
                     print(m.identity, flush=True)
                     sys.stdin.readline()
                     """
@@ -220,28 +186,20 @@ def test_wait_departure_is_about_the_tenure_not_the_seat(registry):
         try:
             other = second.stdout.readline().strip()
             assert other != who
-            assert pool.wait_departure(who, timeout=15) is True
+            snap = pool.until(lambda s: s.get(other) is not None, timeout=15)
+            assert snap.get(who) is None
         finally:
             second.stdin.write("\n")
             second.stdin.close()
             second.wait(timeout=10)
 
 
-def test_wait_departure_says_no_rather_than_hanging(registry):
-    with tinyray.join("bq", "churn") as me:
-        me.ready()
-        pool = tinyray.pool("bq")
-        t0 = time.monotonic()
-        assert pool.wait_departure(me.identity, timeout=0.4) is False
-        assert time.monotonic() - t0 < 5
-
-
 def test_await_ready_leaves_the_event_loop_turning(registry):
     """这条才是重点：`AsyncPool` 继承的阻塞 `wait()` 会停掉整个 loop。"""
 
     async def body() -> tuple[int, int]:
-        me = tinyray.join("p", "churn")
-        me.ready()
+        me = tinyray.join("p", slot=0)
+        me.publish(ready=True)
         ap = tinyray.apool("p")
         ticks = 0
 
@@ -280,8 +238,8 @@ def test_await_ready_leaves_the_event_loop_turning(registry):
 
 def test_await_ready_returns_the_matching_handles(registry):
     async def body() -> list:
-        me = tinyray.join("p", "churn")
-        me.ready(role="trainer", shard=3)
+        me = tinyray.join("p", slot=0)
+        me.publish({"role": "trainer", "shard": 3}, ready=True)
         got = await tinyray.apool("p").await_ready(count=1, timeout=15, role="trainer")
         me.leave()
         return got
@@ -291,30 +249,18 @@ def test_await_ready_returns_the_matching_handles(registry):
     assert got[0].state["role"] == "trainer"
 
 
-def test_await_departure_matches_the_sync_one(registry):
-    async def body() -> bool:
-        me = tinyray.join("bq", "churn")
-        me.ready()
-        ap = tinyray.apool("bq")
-        out = await ap.await_departure(me.identity, timeout=0.4)
-        me.leave()
-        return out
-
-    assert asyncio.run(body()) is False
-
-
 def test_await_ready_holds_no_executor_thread(long_lease):
     """`asyncio.to_thread` 包一层并不会卡住 loop —— 那正是它的用途 —— 所以上一条
     测试抓不到它。它的代价在别处：取消一个 `to_thread` 并不会停掉底下那个线程，
     于是等待期间一直占着默认 executor 的一个 worker。
 
-    这是 0.8.0 给 `achanges()` 修过、0.9.1 给 `await_fenced()` 修过的同一件事。
+    这是 0.8.0 给 `awatch()` 修过、0.9.1 给 `await_fenced()` 修过的同一件事。
     第三次了，所以这次连测试一起补上。
     """
 
     async def body() -> float:
-        me = tinyray.join("p", "churn")
-        me.ready()
+        me = tinyray.join("p", slot=0)
+        me.publish(ready=True)
         ap = tinyray.apool("p")
         # 每一个都不会满足，于是全都停在等待里。
         waiters = [asyncio.create_task(ap.await_ready(count=99, timeout=5)) for _ in range(40)]
@@ -343,8 +289,8 @@ def test_until_hands_the_revision_over_without_leaving_a_gap(registry):
     把 `since=snap.revision` 换成 `since=None`，同一个场景 7501ms 抛 TimeoutError
     —— 条件其实已经成立了 6 秒。
     """
-    with tinyray.join("p", "churn") as me:
-        me.ready(step=0)
+    with tinyray.join("p", slot=0) as me:
+        me.publish({"step": 0}, ready=True)
         me.flush()
         pool = tinyray.pool("p")
         pool.until(lambda s: bool(s.ready()) and s.ready()[0].state.get("step") == 0, timeout=5)
@@ -353,7 +299,7 @@ def test_until_hands_the_revision_over_without_leaving_a_gap(registry):
 
         def mover():
             predicate_running.wait(5)
-            me.update(step=1)
+            me.publish({"step": 1})
             me.flush()
 
         t = threading.Thread(target=mover, daemon=True)
@@ -386,9 +332,9 @@ def test_auntil_hands_the_revision_over_as_well(registry):
     """
 
     async def body() -> float:
-        me = tinyray.join("ap", "churn")
+        me = tinyray.join("ap", slot=0)
         try:
-            me.ready(step=0)
+            me.publish({"step": 0}, ready=True)
             me.flush()
             apool = tinyray.apool("ap")
             await apool.auntil(
@@ -401,7 +347,7 @@ def test_auntil_hands_the_revision_over_as_well(registry):
                 if first[0]:
                     first[0] = False
                     # 缺口在这里：predicate 是同步的，跑多久由调用方说了算
-                    me.update(step=1)
+                    me.publish({"step": 1})
                     me.flush()
                 return any(h.state.get("step") == 1 for h in snap)
 
@@ -418,7 +364,7 @@ def test_auntil_hands_the_revision_over_as_well(registry):
 
 @pytest.mark.parametrize("flavour", ["sync", "async"])
 def test_the_budget_is_a_deadline_not_an_allowance_on_top(registry, flavour):
-    """`until()` 算了 `deadline` 却把原始的 `timeout` 转手交给 `changes()`，
+    """`until()` 算了 `deadline` 却把原始的 `timeout` 转手交给 `watch()`，
     于是那个变量只是错误消息里的一个装饰 —— 真正生效的是 watch 自己重算的
     一份全新预算。settle 池子和跑 predicate 都发生在 `timeout` 里面，却不计入。
 
@@ -429,8 +375,8 @@ def test_the_budget_is_a_deadline_not_an_allowance_on_top(registry, flavour):
     修后那 1000ms 全是调用方自己的代码，库一分钟也没有另加。
     首次遇到的池子同样：342ms -> 301ms（那 42ms 是 settle 的一个往返）。
     """
-    with tinyray.join("b", "churn") as me:
-        me.ready()
+    with tinyray.join("b", slot=0) as me:
+        me.publish(ready=True)
         me.flush()
 
         def slow(_snap) -> bool:
@@ -460,17 +406,17 @@ def test_the_budget_is_a_deadline_not_an_allowance_on_top(registry, flavour):
 @pytest.mark.parametrize("flavour", ["sync", "async"])
 @pytest.mark.parametrize("fields", [None, ["step"]])
 def test_watch_deadline_wins_over_available_changes(registry, flavour, fields):
-    with tinyray.join("deadline") as me:
-        me.ready(step=0).flush()
+    with tinyray.join("deadline", slot=0) as me:
+        me.publish({"step": 0}, ready=True).flush()
         pool = tinyray.apool(me.pool)
         watch = (
-            pool.changes(timeout=0.02, fields=fields)
+            pool.watch(timeout=0.02, fields=fields)
             if flavour == "sync"
-            else pool.achanges(timeout=0.02, fields=fields)
+            else pool.awatch(timeout=0.02, fields=fields)
         )
         try:
             time.sleep(0.04)
-            me.update(step=1).flush()
+            me.publish({"step": 1}).flush()
             if flavour == "sync":
                 with pytest.raises(StopIteration):
                     next(watch)
@@ -483,15 +429,15 @@ def test_watch_deadline_wins_over_available_changes(registry, flavour, fields):
 
 @pytest.mark.parametrize("flavour", ["sync", "async"])
 def test_until_does_not_reenter_a_predicate_after_expiry(registry, flavour):
-    with tinyray.join("busy-deadline") as me:
-        me.ready(step=0).flush()
+    with tinyray.join("busy-deadline", slot=0) as me:
+        me.publish({"step": 0}, ready=True).flush()
         calls = 0
 
         def predicate(_snapshot):
             nonlocal calls
             calls += 1
             assert calls == 1, "A ready change bypassed the exhausted deadline"
-            me.update(step=1).flush()
+            me.publish({"step": 1}).flush()
             time.sleep(0.04)
             return False
 

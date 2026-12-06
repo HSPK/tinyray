@@ -45,8 +45,8 @@ def run_shard(argv: list[str]) -> None:
             return len(self.store)
 
     svc = Shard()
-    with tinyray.join("kv", "stateful", slot=index, serves=svc) as me:
-        me.ready(shard=index)
+    with tinyray.join("kv", slot=index, serves=svc) as me:
+        me.publish({"shard": index}, ready=True)
         clients = tinyray.pool("client")
         met = False
         while True:
@@ -63,8 +63,8 @@ def run_shard(argv: list[str]) -> None:
 
 
 def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         kv = tinyray.pool("kv")
         kv.wait(count=SHARDS, timeout=20)
 
@@ -85,7 +85,7 @@ def run_client(_: list[str]) -> None:
             print(f"[client] empty seat refused: {exc}", flush=True)
         else:
             raise AssertionError("a missing shard was silently substituted")
-        me.ready(done=True)
+        me.publish({"done": True}, ready=True)
         time.sleep(0.5)
 
 

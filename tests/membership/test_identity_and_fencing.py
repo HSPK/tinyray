@@ -19,6 +19,7 @@ import tinyray
 from tinyray import _rpc
 
 from tests.support.ordering_proxy import OrderingProxy
+from tests.support.registry_wire import handoff
 from tests.support.rpc_wire import exchange, request
 
 ECHO_CALLER = textwrap.dedent(
@@ -43,18 +44,8 @@ ECHO_CALLER = textwrap.dedent(
         def plain(self, n: int) -> int:
             return n
 
-    with tinyray.join("svc", "stateful", slot=0, serves=S()) as me:
-        me.ready()
-        print("READY", flush=True)
-        sys.stdin.readline()
-    """
-)
-
-SEAT_THIEF = textwrap.dedent(
-    """
-    import sys, tinyray
-    with tinyray.join("held", "stateful", slot=0) as m:
-        m.ready()
+    with tinyray.join("svc", slot=0, serves=S()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -79,8 +70,8 @@ def peer(registry):
         text=True,
     )
     assert p.stdout.readline().strip() == "READY"
-    me = tinyray.join("caller", "stateful", slot=3)
-    me.ready()
+    me = tinyray.join("caller", slot=3)
+    me.publish(ready=True)
     tinyray.pool("svc").wait(count=1, timeout=15)
     try:
         yield me
@@ -158,13 +149,11 @@ def test_a_registry_maximum_length_pool_can_make_native_rpc_calls(registry):
     name = "p" * 512
     with tinyray.join(
         name,
-        "stateful",
         slot=0,
-        size=1,
         serves=Service(),
         registry_url=registry.endpoint,
     ) as me:
-        me.ready().flush()
+        me.publish(ready=True).flush()
         handle = tinyray.pool(name).slot(0)
         request_ids = [handle.request() for _ in range(3)]
         assert len(set(request_ids)) == len(request_ids)
@@ -179,20 +168,17 @@ def test_the_context_does_not_disturb_the_real_arguments(peer):
     assert h.plain(5) == 5
 
 
-def test_set_ready_replaces_the_state_instead_of_layering_on_it(registry):
-    """ready() 是合并语义，所以过去发出去的 key 拿不回来。
-
-    权重切换要的是「整张图换掉」，不是在上一版之上再糊一层。
-    """
-    me = tinyray.join("pub", "churn")
+def test_publish_can_replace_the_state_instead_of_layering_on_it(registry):
+    """权重切换要的是「整张图换掉」，不是在上一版之上再糊一层。"""
+    me = tinyray.join("pub", slot=0)
     try:
-        me.ready(version=1, stale=True)
+        me.publish({"version": 1, "stale": True}, ready=True)
         assert me.state == {"version": 1, "stale": True}
 
-        me.ready(version=2)
+        me.publish({"version": 2}, ready=True)
         assert me.state["stale"] is True, "合并语义就是这样，这里先钉住它"
 
-        me.set_ready({"version": 3})
+        me.publish({"version": 3}, replace=True, ready=True)
         assert me.state == {"version": 3}, "整体替换之后不该还留着 stale"
     finally:
         me.leave()
@@ -200,10 +186,10 @@ def test_set_ready_replaces_the_state_instead_of_layering_on_it(registry):
 
 def test_flush_waits_until_the_registry_has_it(registry):
     """发布之后再反查自己，是因为没有别的办法说「它看见了吗」。"""
-    me = tinyray.join("pub", "churn")
+    me = tinyray.join("pub", slot=0)
     watcher = tinyray.pool("pub")
     try:
-        me.set_ready({"weights": "v9"})
+        me.publish({"weights": "v9"}, replace=True, ready=True)
         me.flush(timeout=20)
         # flush 返回即代表注册中心已经收下，所以这里不需要再等。
         mine = watcher.snapshot().get(me.identity)
@@ -220,10 +206,11 @@ def test_flush_is_released_by_the_exact_publication_ack(registry):
     try:
         with tinyray.join(
             "publication-bell",
+            slot=0,
             registry_url=proxy.endpoint,
             coalesce_ms=0,
         ) as me:
-            me.ready(step=0).flush()
+            me.publish({"step": 0}, ready=True).flush()
             deadline = time.monotonic() + 5
             while True:
                 with proxy.lock:
@@ -238,7 +225,7 @@ def test_flush_is_released_by_the_exact_publication_ack(registry):
                 me._c.debug_wait_beat_revision(revision, 5000)
 
             proxy.arm_reply.set()
-            me.update(step=1)
+            me.publish({"step": 1})
             errors: list[BaseException] = []
 
             def flush():
@@ -267,8 +254,8 @@ def test_a_member_learns_it_was_replaced_without_being_asked(registry):
 
     旧 Worker 手里还有 GPU、推理服务和自己的 socket，它得被告知才能停掉那些。
     """
-    me = tinyray.join("held", "stateful", slot=0)
-    me.ready()
+    me = tinyray.join("held", slot=0)
+    me.publish(ready=True)
     fenced = threading.Event()
 
     def watch() -> None:
@@ -278,29 +265,19 @@ def test_a_member_learns_it_was_replaced_without_being_asked(registry):
     t = threading.Thread(target=watch, daemon=True)
     t.start()
 
-    thief = subprocess.Popen(
-        [sys.executable, "-c", SEAT_THIEF],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
     try:
-        assert thief.stdout.readline().strip() == "READY"
+        handoff(registry.endpoint, me)
         assert fenced.wait(timeout=30), "座位被抢了，旧成员却没被告知"
         assert not me.accepted
     finally:
-        _stop(thief)
         t.join(timeout=5)
-        try:
-            me.leave()
-        except Exception:
-            pass
+        me.leave()
 
 
 def test_wait_fenced_says_no_rather_than_hanging(registry):
     """没被顶替就该有界地返回 False，不是永远等下去。"""
-    me = tinyray.join("held", "stateful", slot=0)
-    me.ready()
+    me = tinyray.join("held", slot=0)
+    me.publish(ready=True)
     try:
         t0 = time.monotonic()
         assert me.wait_fenced(timeout=1.0) is False
@@ -314,8 +291,8 @@ def test_a_snapshot_answers_about_one_exact_tenure(registry):
 
     对着活池子问两次，可能问到的是两个时刻。
     """
-    me = tinyray.join("held", "stateful", slot=0)
-    me.ready()
+    me = tinyray.join("held", slot=0)
+    me.publish(ready=True)
     try:
         snap = tinyray.pool("held").snapshot()
         assert snap.get(me.identity) is not None
@@ -401,16 +378,16 @@ def test_an_empty_request_id_is_refused(peer):
 def test_a_pool_name_that_cannot_be_protocol_identity_is_refused(registry, name):
     """Pool names remain printable ASCII parts of caller and target identities."""
     with pytest.raises(ValueError, match="printable ASCII"):
-        tinyray.join(name, "churn")
-    with tinyray.join("ok", "churn") as me:
-        me.ready()
+        tinyray.join(name, slot=0)
+    with tinyray.join("ok", slot=0) as me:
+        me.publish(ready=True)
         with pytest.raises(ValueError, match="printable ASCII"):
             tinyray.pool(name)
 
 
 def test_an_empty_pool_name_is_refused(registry):
     with pytest.raises(ValueError, match="needs a name"):
-        tinyray.join("", "churn")
+        tinyray.join("", slot=0)
 
 
 def test_a_request_id_that_cannot_be_an_envelope_field_is_refused_where_it_is_set(peer):
@@ -433,16 +410,8 @@ def test_a_non_ascii_request_id_is_refused_too(peer):
             pass
 
 
-@pytest.mark.parametrize(
-    "kw,seated",
-    [
-        ({"policy": "stateful", "slot": 0, "size": 1}, True),
-        ({"policy": "stateful", "slot": 3, "size": 4}, True),
-        ({"policy": "churn"}, False),
-    ],
-    ids=["seat-0", "seat-3", "no-seat"],
-)
-def test_one_spelling_of_the_fencing_token(registry, kw, seated):
+@pytest.mark.parametrize("slot", [0, 8], ids=["seat-0", "sparse-seat"])
+def test_one_spelling_of_the_fencing_token(registry, slot):
     """围栏令牌从前在四个地方各拼了一遍：对端手里的 handle、成员对自己的说法、
     每次调用带出去的头、以及交给方法服务端做比对的那一份。四者必须逐字相同，
     否则一个已被顶替的成员会通过本该拦下它的检查。
@@ -453,9 +422,6 @@ def test_one_spelling_of_the_fencing_token(registry, kw, seated):
     合成一份之后，这条测试守的不再是"四份写法一致"（那已经由构造保证），而是
     每个调用点确实用的是那一份、而且交出去的是这一任而不是别的一任。
 
-    顺带纠一个我一开始写错的说法：seat 0 并不是这里的坑。有座位时 `ident` 本身
-    就等于 `slot`（`ident = slot if slot is not None else random`），所以连
-    `slot or ident` 都恰好是对的 —— 实测那个变异体三例全过。
     """
 
     class S:
@@ -463,9 +429,9 @@ def test_one_spelling_of_the_fencing_token(registry, kw, seated):
             return [ctx.identity, ctx.pool, ctx.slot, ctx.incarnation, ctx.request_id]
 
     name = "jobs/blue"
-    me = tinyray.join(name, serves=S(), **kw)
+    me = tinyray.join(name, slot=slot, serves=S())
     try:
-        me.ready()
+        me.publish(ready=True)
         me.flush()
         pool = tinyray.pool(name)
         pool.until(lambda s: bool(s.ready()), timeout=10)
@@ -483,10 +449,8 @@ def test_one_spelling_of_the_fencing_token(registry, kw, seated):
             ]
 
         seat = me.identity.removeprefix(name + "/").partition("#")[0]
-        if seated:
-            assert seat == str(kw["slot"]), f"座位号丢了: {me.identity}"
-        else:
-            assert seat == str(handle.id), f"无座位的该用自己的 id: {me.identity}"
+        assert seat == str(slot)
+        assert handle.id == handle.slot == slot
     finally:
         me.leave()
 

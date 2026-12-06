@@ -27,7 +27,7 @@ async fn member_builder_shares_one_rpc_worker_pool() {
     let registry = Arc::new(Registry::new(Duration::from_secs(10)));
     let registry_task = tokio::spawn(tinyray_registry::server::serve(listener, registry));
 
-    let member = MemberBuilder::new(endpoint, "runtime-test")
+    let member = MemberBuilder::new(endpoint, "runtime-test", 0)
         .router(Router::new())
         .rpc_worker_threads(3)
         .join_async(Duration::from_secs(5))

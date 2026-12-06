@@ -8,7 +8,6 @@ import socket
 import struct
 import threading
 import time
-import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -383,7 +382,7 @@ def test_handler_cancellation_is_a_remote_failure_with_or_without_a_serving_loop
         server = MethodServer(*args) if on_loop else await asyncio.to_thread(MethodServer, *args)
         handle = tinyray.AsyncHandle(
             "cancel",
-            {"id": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
+            {"id": 0, "slot": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
             server.methods,
         )
         try:
@@ -415,7 +414,7 @@ def test_async_methods_stay_on_the_joining_loop():
         server = MethodServer(OnLoop(), "loop/0#1", host="127.0.0.1")
         handle = tinyray.Handle(
             "loop",
-            {"id": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
+            {"id": 0, "slot": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
             server.methods,
         )
         try:
@@ -545,7 +544,7 @@ def test_truncated_batch_frame_never_dispatches(served):
 def test_legacy_batch_endpoint_is_refused_without_single_call_replay(send_batch):
     handle = tinyray.Handle(
         "legacy",
-        {"id": 0, "incarnation": 1, "url": "http://legacy:80", "ready": True},
+        {"id": 0, "slot": 0, "incarnation": 1, "url": "http://legacy:80", "ready": True},
         ("record",),
     )
     with pytest.raises(NotDelivered, match="hard cutover"):
@@ -555,7 +554,7 @@ def test_legacy_batch_endpoint_is_refused_without_single_call_replay(send_batch)
 def test_transport_failure_applies_to_the_entire_batch(send_batch):
     handle = tinyray.Handle(
         "gone",
-        {"id": 0, "incarnation": 1, "url": "127.0.0.1:1", "ready": True},
+        {"id": 0, "slot": 0, "incarnation": 1, "url": "127.0.0.1:1", "ready": True},
         ("record",),
     )
     with pytest.raises(NotDelivered):
@@ -615,15 +614,8 @@ def test_reply_write_failure_still_releases_the_admission_slot(served):
     assert handle.record(2) == 2
 
 
-def test_batch_oversize_warnings_retain_application_attribution(served, send_batch, monkeypatch):
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_large_batch_round_trips_without_a_warning(served, send_batch):
     _, _, handle = served
-    monkeypatch.setattr(_rpc, "SOFT_BODY", 1024)
-    blob = "x" * 4096
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", tinyray.OversizeWarning)
-        assert send_batch(handle, [Call("echo", (blob,))]) == [blob]
-    nudges = [entry for entry in caught if issubclass(entry.category, tinyray.OversizeWarning)]
-    assert len(nudges) == 2
-    assert all(entry.filename == __file__ for entry in nudges)
-    assert "sending" in str(nudges[0].message)
-    assert "returned" in str(nudges[1].message)
+    blob = b"x" * (2 << 20)
+    assert send_batch(handle, [Call("echo", (blob,))]) == [blob]

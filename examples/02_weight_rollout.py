@@ -35,22 +35,22 @@ class Engine:
 def run_engine(argv: list[str]) -> None:
     index, stagger = int(argv[0]), float(argv[1])
     svc = Engine()
-    with tinyray.join("engine", "serving", serves=svc) as me:
+    with tinyray.join("engine", slot=index, serves=svc) as me:
         for v in range(VERSIONS):
             time.sleep(stagger)  # engines never finish loading at the same moment
             svc.version = None
-            me.unready()
+            me.publish(ready=False)
             time.sleep(0.25)
             svc.version = v
-            me.ready(model_version=v)
+            me.publish({"model_version": v}, ready=True)
             print(f"[engine {index}] serving v{v}", flush=True)
             time.sleep(0.9)
         time.sleep(0.6)
 
 
 def run_client(_: list[str]) -> None:
-    with tinyray.join("client", "churn") as me:
-        me.ready()
+    with tinyray.join("client", slot=0) as me:
+        me.publish(ready=True)
         engines = tinyray.pool("engine")
         engines.wait(count=ENGINES, timeout=20)
         seen: dict[int, int] = {}

@@ -1,6 +1,6 @@
 use super::*;
 
-static GLOBAL_REPLIES: ProcessLocal<Arc<FrameBudgets>> = ProcessLocal::new();
+static GLOBAL_REPLIES: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -9,12 +9,6 @@ pub struct ServerConfig {
     pub max_concurrency: Option<usize>,
     pub ownership: Option<Arc<AtomicBool>>,
     pub worker_threads: usize,
-    pub max_blob_refs_per_reply: usize,
-    pub max_blob_bytes_per_reply: usize,
-    pub max_unacked_blob_refs_per_connection: usize,
-    pub max_unacked_blob_bytes_per_connection: usize,
-    pub max_unacked_blob_refs: usize,
-    pub max_unacked_blob_bytes: usize,
 }
 
 impl ServerConfig {
@@ -25,12 +19,6 @@ impl ServerConfig {
             max_concurrency: None,
             ownership: None,
             worker_threads: 4,
-            max_blob_refs_per_reply: MAX_BLOB_REFS_PER_REPLY,
-            max_blob_bytes_per_reply: MAX_BLOB_BYTES_PER_REPLY,
-            max_unacked_blob_refs_per_connection: MAX_UNACKED_BLOB_REFS_PER_CONNECTION,
-            max_unacked_blob_bytes_per_connection: MAX_UNACKED_BLOB_BYTES_PER_CONNECTION,
-            max_unacked_blob_refs: MAX_UNACKED_BLOB_REFS_PER_SERVER,
-            max_unacked_blob_bytes: MAX_UNACKED_BLOB_BYTES_PER_SERVER,
         }
     }
 }
@@ -48,8 +36,6 @@ pub struct ServerStats {
     pub frames_in_flight: usize,
     pub small_frame_bytes: usize,
     pub bulk_frame_bytes: usize,
-    pub unacked_blob_refs: usize,
-    pub unacked_blob_bytes: usize,
 }
 
 pub struct Server {
@@ -71,16 +57,10 @@ struct ServerState {
     admission: Option<Arc<Semaphore>>,
     connection_admission: Arc<Semaphore>,
     global_connections: Arc<Semaphore>,
-    frames: Arc<FrameBudgets>,
-    global_frames: Arc<FrameBudgets>,
-    replies: Arc<FrameBudgets>,
-    global_replies: Arc<FrameBudgets>,
-    blob_budget: Arc<BlobReplyBudget>,
-    global_blob_budget: Arc<BlobReplyBudget>,
-    max_blob_refs_per_reply: usize,
-    max_blob_bytes_per_reply: usize,
-    max_connection_blob_refs: usize,
-    max_connection_blob_bytes: usize,
+    frames: Arc<Semaphore>,
+    global_frames: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
+    global_replies: Arc<Semaphore>,
     counters: Arc<ServerCounters>,
     closed: AtomicBool,
     shutdown: Notify,
@@ -95,6 +75,8 @@ struct ServerState {
 
 #[derive(Default)]
 struct ServerCounters {
+    small_frame_bytes: Arc<AtomicUsize>,
+    bulk_frame_bytes: Arc<AtomicUsize>,
     calls: AtomicU64,
     refused: AtomicU64,
     connections_refused: AtomicU64,
@@ -128,18 +110,6 @@ impl Server {
                 "max_concurrency must be positive".into(),
             ));
         }
-        if config.max_blob_refs_per_reply == 0
-            || config.max_blob_bytes_per_reply == 0
-            || config.max_unacked_blob_refs_per_connection < config.max_blob_refs_per_reply
-            || config.max_unacked_blob_bytes_per_connection < config.max_blob_bytes_per_reply
-            || config.max_unacked_blob_refs < config.max_unacked_blob_refs_per_connection
-            || config.max_unacked_blob_bytes < config.max_unacked_blob_bytes_per_connection
-        {
-            return Err(CallError::NotDelivered(
-                "BlobRef reply budgets must be positive and nested reply <= connection <= server"
-                    .into(),
-            ));
-        }
         let std_listener = bind_tcp_listener(&config.listen)
             .map_err(|error| CallError::NotDelivered(error.to_string()))?;
         let endpoint = std_listener
@@ -160,35 +130,12 @@ impl Server {
                 .map(|limit| Arc::new(Semaphore::new(limit))),
             connection_admission: Arc::new(Semaphore::new(SERVER_CONNECTION_LIMIT)),
             global_connections: server_global_connections(),
-            frames: Arc::new(FrameBudgets::new(
-                SERVER_FRAME_LIMIT,
-                SERVER_SMALL_FRAME_BUDGET_BYTES,
-                SERVER_BULK_FRAME_BUDGET_BYTES,
-            )),
+            frames: Arc::new(Semaphore::new(SERVER_FRAME_LIMIT)),
             global_frames: server_global_frames(),
-            replies: Arc::new(FrameBudgets::new(
-                SERVER_FRAME_LIMIT,
-                SERVER_SMALL_FRAME_BUDGET_BYTES,
-                SERVER_BULK_FRAME_BUDGET_BYTES,
-            )),
+            replies: Arc::new(Semaphore::new(SERVER_FRAME_LIMIT)),
             global_replies: GLOBAL_REPLIES
-                .get_or_init(|| {
-                    Arc::new(FrameBudgets::new(
-                        GLOBAL_FRAME_LIMIT,
-                        GLOBAL_SMALL_FRAME_BUDGET_BYTES,
-                        GLOBAL_BULK_FRAME_BUDGET_BYTES,
-                    ))
-                })
+                .get_or_init(|| Arc::new(Semaphore::new(GLOBAL_FRAME_LIMIT)))
                 .clone(),
-            blob_budget: Arc::new(BlobReplyBudget::new(
-                config.max_unacked_blob_refs,
-                config.max_unacked_blob_bytes,
-            )),
-            global_blob_budget: server_global_blob_replies(),
-            max_blob_refs_per_reply: config.max_blob_refs_per_reply,
-            max_blob_bytes_per_reply: config.max_blob_bytes_per_reply,
-            max_connection_blob_refs: config.max_unacked_blob_refs_per_connection,
-            max_connection_blob_bytes: config.max_unacked_blob_bytes_per_connection,
             counters: Arc::new(ServerCounters::default()),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
@@ -227,7 +174,6 @@ impl Server {
 
     pub fn stats(&self) -> ServerStats {
         let counters = &self.state.counters;
-        let (unacked_blob_refs, unacked_blob_bytes) = self.state.blob_budget.usage();
         ServerStats {
             calls: counters.calls.load(Ordering::Relaxed),
             refused: counters.refused.load(Ordering::Relaxed),
@@ -238,11 +184,9 @@ impl Server {
             busy_ms: counters.busy_ns.load(Ordering::Relaxed) / 1_000_000,
             connections: SERVER_CONNECTION_LIMIT
                 - self.state.connection_admission.available_permits(),
-            frames_in_flight: self.state.frames.in_flight(),
-            small_frame_bytes: self.state.frames.small_bytes(),
-            bulk_frame_bytes: self.state.frames.bulk_bytes(),
-            unacked_blob_refs,
-            unacked_blob_bytes,
+            frames_in_flight: SERVER_FRAME_LIMIT - self.state.frames.available_permits(),
+            small_frame_bytes: counters.small_frame_bytes.load(Ordering::Relaxed),
+            bulk_frame_bytes: counters.bulk_frame_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -301,10 +245,7 @@ impl Server {
         if self.pid == std::process::id() {
             return;
         }
-        if self.close_inherited_sockets() {
-            clear_inherited_rpc_blob_owners();
-            reset_blob_reply_budgets_after_fork();
-        }
+        self.close_inherited_sockets();
         // Neither the reactor nor the listener may drop in the child: the
         // fd number was closed above and may already have been reused.
         if let Some(listener) = self.listener.take() {
@@ -332,23 +273,6 @@ impl Drop for Server {
 mod listener;
 pub(crate) use listener::ServerDrain;
 use listener::{accept_loop, ListenerFailure};
-
-struct ConnectionAdmission {
-    _global: OwnedSemaphorePermit,
-    _server: OwnedSemaphorePermit,
-}
-
-fn try_admit_connection(
-    global: &Arc<Semaphore>,
-    server: &Arc<Semaphore>,
-) -> Option<ConnectionAdmission> {
-    let global = global.clone().try_acquire_owned().ok()?;
-    let server = server.clone().try_acquire_owned().ok()?;
-    Some(ConnectionAdmission {
-        _global: global,
-        _server: server,
-    })
-}
 
 struct Flight {
     counters: Arc<ServerCounters>,
@@ -398,21 +322,9 @@ struct ServerConnection {
     writer: AsyncMutex<Option<OwnedWriteHalf>>,
     closed: AtomicBool,
     shutdown: Notify,
-    activity: Notify,
-    requests: Mutex<RequestState>,
-    global_replies: Arc<FrameBudgets>,
-    replies: Arc<FrameBudgets>,
-    blob_budget: Arc<BlobReplyBudget>,
-    server_blob_budget: Arc<BlobReplyBudget>,
-    process_blob_budget: Arc<BlobReplyBudget>,
-    max_blob_refs_per_reply: usize,
-    max_blob_bytes_per_reply: usize,
-}
-
-#[derive(Default)]
-struct RequestState {
-    active: HashMap<String, CancellationToken>,
-    blobs: HashMap<String, BlobResponseLease>,
+    requests: Mutex<HashMap<String, CancellationToken>>,
+    global_replies: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
 }
 
 impl ServerConnection {
@@ -421,18 +333,9 @@ impl ServerConnection {
             writer: AsyncMutex::new(Some(writer)),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
-            activity: Notify::new(),
             requests: Mutex::default(),
             global_replies: state.global_replies.clone(),
             replies: state.replies.clone(),
-            blob_budget: Arc::new(BlobReplyBudget::new(
-                state.max_connection_blob_refs,
-                state.max_connection_blob_bytes,
-            )),
-            server_blob_budget: state.blob_budget.clone(),
-            process_blob_budget: state.global_blob_budget.clone(),
-            max_blob_refs_per_reply: state.max_blob_refs_per_reply,
-            max_blob_bytes_per_reply: state.max_blob_bytes_per_reply,
         }
     }
 
@@ -450,9 +353,9 @@ impl ServerConnection {
                 Ok(())
             }
         }
+        let admission = try_admit_slots(&self.global_replies, &self.replies)?;
         let mut length = Count(0);
         rmp_serde::encode::write_named(&mut length, reply).ok()?;
-        let admission = try_admit_frame(&self.global_replies, &self.replies, length.0)?;
         let mut bytes = Vec::with_capacity(length.0);
         rmp_serde::encode::write_named(&mut bytes, reply).ok()?;
         Some(AdmittedFrame { bytes, admission })
@@ -481,7 +384,7 @@ impl ServerConnection {
         if let Some(id) = active {
             // Once this writer has the stream, a reused ID's reply cannot
             // overtake ours. Retire before the peer can observe our frame.
-            self.requests.lock().unwrap().active.remove(id);
+            self.requests.lock().unwrap().remove(id);
         }
         let shutdown = self.shutdown.notified();
         let written = !self.closed.load(Ordering::Acquire)
@@ -498,140 +401,18 @@ impl ServerConnection {
         }
     }
 
-    fn admit_blob_response(&self, reply: &mut RpcReply, blob_owners: Vec<BlobRef>) {
-        let mut unique = Vec::with_capacity(blob_owners.len());
-        let mut bytes = 0usize;
-        for owner in blob_owners {
-            if unique
-                .iter()
-                .any(|existing: &BlobRef| existing.shares_storage(&owner))
-            {
-                continue;
-            }
-            bytes = match bytes.checked_add(owner.mapped_len()) {
-                Some(bytes) => bytes,
-                None => {
-                    Self::reject_blob_response(reply, "BlobRef reply byte count overflowed");
-                    return;
-                }
-            };
-            unique.push(owner);
-        }
-        if unique.is_empty() {
-            return;
-        }
-        if unique.len() > self.max_blob_refs_per_reply {
-            Self::reject_blob_response(
-                reply,
-                format!(
-                    "reply contains {} unique BlobRefs, above the limit of {}",
-                    unique.len(),
-                    self.max_blob_refs_per_reply
-                ),
-            );
-            return;
-        }
-        if bytes > self.max_blob_bytes_per_reply {
-            Self::reject_blob_response(
-                reply,
-                format!(
-                    "reply contains {bytes} BlobRef bytes, above the limit of {}",
-                    self.max_blob_bytes_per_reply
-                ),
-            );
-            return;
-        }
-        let Some(process) = self.process_blob_budget.try_acquire(unique.len(), bytes) else {
-            Self::reject_blob_response(reply, "process BlobRef reply budget is full");
-            return;
-        };
-        let Some(server) = self.server_blob_budget.try_acquire(unique.len(), bytes) else {
-            drop(process);
-            Self::reject_blob_response(reply, "server BlobRef reply budget is full");
-            return;
-        };
-        let Some(connection) = self.blob_budget.try_acquire(unique.len(), bytes) else {
-            drop(server);
-            drop(process);
-            Self::reject_blob_response(reply, "connection BlobRef reply budget is full");
-            return;
-        };
-        let owners = match RpcBlobOwners::track(unique) {
-            Ok(owners) => owners,
-            Err(error) => {
-                drop(connection);
-                drop(server);
-                drop(process);
-                Self::reject_blob_response(reply, error.to_string());
-                return;
-            }
-        };
-        reply.blob_refs = true;
-        let mut requests = self.requests.lock().unwrap();
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        requests.blobs.insert(
-            reply.request_id.clone(),
-            BlobResponseLease {
-                _owners: owners,
-                _admission: BlobReplyAdmission {
-                    _process: process,
-                    _server: server,
-                    _connection: connection,
-                },
-                expires_at: Instant::now() + SERVER_BLOB_ACK_TIMEOUT,
-            },
-        );
-        self.activity.notify_waiters();
-    }
-
-    fn acknowledge_blobs(&self, request_id: &str) {
-        self.requests.lock().unwrap().blobs.remove(request_id);
-        self.activity.notify_waiters();
-    }
-
-    fn reject_blob_response(reply: &mut RpcReply, message: impl Into<String>) {
-        reply.status = RpcStatus::Internal;
-        reply.batch_index = None;
-        reply.completed = None;
-        reply.error = Some(RpcError::new("BlobError", message, ""));
-        reply.blob_refs = false;
-        reply.payload.clear();
-    }
-
-    fn id_conflict(&self, request_id: &str) -> Option<&'static str> {
-        let state = self.requests.lock().unwrap();
-        if state.active.contains_key(request_id) {
-            Some("request id is already in flight")
-        } else if state.blobs.contains_key(request_id) {
-            Some("request id still owns an unacknowledged BlobRef response")
-        } else {
-            None
-        }
-    }
-
-    fn blob_deadline(&self) -> Option<TokioInstant> {
-        self.requests
-            .lock()
-            .unwrap()
-            .blobs
-            .values()
-            .map(|lease| lease.expires_at)
-            .min()
-            .map(TokioInstant::from_std)
+    fn request_active(&self, id: &str) -> bool {
+        self.requests.lock().unwrap().contains_key(id)
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let mut requests = self.requests.lock().unwrap();
-            for token in requests.active.values() {
+            let requests = self.requests.lock().unwrap();
+            for token in requests.values() {
                 token.cancel();
             }
-            requests.blobs.clear();
             drop(requests);
             self.shutdown.notify_waiters();
-            self.activity.notify_waiters();
         }
     }
 }
@@ -639,7 +420,6 @@ impl ServerConnection {
 enum ServerConnectionEvent {
     Ready(std::io::Result<()>),
     Joined(Option<Result<(), tokio::task::JoinError>>),
-    Activity,
     TimedOut,
     Shutdown,
 }
@@ -684,7 +464,7 @@ impl Drop for ServerReader {
 async fn serve_connection(
     mut tracked: ServerReader,
     writer: OwnedWriteHalf,
-    _admission: ConnectionAdmission,
+    _admission: SlotPermits,
 ) {
     let state = &tracked.state;
     let reader = &mut tracked.reader;
@@ -704,19 +484,12 @@ async fn serve_connection(
             break;
         }
         let mut first = [0u8; 1];
-        let activity = connection.activity.notified();
-        tokio::pin!(activity);
-        activity.as_mut().enable();
-        let blob_deadline = connection.blob_deadline();
-        let deadline = blob_deadline.or_else(|| {
-            requests
-                .is_empty()
-                .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)
-        });
+        let deadline = requests
+            .is_empty()
+            .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT);
         let event = tokio::select! {
             _ = &mut server_shutdown => ServerConnectionEvent::Shutdown,
             _ = &mut peer_shutdown => ServerConnectionEvent::Shutdown,
-            _ = activity => ServerConnectionEvent::Activity,
             joined = requests.join_next(), if !requests.is_empty() => ServerConnectionEvent::Joined(joined),
             ready = wait_server_readable(reader, deadline) => match ready {
                 Ok(ready) => ServerConnectionEvent::Ready(ready),
@@ -725,7 +498,7 @@ async fn serve_connection(
         };
         match event {
             ServerConnectionEvent::Shutdown | ServerConnectionEvent::TimedOut => break,
-            ServerConnectionEvent::Activity | ServerConnectionEvent::Joined(Some(Ok(()))) => {
+            ServerConnectionEvent::Joined(Some(Ok(()))) => {
                 continue;
             }
             ServerConnectionEvent::Joined(Some(Err(_))) => {
@@ -771,21 +544,20 @@ async fn serve_connection(
                 first[0],
                 &state.global_frames,
                 &state.frames,
+                &state.counters,
                 deadline,
             ) => frame,
         };
         let frame = match frame {
             Ok(frame) => frame,
             Err(ServerFrameError::TimedOut) => break,
-            Err(ServerFrameError::Admission { length }) => {
+            Err(ServerFrameError::Admission) => {
                 connection
                     .write(RpcReply::error(
                         "",
                         RpcStatus::ConcurrencyRefused,
                         "Busy",
-                        format!(
-                            "cannot admit a declared {length}-byte RPC frame within the bounded connection and byte budgets"
-                        ),
+                        "the native RPC in-flight frame limit is full",
                     ))
                     .await;
                 break;
@@ -842,17 +614,13 @@ async fn serve_connection(
                 .await;
             break;
         }
-        if request.operation == RpcOperation::BlobAck {
-            connection.acknowledge_blobs(&request.request_id);
-            continue;
-        }
-        if let Some(message) = connection.id_conflict(&request.request_id) {
+        if connection.request_active(&request.request_id) {
             connection
                 .write(RpcReply::error(
                     request.request_id,
                     RpcStatus::MalformedProtocol,
                     "ProtocolError",
-                    message,
+                    "request id is already in flight",
                 ))
                 .await;
             break;
@@ -923,9 +691,7 @@ async fn serve_connection(
             if connection.closed.load(Ordering::Acquire) {
                 break;
             }
-            requests
-                .active
-                .insert(request.request_id.clone(), token.clone());
+            requests.insert(request.request_id.clone(), token.clone());
         }
         let state_for_request = state.clone();
         let connection_for_request = connection.clone();
@@ -968,13 +734,9 @@ async fn serve_connection(
                 batch_index: response.batch_index,
                 completed: response.completed,
                 error: response.error,
-                blob_refs: false,
                 payload: response.payload,
             };
-            let blob_owners = response.blob_owners;
-            connection_for_request.admit_blob_response(&mut reply, blob_owners);
             let prepared = connection_for_request.prepare(&reply).or_else(|| {
-                connection_for_request.acknowledge_blobs(&request_id);
                 reply = RpcReply::error(
                     &request_id,
                     RpcStatus::Internal,
@@ -997,24 +759,51 @@ async fn serve_connection(
     while requests.join_next().await.is_some() {}
 }
 
-struct AdmittedFrame {
+struct AdmittedFrame<A = SlotPermits> {
     bytes: Vec<u8>,
-    admission: FrameAdmission,
+    admission: A,
+}
+
+struct InputFrameBytes {
+    counter: Arc<AtomicUsize>,
+    length: usize,
+}
+
+impl InputFrameBytes {
+    fn track(counters: &ServerCounters, length: usize) -> Self {
+        let counter = if length <= SMALL_FRAME_MAX_BYTES {
+            &counters.small_frame_bytes
+        } else {
+            &counters.bulk_frame_bytes
+        };
+        counter.fetch_add(length, Ordering::Relaxed);
+        Self {
+            counter: counter.clone(),
+            length,
+        }
+    }
+}
+
+impl Drop for InputFrameBytes {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.length, Ordering::Relaxed);
+    }
 }
 
 enum ServerFrameError {
     Frame(FrameError),
     TimedOut,
-    Admission { length: usize },
+    Admission,
 }
 
 async fn read_server_frame_after_first<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     first: u8,
-    global: &Arc<FrameBudgets>,
-    server: &Arc<FrameBudgets>,
+    global: &Arc<Semaphore>,
+    server: &Arc<Semaphore>,
+    counters: &ServerCounters,
     deadline: TokioInstant,
-) -> Result<AdmittedFrame, ServerFrameError> {
+) -> Result<AdmittedFrame<(SlotPermits, InputFrameBytes)>, ServerFrameError> {
     let mut prefix = [0u8; 4];
     prefix[0] = first;
     let mut received = 1;
@@ -1040,8 +829,8 @@ async fn read_server_frame_after_first<R: tokio::io::AsyncRead + Unpin>(
             maximum: MAX_RPC_FRAME_BYTES,
         }));
     }
-    let admission =
-        try_admit_frame(global, server, length).ok_or(ServerFrameError::Admission { length })?;
+    let slots = try_admit_slots(global, server).ok_or(ServerFrameError::Admission)?;
+    let admission = (slots, InputFrameBytes::track(counters, length));
     let bytes = tokio::time::timeout_at(deadline, read_frame_body(reader, length))
         .await
         .map_err(|_| ServerFrameError::TimedOut)?
@@ -1137,17 +926,6 @@ fn validate_request(request: &ServerRpcRequest) -> Result<(), String> {
                 ));
             }
         }
-        RpcOperation::BlobAck => {
-            if request.method.is_some()
-                || request.batch_len.is_some()
-                || !request.caller.is_empty()
-                || request.caller_seated.is_some()
-                || !request.target.is_empty()
-                || !request.payload.is_empty()
-            {
-                return Err("BlobRef acknowledgement carries only a request id".into());
-            }
-        }
     }
     Ok(())
 }
@@ -1164,61 +942,13 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[test]
-    fn blob_reply_budget_enforces_count_bytes_and_releases() {
-        let budget = Arc::new(BlobReplyBudget::new(2, 8));
-        let first = budget.try_acquire(1, 4).unwrap();
-        assert_eq!(budget.usage(), (1, 4));
-        assert!(budget.try_acquire(2, 1).is_none());
-        assert!(budget.try_acquire(1, 5).is_none());
-        let second = budget.try_acquire(1, 4).unwrap();
-        assert_eq!(budget.usage(), (2, 8));
-        drop(first);
-        assert_eq!(budget.usage(), (1, 4));
-        drop(second);
-        assert_eq!(budget.usage(), (0, 0));
-    }
-
-    #[test]
     fn connection_admission_is_global_and_per_server() {
         let global = Arc::new(Semaphore::new(2));
         let server = Arc::new(Semaphore::new(1));
-        let first = try_admit_connection(&global, &server).unwrap();
-        assert!(try_admit_connection(&global, &server).is_none());
+        let first = try_admit_slots(&global, &server).unwrap();
+        assert!(try_admit_slots(&global, &server).is_none());
         drop(first);
-        assert!(try_admit_connection(&global, &server).is_some());
-    }
-
-    #[test]
-    fn bulk_server_frames_cannot_consume_the_small_control_frame_reserve() {
-        let global = Arc::new(FrameBudgets::new(8, 4 << 20, 4 * MAX_RPC_FRAME_BYTES));
-        let server = Arc::new(FrameBudgets::new(4, 2 << 20, 2 * MAX_RPC_FRAME_BYTES));
-        let first = try_admit_frame(&global, &server, MAX_RPC_FRAME_BYTES).unwrap();
-        let second = try_admit_frame(&global, &server, MAX_RPC_FRAME_BYTES).unwrap();
-        assert!(try_admit_frame(&global, &server, MAX_RPC_FRAME_BYTES).is_none());
-        let ordinary = try_admit_frame(&global, &server, 64 << 10)
-            .expect("bulk reservations consumed the small-frame reserve");
-        assert_eq!(server.bulk_bytes(), 2 * MAX_RPC_FRAME_BYTES);
-        assert_eq!(server.small_bytes(), 64 << 10);
-        drop((first, second, ordinary));
-        assert_eq!(server.in_flight(), 0);
-    }
-
-    #[test]
-    fn bulk_server_frame_bytes_are_bounded_globally() {
-        let global = Arc::new(FrameBudgets::new(8, 4 << 20, 4 * MAX_RPC_FRAME_BYTES));
-        let first_server = Arc::new(FrameBudgets::new(4, 2 << 20, 2 * MAX_RPC_FRAME_BYTES));
-        let second_server = Arc::new(FrameBudgets::new(4, 2 << 20, 2 * MAX_RPC_FRAME_BYTES));
-        let third_server = Arc::new(FrameBudgets::new(4, 2 << 20, 2 * MAX_RPC_FRAME_BYTES));
-        let held = [
-            try_admit_frame(&global, &first_server, MAX_RPC_FRAME_BYTES).unwrap(),
-            try_admit_frame(&global, &first_server, MAX_RPC_FRAME_BYTES).unwrap(),
-            try_admit_frame(&global, &second_server, MAX_RPC_FRAME_BYTES).unwrap(),
-            try_admit_frame(&global, &second_server, MAX_RPC_FRAME_BYTES).unwrap(),
-        ];
-        assert!(try_admit_frame(&global, &third_server, MAX_RPC_FRAME_BYTES).is_none());
-        assert_eq!(global.bulk_bytes(), 4 * MAX_RPC_FRAME_BYTES);
-        drop(held);
-        assert_eq!(global.bulk_bytes(), 0);
+        assert!(try_admit_slots(&global, &server).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1268,11 +998,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(600)).await;
             writer.write_all(&[3, 4]).await.unwrap();
         });
-        let global = Arc::new(FrameBudgets::new(1, 8, 8));
-        let server = Arc::new(FrameBudgets::new(1, 8, 8));
+        let global = Arc::new(Semaphore::new(1));
+        let server = Arc::new(Semaphore::new(1));
+        let counters = ServerCounters::default();
         let deadline = TokioInstant::now() + Duration::from_secs(1);
         assert!(matches!(
-            read_server_frame_after_first(&mut reader, 0, &global, &server, deadline).await,
+            read_server_frame_after_first(&mut reader, 0, &global, &server, &counters, deadline)
+                .await,
             Err(ServerFrameError::TimedOut)
         ));
         sending.abort();

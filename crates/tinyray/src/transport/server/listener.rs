@@ -130,7 +130,7 @@ where
             accepted = accept() => match accepted {
                 Ok((stream, _)) => {
                     backoff = min_backoff;
-                    let Some(admission) = try_admit_connection(
+                    let Some(admission) = try_admit_slots(
                         &state.global_connections,
                         &state.connection_admission,
                     ) else {

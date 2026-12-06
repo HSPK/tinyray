@@ -17,8 +17,8 @@ from tests.support.registry_wire import debug_pools
 MEMBER = textwrap.dedent(
     """
     import sys, tinyray
-    with tinyray.join("a", "churn") as m:
-        m.ready(); print("READY", flush=True); sys.stdin.readline()
+    with tinyray.join("a", slot=0) as m:
+        m.publish(ready=True); print("READY", flush=True); sys.stdin.readline()
     """
 )
 
@@ -51,8 +51,8 @@ def test_the_shortest_allowed_ttl_keeps_a_member_continuously_visible():
     )
     try:
         assert p.stdout.readline().strip() == "READY"
-        with tinyray.join("b", "churn") as me:
-            me.ready()
+        with tinyray.join("b", slot=0) as me:
+            me.publish(ready=True)
             pool = tinyray.pool("a")
             pool.wait(count=1, timeout=10)
             gone = 0
@@ -109,8 +109,8 @@ def test_delayed_downlink_does_not_stop_renewing_a_reachable_registry(ttl_ms):
     reg.start()
     try:
         proxy = OrderingProxy(reg.endpoint, header_delay=0.35)
-        me = tinyray.join("renewal", registry_url=proxy.endpoint, timeout=2)
-        me.ready().flush(timeout=2)
+        me = tinyray.join("renewal", slot=0, registry_url=proxy.endpoint, timeout=2)
+        me.publish(ready=True).flush(timeout=2)
         time.sleep(0.3)
         before = me.stats()
         proxy.arm_reply.set()
@@ -146,8 +146,8 @@ def test_headers_and_body_share_one_heartbeat_deadline():
         # The 250ms hold plus jitter and 120ms delay fit the 500ms budget.
         # Another 250ms for the body does not; a fresh deadline would accept it.
         proxy = OrderingProxy(reg.endpoint, header_delay=0.12, body_delay=0.25)
-        me = tinyray.join("whole_deadline", registry_url=proxy.endpoint, timeout=2)
-        me.ready().flush(timeout=2)
+        me = tinyray.join("whole_deadline", slot=0, registry_url=proxy.endpoint, timeout=2)
+        me.publish(ready=True).flush(timeout=2)
         time.sleep(0.3)
         before = me.stats()["beats_failed"]
         proxy.arm_reply.set()

@@ -11,12 +11,19 @@ to?**
 ```python
 import tinyray
 
-me = tinyray.join("engine", "serving")
-me.ready(model_version=17)
+me = tinyray.join("engine", slot=0)
+me.publish({"model_version": 17}, ready=True)
 
 engine = tinyray.pool("engine").pick(model_version=17)
-print(engine.url)
+print(engine.identity)
 ```
+
+Every member has a numbered seat. Give concurrent workers in the same pool
+different slots; gaps are fine. Python can also read the slot from a launcher
+(`TINYRAY_SLOT`, `RANK`, etc.). No policy is needed to serve methods or form a round.
+A restart cannot displace an unexpired lease. A newer tenure can join once
+the holder says goodbye or its lease expires. Expiry means the registry did
+not receive a renewal, not that the process is dead.
 
 ## What it does
 
@@ -28,10 +35,11 @@ class Collector:
         return {"took": task}
 
 
-me = tinyray.join("collector", "stateful", slot=0, serves=Collector())
-me.ready()
+me = tinyray.join("collector", slot=0, serves=Collector())
+me.publish(ready=True)
 
 # in another process
+caller = tinyray.join("driver", slot=0)
 tinyray.pool("collector").slot(0).assign("task-7")
 await tinyray.apool("collector").slot(0).assign("task-7")
 ```
@@ -39,35 +47,38 @@ await tinyray.apool("collector").slot(0).assign("task-7")
 From 0.18, both method calls and registry traffic use native persistent TCP.
 Endpoints are bare `host:port`; every message is a big-endian `u32` length
 followed by MessagePack. There is no HTTP/JSON compatibility listener.
+Registry protocol v5 is a hard cut: upgrade the registry and all workers
+together. A v5 client cannot join an older registry, or vice versa.
 
 ```text
 call  = {v: 1, id, from, to, op: "call", method, body: <MessagePack bytes>}
+batch = {v: 1, id, from, to, op: "batch", batch: count, body: <MessagePack bytes>}
 reply = {v: 1, id, status, body: <MessagePack bytes>, error?, batch_index?, completed?}
 ```
 
 Rust owns framing, persistent connection pooling, correlation and admission;
 Python owns standard dataclass and typed-container conversion. See
 [`examples/15_native_rpc.py`](examples/15_native_rpc.py) for a raw socket probe.
-Method frames are capped at 32 MiB before allocation and admitted through
-bounded global/per-server connection and byte budgets.
+Method frames are capped at 32 MiB each. Connection and in-flight frame counts
+are bounded, but concurrent frames do not share a byte budget.
 
-Seats, tenures and a frozen roster:
+The launcher supplies `RANK` and `WORLD_SIZE`. Only the rank identifies a seat;
+the application uses its worker count to wait for trainers and agree on a group:
 
 ```python
-me = tinyray.join("trainer", "collective", slot=RANK, size=WORLD_SIZE)
-me.ready()
+me = tinyray.join("trainer", slot=RANK)
+me.publish(ready=True)
 
-ep = tinyray.pool("trainer").epoch()  # wait for everyone, then freeze
+trainers = tinyray.pool("trainer")
+members = trainers.all(wait=True, min=WORLD_SIZE)
 # Launcher-provided rendezvous: fail unless all ranks agree for this attempt.
-require_agreed_roster(round_id, RANK, ep.roster, WORLD_SIZE)
-build_process_group(ep.members)
-
-
-def watchdog():  # checking inside the training loop is useless: a stuck rank
-    while ep.valid:  # never reaches that line. A background thread works,
-        time.sleep(0.5)  # because NCCL releases the GIL while it blocks.
-    pg._abort()
+require_agreed_roster(round_id, RANK, [h.identity for h in members], WORLD_SIZE)
+pg = build_process_group(members)
 ```
+
+`members` is an ordinary list, not a freshness or validity check. Comparing
+`trainers.all()` with it later detects changes in the ready identities this
+process sees, including a new incarnation in the same seat.
 
 ## Documentation
 
@@ -90,6 +101,9 @@ pip install tinyray                    # the registry ships in the wheel
 tinyray --listen 127.0.0.1:8760
 ```
 
+If the installed wheel predates registry v5, build from this checkout as
+shown below before trying these examples.
+
 ## Development
 
 ```bash
@@ -110,7 +124,7 @@ Python tests are grouped by subsystem:
 |---|---|
 | `tests/membership/` | Joining, readiness, seats, identity, cleanup and fork ownership |
 | `tests/discovery/` | Cached lookups, filters, subscriptions and waiting |
-| `tests/collectives/` | Epochs and roster fingerprints |
+| `tests/collectives/` | Registry roster fingerprints |
 | `tests/registry/` | Wire contracts, admission, leases, ordering and network recovery |
 | `tests/rpc/` | Calling, validation, framed transport, payloads, concurrency and call statistics |
 | `tests/examples/` | Example programs and their domain logic |
@@ -130,7 +144,7 @@ shared wire types (`tinyray-proto`), native membership/cache machinery
 API and Python-specific type semantics live in `python/tinyray/`.
 
 Rust applications can also embed the public `tinyray` crate directly. Its
-`MemberBuilder`, `DiscoveryPool`, `Snapshot`, `Epoch`, `Router`, `Service`,
+`MemberBuilder`, `DiscoveryPool`, `Snapshot`, `Router`, `Service`,
 `Client`, and `Target` APIs use the same registry, Arc-backed discovery cache,
 event-driven waits, and multiplexed MessagePack transport without Python or PyO3; see
 [`crates/tinyray/examples/rust_service.rs`](crates/tinyray/examples/rust_service.rs).

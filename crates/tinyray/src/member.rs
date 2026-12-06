@@ -59,12 +59,8 @@ impl From<CallError> for MemberError {
 pub struct MemberBuilder {
     registry: String,
     pool: String,
-    policy: String,
-    id: Option<u64>,
     incarnation: Option<u64>,
-    slot: Option<u64>,
-    size: Option<u64>,
-    exclusive: bool,
+    slot: u64,
     coalesce_ms: u64,
     listen: String,
     advertise_host: Option<String>,
@@ -74,16 +70,12 @@ pub struct MemberBuilder {
 }
 
 impl MemberBuilder {
-    pub fn new(registry: impl Into<String>, pool: impl Into<String>) -> Self {
+    pub fn new(registry: impl Into<String>, pool: impl Into<String>, slot: u64) -> Self {
         Self {
             registry: registry.into(),
             pool: pool.into(),
-            policy: "churn".into(),
-            id: None,
             incarnation: None,
-            slot: None,
-            size: None,
-            exclusive: false,
+            slot,
             coalesce_ms: 50,
             listen: "127.0.0.1:0".into(),
             advertise_host: None,
@@ -93,33 +85,8 @@ impl MemberBuilder {
         }
     }
 
-    pub fn policy(mut self, policy: impl Into<String>) -> Self {
-        self.policy = policy.into();
-        self
-    }
-
-    pub fn id(mut self, id: u64) -> Self {
-        self.id = Some(id);
-        self
-    }
-
     pub fn incarnation(mut self, incarnation: u64) -> Self {
         self.incarnation = Some(incarnation);
-        self
-    }
-
-    pub fn slot(mut self, slot: u64) -> Self {
-        self.slot = Some(slot);
-        self
-    }
-
-    pub fn size(mut self, size: u64) -> Self {
-        self.size = Some(size);
-        self
-    }
-
-    pub fn exclusive(mut self, exclusive: bool) -> Self {
-        self.exclusive = exclusive;
         self
     }
 
@@ -162,24 +129,6 @@ impl MemberBuilder {
         let started = Instant::now();
         let remaining = || timeout.saturating_sub(started.elapsed());
         check_pool_name(&self.pool).map_err(MemberError::Invalid)?;
-        if self.size == Some(0) {
-            return Err(MemberError::Invalid("size must be positive".into()));
-        }
-        if self
-            .slot
-            .zip(self.size)
-            .is_some_and(|(slot, size)| slot >= size)
-        {
-            return Err(MemberError::Invalid(
-                "slot is outside the declared size".into(),
-            ));
-        }
-        let id = self
-            .id
-            .unwrap_or_else(|| self.slot.unwrap_or_else(|| fastrand::u64(..(1 << 63))));
-        if let Some(message) = tinyray_proto::collective_seat_error(&self.policy, id, self.slot) {
-            return Err(MemberError::Invalid(message));
-        }
         let incarnation = self.incarnation.unwrap_or_else(|| {
             let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -195,19 +144,15 @@ impl MemberBuilder {
         let shared = Arc::new(Shared::new(
             self.registry,
             self.pool.clone(),
-            id,
-            incarnation,
-            self.policy,
             self.slot,
-            self.size,
+            incarnation,
             None,
             methods,
-            self.exclusive,
             self.coalesce_ms,
         ));
-        let identity = identity(&self.pool, self.slot, id, incarnation);
+        let identity = format!("{}/{}#{incarnation}", self.pool, self.slot);
         let rpc_runtime = RpcRuntime::new(self.rpc_worker_threads)?;
-        let client = rpc_runtime.member_client(&identity, self.slot.is_some());
+        let client = rpc_runtime.member_client(&identity, true);
         let mut server = if let Some(service) = self.service {
             let owned = Arc::new(OwnedService {
                 shared: shared.clone(),
@@ -248,7 +193,10 @@ impl MemberBuilder {
                 server.close();
             }
             runtime.shutdown_background();
-            return Err(MemberError::Refused(shared.refused.lock().unwrap().clone()));
+            return Err(MemberError::Refused(format!(
+                "seat {} of {:?} is already held or this tenure is stale",
+                self.slot, self.pool
+            )));
         }
         let server = server.map(Arc::new);
         let server_drain = server.as_ref().map(|server| server.drain_handle());
@@ -306,55 +254,60 @@ impl Member {
         &self.resources.client
     }
 
-    pub fn ready<T: Serialize>(&self, state: &T) -> Result<bool, MemberError> {
-        self.publish(state, Some(true))
-    }
-
-    /// Invalid state leaves both the previous state and readiness unchanged.
+    /// Merge top-level keys, or replace the entire state. Missing state is an empty
+    /// patch (an empty object when replacing). Missing readiness preserves its value.
     pub fn publish<T: Serialize>(
         &self,
-        state: &T,
+        state: Option<&T>,
+        replace: bool,
         ready: Option<bool>,
     ) -> Result<bool, MemberError> {
         let shared = self.shared()?;
-        let state =
-            serde_json::to_value(state).map_err(|error| MemberError::Invalid(error.to_string()))?;
-        if !value_within_depth_limit(&state) {
-            return Err(MemberError::Invalid(format!(
-                "state exceeds the nesting depth limit of {MAX_VALUE_DEPTH}"
-            )));
-        }
-        if serialized_len(&state, MAX_STATE).is_none() {
-            return Err(MemberError::Invalid(format!(
-                "serialized state exceeds the {MAX_STATE} byte limit"
-            )));
-        }
+        let state = state
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| MemberError::Invalid(error.to_string()))?;
         let mut publication = shared.published.lock().unwrap();
+        let state = match (replace, state) {
+            (true, state) => Some(state.unwrap_or_else(|| serde_json::json!({}))),
+            (false, None) => None,
+            (false, Some(serde_json::Value::Object(patch))) => {
+                let mut merged = publication.state.as_object().cloned().ok_or_else(|| {
+                    MemberError::Invalid("cannot merge into a non-object state; use replace".into())
+                })?;
+                merged.extend(patch);
+                Some(serde_json::Value::Object(merged))
+            }
+            (false, Some(_)) => {
+                return Err(MemberError::Invalid(
+                    "a state patch must be an object".into(),
+                ))
+            }
+        };
+        if let Some(state) = &state {
+            if !value_within_depth_limit(state) {
+                return Err(MemberError::Invalid(format!(
+                    "state exceeds the nesting depth limit of {MAX_VALUE_DEPTH}"
+                )));
+            }
+            if serialized_len(state, MAX_STATE).is_none() {
+                return Err(MemberError::Invalid(format!(
+                    "serialized state exceeds the {MAX_STATE} byte limit"
+                )));
+            }
+        }
         let ready = ready.unwrap_or(publication.ready);
-        if publication.state == state && publication.ready == ready {
+        if state.as_ref().is_none_or(|s| s == &publication.state) && publication.ready == ready {
             return Ok(false);
         }
-        publication.state = state;
+        if let Some(state) = state {
+            publication.state = state;
+        }
         publication.ready = ready;
         publication.version += 1;
         drop(publication);
         shared.wake.notify_one();
         Ok(true)
-    }
-
-    pub fn set_ready(&self, ready: bool) -> bool {
-        let Ok(shared) = self.shared() else {
-            return false;
-        };
-        let mut publication = shared.published.lock().unwrap();
-        if publication.ready == ready {
-            return false;
-        }
-        publication.ready = ready;
-        publication.version += 1;
-        drop(publication);
-        shared.wake.notify_one();
-        true
     }
 
     /// Subscribe to all the named pools, or leave every subscription unchanged.
@@ -425,7 +378,10 @@ impl Member {
         match status {
             WaitStatus::Ready => Ok(()),
             WaitStatus::Closed => Err(MemberError::Closed),
-            WaitStatus::Fenced => Err(MemberError::Refused(shared.refused.lock().unwrap().clone())),
+            WaitStatus::Fenced => Err(MemberError::Refused(format!(
+                "seat {} of {:?} is no longer held by this tenure",
+                shared.slot, shared.pool
+            ))),
             _ => Err(MemberError::Timeout(format!(
                 "publication {wanted} was not acknowledged within {}ms",
                 timeout.as_millis()
@@ -557,10 +513,6 @@ impl Service for OwnedService {
             })
             .await
     }
-}
-
-fn identity(pool: &str, slot: Option<u64>, id: u64, incarnation: u64) -> String {
-    format!("{pool}/{}#{incarnation}", slot.unwrap_or(id))
 }
 
 fn advertised_endpoint(endpoint: &str, host: Option<&str>) -> Result<String, MemberError> {

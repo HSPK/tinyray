@@ -15,8 +15,6 @@ fn fork_abandons_listener_before_the_first_accept_poll() {
     let fd = server.listener.as_ref().unwrap().as_raw_fd();
     let state = server.state.clone();
     let gate = state.fd_gate.lock().unwrap();
-    let budget = server_global_blob_replies();
-    let held = budget.state.lock().unwrap();
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
@@ -26,7 +24,7 @@ fn fork_abandons_listener_before_the_first_accept_poll() {
     }
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    drop((held, gate));
+    drop(gate);
     assert_eq!(status, 0, "child failed to abandon the unpolled listener");
     std::net::TcpStream::connect(server.endpoint()).unwrap();
     rt.block_on(async {

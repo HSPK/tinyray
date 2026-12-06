@@ -11,12 +11,16 @@ to?**
 ```python
 import tinyray
 
-me = tinyray.join("engine", "serving")
-me.ready(model_version=17)
+me = tinyray.join("engine", slot=0)
+me.publish({"model_version": 17}, ready=True)
 
 engine = tinyray.pool("engine").pick(model_version=17)
-print(engine.url)
+print(engine.identity)
 ```
+
+Workers in the same pool need distinct slots; the numbers need not be consecutive.
+A launcher can set `TINYRAY_SLOT` or `RANK` instead of passing `slot=`.
+This API requires v5 clients and registry; mixed-version membership is not supported.
 
 ```bash
 pip install tinyray
@@ -33,13 +37,13 @@ tinyray --listen 127.0.0.1:8760
 - **Who is here** -- reporting in, leases, a locally cached roster. A lookup
   never touches the network, so looking a thousand times costs the registry
   nothing.
-- **Are they still alive** -- tenures and fencing. When a seat changes hands,
-  a call made with the old address is refused explicitly rather than landing
-  on the wrong process.
+- **Who holds the seat** -- no newcomer displaces a live lease. After a
+  goodbye or expiry a newer tenure can join. An expired lease does not prove
+  the old process is dead; once it learns it was replaced, it refuses stale calls.
 - **Who should I talk to** -- find by name, by seat or by filtering on state,
   then call the method directly.
-- **Roll call together** -- freeze a local roster and compare its fingerprint
-  across ranks before building a group.
+- **Roll call** -- wait for a count of ready matches. Before building a
+  collective, have the ranks agree on the identities they saw.
 
 From 0.18, method calls and registry traffic both use native length-prefixed
 MessagePack over TCP. Method endpoints are bare `host:port`, connections are
@@ -59,9 +63,9 @@ safe to run twice.
 
 ## Status
 
-**0.19.0 is out** ([PyPI](https://pypi.org/project/tinyray/)). Large rosters
-can synchronize in pages, with stronger restart-safe watches, RPC delivery
-classification, concurrent shutdown and fork resource isolation. Wheels target
+**0.20.0** ([PyPI](https://pypi.org/project/tinyray/)) uses `publish()` for member
+state and readiness, and `watch()` for roster changes. RPC carries ordinary
+MessagePack payloads; `BlobRef` is no longer supported. Wheels target
 py3.10-3.13 on Linux x86_64 / aarch64 and macOS universal2.
 
 Multi-host and scale are both measured: three containers across network
@@ -78,8 +82,8 @@ landing on exactly 100,000 (an idle heartbeat is not a change); a peak of
 | [API reference](api.md) | The whole surface, written against the implementation |
 | [Benchmarks](bench.md) | What it costs, measured, and the traps in measuring it |
 
-The design notes -- the problem, why existing tools do not fit, the pool
-policies and the reasoning behind the API -- are in Chinese only:
+The design notes -- the problem, why existing tools do not fit, seat ownership
+and the reasoning behind the API -- are in Chinese only:
 [为什么](../01-why.md) and [是什么](../02-design.md).
 
 ## The rules these docs are written by

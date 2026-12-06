@@ -30,29 +30,28 @@ def run_engine(argv: list[str]) -> None:
         def generate(self, p: str) -> str:
             return f"answer({p})"
 
-    with tinyray.join("engine", "serving", serves=Engine()) as me:
-        me.ready(index=index, model_version=7)
+    with tinyray.join("engine", slot=index, serves=Engine()) as me:
+        me.publish({"index": index, "model_version": 7}, ready=True)
         time.sleep(7)
 
 
 def run_inspector(argv: list[str]) -> None:
     registry = argv[0]
-    with tinyray.join("inspector", "churn") as me:
-        me.ready()
+    with tinyray.join("inspector", slot=0) as me:
+        me.publish(ready=True)
         engines = tinyray.pool("engine")
         engines.wait(count=2, timeout=20)
 
         print("--- what this process knows about itself ---", flush=True)
         print(f"  identity   {me!r}", flush=True)
-        print(f"  accepted   {me.accepted}   (false once a later tenure took the seat)", flush=True)
+        print(f"  accepted   {me.accepted}   (false after a definitive refusal)", flush=True)
         print(f"  silence_ms {me.silence_ms}   (since the registry last answered)", flush=True)
         print(f"  stats      {me.stats()}", flush=True)
 
         print("--- what it knows about a pool ---", flush=True)
-        version, roster, size, methods = engines._c.pool_info("engine")
-        print(f"  version {version}   bumped by anything a peer should learn", flush=True)
+        revision, roster, methods = engines._c.pool_info("engine")
+        print(f"  revision {revision}   bumped by anything a peer should learn", flush=True)
         print(f"  roster  {roster}   changes only when the occupants change", flush=True)
-        print(f"  size    {size}      declared by the pool, None for churn", flush=True)
         print(f"  methods {methods}", flush=True)
         for h in engines.all():
             print(
@@ -64,16 +63,15 @@ def run_inspector(argv: list[str]) -> None:
             print(f"  {name:<12} {info}", flush=True)
 
         print("--- the two numbers, and why there are two ---", flush=True)
-        before_v, before_r, _, _ = engines._c.pool_info("engine")
-        me.ready(note="progress")
-        deadline = time.monotonic() + 5
-        while engines._c.pool_info("engine")[0] == before_v and time.monotonic() < deadline:
-            time.sleep(0.02)
-        # Our own state change bumps the pool we belong to, not this one.
-        insp_v, insp_r, _, _ = tinyray.pool("inspector")._c.pool_info("inspector")
-        print(f"  publishing state moved inspector version to {insp_v}", flush=True)
+        inspectors = tinyray.pool("inspector")
+        inspectors.wait(count=1, timeout=5)
+        before_v, before_r, _ = inspectors._c.pool_info("inspector")
+        me.publish({"note": "progress"}, ready=True)
+        inspectors.wait(count=1, note="progress", timeout=5)
+        insp_v, insp_r, _ = inspectors._c.pool_info("inspector")
+        assert insp_v != before_v and insp_r == before_r
+        print(f"  state update: inspector revision {before_v} -> {insp_v}", flush=True)
         print(f"  but its roster stayed {insp_r}: the same people are still here", flush=True)
-        print("  a frozen round compares the roster, a cache compares the version", flush=True)
 
 
 def driver() -> int:

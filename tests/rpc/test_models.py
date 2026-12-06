@@ -186,8 +186,8 @@ SERVER = textwrap.dedent(
         def call_count(self) -> int:
             return self.calls
 
-    with tinyray.join("models", "stateful", slot=0, serves=Models()) as me:
-        me.ready()
+    with tinyray.join("models", slot=0, serves=Models()) as me:
+        me.publish(ready=True)
         print("READY", flush=True)
         sys.stdin.readline()
     """
@@ -196,8 +196,8 @@ SERVER = textwrap.dedent(
 
 @pytest.fixture
 def model_peer(registry):
-    with tinyray.join("model-driver", "churn") as me:
-        me.ready()
+    with tinyray.join("model-driver", slot=0) as me:
+        me.publish(ready=True)
         proc = subprocess.Popen(
             [sys.executable, "-c", SERVER],
             stdin=subprocess.PIPE,
@@ -345,7 +345,7 @@ def test_typed_dataclass_rpc_skips_generic_object_graphs(monkeypatch, values):
     server = _serve.MethodServer(Models(), "raw/0#1", host="127.0.0.1")
     handle = tinyray.Handle(
         "raw",
-        {"id": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
+        {"id": 0, "slot": 0, "incarnation": 1, "url": server.url("127.0.0.1"), "ready": True},
         server.methods,
     )
 

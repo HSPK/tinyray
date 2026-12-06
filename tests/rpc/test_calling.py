@@ -34,15 +34,13 @@ SERVER = textwrap.dedent(
         def slow(self, seconds):
             time.sleep(seconds)
             return "done"
-        def echo_big(self, blob):
-            return len(blob)
         def echo(self, value):
             return value
         def _private(self):
             return "should not be reachable"
 
-    me = tinyray.join("collector", "stateful", slot=int(sys.argv[1]), serves=Collector())
-    me.ready()
+    me = tinyray.join("collector", slot=int(sys.argv[1]), serves=Collector())
+    me.publish(ready=True)
     print("READY", flush=True)
     sys.stdin.readline()
     """
@@ -117,8 +115,8 @@ class Peer:
 
 @pytest.fixture
 def peer(registry):
-    me = tinyray.join("driver", "churn")
-    me.ready()
+    me = tinyray.join("driver", slot=0)
+    me.publish(ready=True)
     p = Peer(0)
     tinyray.pool("collector").wait(count=1, timeout=10)
     try:
@@ -200,19 +198,12 @@ def test_stale_tenure_is_fenced_not_silently_accepted(peer):
         stale.assign("x")
 
 
-def test_the_byte_budget_warns_rather_than_refuses(peer):
-    """1 MB 是提示线不是闸门：超了要出声，但不能把调用打断。
-
-    还要指对地方。警告一开始是在 _prepare 里发的，那比 invoke 深一层，
-    stacklevel 就差了一格 —— 指到 _rpc.py 自己身上，而不是应用写的那一行。
-    "有没有警告"验不出这个，所以这里连位置一起钉住。
-    """
-    with pytest.warns(tinyray.OversizeWarning, match="past the") as seen:
-        assert peer.echo_big("x" * (1 << 21)) == (1 << 21)
-    assert seen[0].filename == __file__, (
-        f"警告指向 {seen[0].filename}:{seen[0].lineno}，应该指向调用它的那一行"
-    )
-    assert peer.echo_big("x" * 1000) == 1000
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_large_rpc_round_trips_without_a_warning(peer):
+    payload = b"x" * (2 << 20)
+    assert peer.echo(payload) == payload
+    async_peer = tinyray.apool(peer.pool).slot(peer.slot)
+    assert asyncio.run(async_peer.echo(payload)) == payload
 
 
 def test_timeout_is_a_modifier_so_it_cannot_collide(peer):
@@ -360,8 +351,8 @@ def test_it_is_native_framed_messagepack(peer):
 
 
 def test_a_member_without_serves_advertises_nothing(registry):
-    me = tinyray.join("quiet", "churn")
-    me.ready()
+    me = tinyray.join("quiet", slot=0)
+    me.publish(ready=True)
     h = tinyray.pool("quiet").wait(count=1, timeout=10)[0]
     assert h.url is None
     with pytest.raises(AttributeError, match="no methods"):

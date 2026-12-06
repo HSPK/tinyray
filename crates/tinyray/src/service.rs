@@ -1,3 +1,4 @@
+use crate::decode_msgpack;
 use async_trait::async_trait;
 use rmpv::Value as MsgpackValue;
 use serde::de::DeserializeOwned;
@@ -9,11 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tinyray_proto::rpc::{RpcError, RpcOperation, RpcStatus, MAX_RPC_REQUEST_ID_BYTES};
 use tokio::sync::Notify;
-
-use crate::blob::{
-    blob_decode_session, decode_with_blob_session, encode_with_blob_owners, BlobDecodeSession,
-    BlobRef,
-};
 
 #[derive(Clone, Default)]
 pub struct CancellationToken {
@@ -78,8 +74,6 @@ pub struct ServiceResponse {
     pub error: Option<RpcError>,
     pub batch_index: Option<u16>,
     pub completed: Option<u16>,
-    #[doc(hidden)]
-    pub blob_owners: Vec<BlobRef>,
 }
 
 impl ServiceResponse {
@@ -90,18 +84,6 @@ impl ServiceResponse {
             error: None,
             batch_index: None,
             completed: None,
-            blob_owners: Vec::new(),
-        }
-    }
-
-    pub fn success_with_blob_owners(payload: Vec<u8>, blob_owners: Vec<BlobRef>) -> Self {
-        Self {
-            status: RpcStatus::Success,
-            payload,
-            error: None,
-            batch_index: None,
-            completed: None,
-            blob_owners,
         }
     }
 
@@ -113,7 +95,6 @@ impl ServiceResponse {
             error: Some(error.into_rpc()),
             batch_index: None,
             completed: None,
-            blob_owners: Vec::new(),
         }
     }
 }
@@ -216,12 +197,8 @@ pub trait Service: Send + Sync + 'static {
 
 #[async_trait]
 trait Handler: Send + Sync {
-    async fn call(
-        &self,
-        context: CallContext,
-        payload: Arc<[u8]>,
-        session: BlobDecodeSession,
-    ) -> Result<ServicePayload, ServiceError>;
+    async fn call(&self, context: CallContext, payload: Arc<[u8]>)
+        -> Result<Vec<u8>, ServiceError>;
 }
 
 struct HandlerFn<F>(F);
@@ -229,22 +206,16 @@ struct HandlerFn<F>(F);
 #[async_trait]
 impl<F, Fut> Handler for HandlerFn<F>
 where
-    F: Fn(CallContext, Arc<[u8]>, BlobDecodeSession) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<ServicePayload, ServiceError>> + Send,
+    F: Fn(CallContext, Arc<[u8]>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Vec<u8>, ServiceError>> + Send,
 {
     async fn call(
         &self,
         context: CallContext,
         payload: Arc<[u8]>,
-        session: BlobDecodeSession,
-    ) -> Result<ServicePayload, ServiceError> {
-        (self.0)(context, payload, session).await
+    ) -> Result<Vec<u8>, ServiceError> {
+        (self.0)(context, payload).await
     }
-}
-
-struct ServicePayload {
-    bytes: Vec<u8>,
-    blob_owners: Vec<BlobRef>,
 }
 
 #[derive(Default)]
@@ -267,25 +238,8 @@ impl Router {
         F: Fn(CallContext, Arc<[u8]>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>, ServiceError>> + Send + 'static,
     {
-        let handler = Arc::new(handler);
-        self.raw_internal(name.into(), move |context, payload, _session| {
-            let handler = handler.clone();
-            async move {
-                handler(context, payload).await.map(|bytes| ServicePayload {
-                    bytes,
-                    blob_owners: Vec::new(),
-                })
-            }
-        })?;
+        self.insert(name.into(), Arc::new(HandlerFn(handler)))?;
         Ok(self)
-    }
-
-    fn raw_internal<F, Fut>(&mut self, name: String, handler: F) -> Result<(), ServiceError>
-    where
-        F: Fn(CallContext, Arc<[u8]>, BlobDecodeSession) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ServicePayload, ServiceError>> + Send + 'static,
-    {
-        self.insert(name, Arc::new(HandlerFn(handler)))
     }
 
     pub fn typed<Req, Res, F, Fut>(
@@ -300,18 +254,16 @@ impl Router {
         Fut: Future<Output = Result<Res, ServiceError>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.raw_internal(name.into(), move |context, payload, session| {
+        self.raw(name, move |context, payload| {
             let handler = handler.clone();
             async move {
-                let request = decode_with_blob_session::<Req>(&payload, &session)
+                let request = decode_msgpack::<Req>(&payload)
                     .map_err(|error| ServiceError::CallerFault(error.to_string()))?;
                 let response = handler(context, request).await?;
-                let (bytes, blob_owners) = encode_with_blob_owners(&response)
-                    .map_err(|error| ServiceError::Internal(error.to_string()))?;
-                Ok(ServicePayload { bytes, blob_owners })
+                rmp_serde::to_vec_named(&response)
+                    .map_err(|error| ServiceError::Internal(error.to_string()))
             }
-        })?;
-        Ok(self)
+        })
     }
 
     pub fn typed_arg<Req, Res, F, Fut>(
@@ -326,10 +278,10 @@ impl Router {
         Fut: Future<Output = Result<Res, ServiceError>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.raw_internal(name.into(), move |context, payload, session| {
+        self.raw(name, move |context, payload| {
             let handler = handler.clone();
             async move {
-                let request: OneArg<Req> = decode_with_blob_session(&payload, &session)
+                let request: OneArg<Req> = decode_msgpack(&payload)
                     .map_err(|error| ServiceError::CallerFault(error.to_string()))?;
                 if !request.kwargs.is_empty() || request.args.len() != 1 {
                     return Err(ServiceError::CallerFault(
@@ -337,12 +289,10 @@ impl Router {
                     ));
                 }
                 let response = handler(context, request.args.into_iter().next().unwrap()).await?;
-                let (bytes, blob_owners) = encode_with_blob_owners(&response)
-                    .map_err(|error| ServiceError::Internal(error.to_string()))?;
-                Ok(ServicePayload { bytes, blob_owners })
+                rmp_serde::to_vec_named(&response)
+                    .map_err(|error| ServiceError::Internal(error.to_string()))
             }
-        })?;
-        Ok(self)
+        })
     }
 
     pub fn typed_no_args<Res, F, Fut>(
@@ -356,10 +306,10 @@ impl Router {
         Fut: Future<Output = Result<Res, ServiceError>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.raw_internal(name.into(), move |context, payload, session| {
+        self.raw(name, move |context, payload| {
             let handler = handler.clone();
             async move {
-                let request: NoArgs = decode_with_blob_session(&payload, &session)
+                let request: NoArgs = decode_msgpack(&payload)
                     .map_err(|error| ServiceError::CallerFault(error.to_string()))?;
                 if !request.args.is_empty() || !request.kwargs.is_empty() {
                     return Err(ServiceError::CallerFault(
@@ -367,12 +317,10 @@ impl Router {
                     ));
                 }
                 let response = handler(context).await?;
-                let (bytes, blob_owners) = encode_with_blob_owners(&response)
-                    .map_err(|error| ServiceError::Internal(error.to_string()))?;
-                Ok(ServicePayload { bytes, blob_owners })
+                rmp_serde::to_vec_named(&response)
+                    .map_err(|error| ServiceError::Internal(error.to_string()))
             }
-        })?;
-        Ok(self)
+        })
     }
 
     fn insert(&mut self, name: String, handler: Arc<dyn Handler>) -> Result<(), ServiceError> {
@@ -399,13 +347,12 @@ impl Router {
         context: CallContext,
         method: &str,
         payload: Arc<[u8]>,
-        session: &BlobDecodeSession,
-    ) -> Result<ServicePayload, ServiceError> {
+    ) -> Result<Vec<u8>, ServiceError> {
         let handler = self
             .handlers
             .get(method)
             .ok_or_else(|| ServiceError::MethodNotFound(format!("no method {method:?}")))?;
-        handler.call(context, payload, session.clone()).await
+        handler.call(context, payload).await
     }
 
     async fn batch(
@@ -414,8 +361,7 @@ impl Router {
         check: &(dyn Fn() -> Result<(), ServiceError> + Sync),
     ) -> ServiceResponse {
         let expected = request.batch_len.unwrap_or_default() as usize;
-        let session = blob_decode_session();
-        let envelope: BatchEnvelope = match decode_with_blob_session(&request.payload, &session) {
+        let envelope: BatchEnvelope = match decode_msgpack(&request.payload) {
             Ok(envelope) => envelope,
             Err(error) => {
                 return ServiceResponse::error(ServiceError::CallerFault(error.to_string()))
@@ -427,19 +373,17 @@ impl Router {
             ));
         }
         let mut completed = Vec::with_capacity(expected);
-        let mut blob_owners = Vec::new();
         for (index, item) in envelope.calls.into_iter().enumerate() {
             if request.context.is_cancelled() {
-                return batch_error(ServiceError::Cancelled, completed, blob_owners, index);
+                return batch_error(ServiceError::Cancelled, completed, index);
             }
             if let Err(error) = check() {
-                return batch_error(error, completed, blob_owners, index);
+                return batch_error(error, completed, index);
             }
             if !public_method(&item.method) {
                 return batch_error(
                     ServiceError::CallerFault("invalid batch method".into()),
                     completed,
-                    blob_owners,
                     index,
                 );
             }
@@ -452,22 +396,20 @@ impl Router {
                     return batch_error(
                         ServiceError::CallerFault(error.to_string()),
                         completed,
-                        blob_owners,
                         index,
                     )
                 }
             };
             let mut context = request.context.clone();
             context.request_id = Arc::from(batch_request_id(&context.request_id, index));
-            match self.call(context, &item.method, payload, &session).await {
+            match self.call(context, &item.method, payload).await {
                 Ok(payload) => {
-                    completed.push(payload.bytes);
-                    blob_owners.extend(payload.blob_owners);
+                    completed.push(payload);
                 }
-                Err(error) => return batch_error(error, completed, blob_owners, index),
+                Err(error) => return batch_error(error, completed, index),
             }
         }
-        ServiceResponse::success_with_blob_owners(raw_array(completed), blob_owners)
+        ServiceResponse::success(raw_array(completed))
     }
 }
 
@@ -496,32 +438,17 @@ impl Service for Router {
                         "call metadata has no method".into(),
                     ));
                 };
-                let session = blob_decode_session();
-                match self
-                    .call(request.context, method, request.payload, &session)
-                    .await
-                {
-                    Ok(payload) => ServiceResponse::success_with_blob_owners(
-                        payload.bytes,
-                        payload.blob_owners,
-                    ),
+                match self.call(request.context, method, request.payload).await {
+                    Ok(payload) => ServiceResponse::success(payload),
                     Err(error) => ServiceResponse::error(error),
                 }
             }
             RpcOperation::Batch => self.batch(request, check).await,
-            RpcOperation::BlobAck => ServiceResponse::error(ServiceError::CallerFault(
-                "blob acknowledgements are transport control frames".into(),
-            )),
         }
     }
 }
 
-fn batch_error(
-    error: ServiceError,
-    completed: Vec<Vec<u8>>,
-    blob_owners: Vec<BlobRef>,
-    index: usize,
-) -> ServiceResponse {
+fn batch_error(error: ServiceError, completed: Vec<Vec<u8>>, index: usize) -> ServiceResponse {
     let status = error.status();
     ServiceResponse {
         status,
@@ -529,7 +456,6 @@ fn batch_error(
         error: Some(error.into_rpc()),
         batch_index: Some(index as u16),
         completed: Some(index as u16),
-        blob_owners,
     }
 }
 

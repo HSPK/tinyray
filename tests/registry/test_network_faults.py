@@ -22,24 +22,26 @@ from tests.support.faulty_net import FaultyProxy
 JOIN_AND_REPORT = textwrap.dedent(
     """
     import sys, time, tinyray
-    seconds = float(sys.argv[1])
-    me = tinyray.join("n", "churn")
-    me.ready(v=1)
+    seconds, name = float(sys.argv[1]), sys.argv[2]
+    me = tinyray.join(name, slot=0)
+    me.publish(dict(v=1), ready=True)
     t0 = time.monotonic()
     while time.monotonic() - t0 < seconds:
-        tinyray.pool("n").all()
+        tinyray.pool(name).all()
         time.sleep(0.05)
     s = me.stats()
-    print(f"{s['beats_ok']} {s['beats_failed']} {len(tinyray.pool('n').all())}")
+    print(f"{s['beats_ok']} {s['beats_failed']} {len(tinyray.pool(name).all())}")
     me.leave()
     """
 )
 
 
-def run_against(proxy: FaultyProxy, seconds: float, timeout: float) -> tuple[int, int, int]:
+def run_against(
+    proxy: FaultyProxy, seconds: float, timeout: float, *, pool: str = "n"
+) -> tuple[int, int, int]:
     env = dict(os.environ, TINYRAY_REGISTRY=proxy.endpoint)
     out = subprocess.run(
-        [sys.executable, "-c", JOIN_AND_REPORT, str(seconds)],
+        [sys.executable, "-c", JOIN_AND_REPORT, str(seconds), pool],
         env=env,
         capture_output=True,
         text=True,
@@ -96,7 +98,8 @@ def test_a_lossy_link_still_lets_a_member_start(registry):
         try:
             # run_against 已经断言了退出码 —— join() 抛 Unreachable 就是失败。
             # 不断言"能看见自己"：ready() 要等下一拍才生效，那是另一件事的时序。
-            ok, failed, _ = run_against(proxy, seconds=3, timeout=90)
+            # A dropped goodbye in one trial must not reserve the next trial's slot.
+            ok, failed, _ = run_against(proxy, seconds=3, timeout=90, pool=f"n-{seed}")
             assert failed > 0, f"seed={seed} 没丢到包，等于没测"
             assert ok >= 1, f"seed={seed} 一拍都没落地却返回了成功"
         except AssertionError as e:
@@ -112,8 +115,8 @@ BLACKHOLE_PROBE = textwrap.dedent(
     """
     import sys, time, tinyray
     flag, seconds = sys.argv[1], float(sys.argv[2])
-    me = tinyray.join("n", "churn")
-    me.ready()
+    me = tinyray.join("n", slot=0)
+    me.publish(ready=True)
     time.sleep(1.0)
     before = me.stats()
     open(flag, "w").write("GO")
@@ -187,8 +190,8 @@ def test_calls_are_bounded_when_the_far_side_stops_answering(registry):
     """A call to a black hole must fail on its own budget, not hang."""
     import tinyray
 
-    me = tinyray.join("client", "churn")
-    me.ready()
+    me = tinyray.join("client", slot=0)
+    me.publish(ready=True)
     try:
         black_hole = tinyray.Handle(
             "svc",
@@ -223,7 +226,7 @@ def test_the_first_beat_deadline_survives_a_lossy_link(registry):
     for seed in range(200, 200 + launches):
         proxy = FaultyProxy(registry.endpoint, drop_rate=0.4, seed=seed)
         try:
-            run_against(proxy, seconds=1, timeout=120)
+            run_against(proxy, seconds=1, timeout=120, pool=f"n-{seed}")
         except AssertionError as e:
             failures.append(f"seed={seed}: {e}"[-600:])
         finally:
@@ -238,7 +241,7 @@ JOIN_AND_WAIT_FOR_SIGINT = textwrap.dedent(
     import sys, tinyray
     print("go", flush=True)
     try:
-        tinyray.join("s", "churn", timeout=60.0)
+        tinyray.join("s", slot=0, timeout=60.0)
     except KeyboardInterrupt:
         sys.exit(3)
     sys.exit(4)
@@ -250,7 +253,7 @@ TIMED_JOIN = textwrap.dedent(
     """
     import sys, time, tinyray
     t0 = time.monotonic()
-    m = tinyray.join("l", "churn", timeout=30.0)
+    m = tinyray.join(sys.argv[1], slot=0, timeout=30.0)
     print(f"{time.monotonic() - t0:.2f}", flush=True)
     m.leave()
     """
@@ -284,7 +287,7 @@ def test_the_first_beat_is_retried_rather_than_waited_out(registry):
         try:
             env = dict(os.environ, TINYRAY_REGISTRY=proxy.endpoint)
             out = subprocess.run(
-                [sys.executable, "-c", TIMED_JOIN],
+                [sys.executable, "-c", TIMED_JOIN, f"l-{seed}"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -318,7 +321,7 @@ def test_join_returns_when_the_loop_registers_not_when_the_first_beat_gives_up(r
         env = dict(os.environ, TINYRAY_REGISTRY=proxy.endpoint)
         opener.start()
         out = subprocess.run(
-            [sys.executable, "-c", TIMED_JOIN],
+            [sys.executable, "-c", TIMED_JOIN, "l"],
             env=env,
             capture_output=True,
             text=True,

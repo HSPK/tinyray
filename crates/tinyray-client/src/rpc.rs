@@ -1,4 +1,3 @@
-use crate::blob::PyBlobRef;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -285,17 +284,6 @@ fn validate_request(request: &RpcRequest) -> Result<(), String> {
                 ));
             }
         }
-        RpcOperation::BlobAck => {
-            if request.method.is_some()
-                || request.batch_len.is_some()
-                || !request.caller.is_empty()
-                || request.caller_seated.is_some()
-                || !request.target.is_empty()
-                || !request.payload.is_empty()
-            {
-                return Err("BlobRef acknowledgement carries only a request id".into());
-            }
-        }
     }
     Ok(())
 }
@@ -321,17 +309,6 @@ fn make_request(
     request.caller_seated = caller_seated;
     validate_request(&request)?;
     Ok(request)
-}
-
-fn clone_blob_owners(
-    py: Python<'_>,
-    owners: Option<Vec<Py<PyBlobRef>>>,
-) -> PyResult<Vec<tinyray::BlobRef>> {
-    owners
-        .unwrap_or_default()
-        .into_iter()
-        .map(|owner| owner.bind(py).borrow().clone_inner())
-        .collect()
 }
 
 #[pyclass]
@@ -384,7 +361,7 @@ impl Drop for RpcCallTicket {
 
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None, caller_seated=None))]
+#[pyo3(signature = (endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, caller_seated=None))]
 fn rpc_call_sync(
     py: Python<'_>,
     endpoint: String,
@@ -396,10 +373,8 @@ fn rpc_call_sync(
     timeout_ms: u64,
     method: Option<String>,
     batch_len: Option<u16>,
-    blob_owners: Option<Vec<Py<PyBlobRef>>>,
     caller_seated: Option<bool>,
 ) -> PyResult<RpcOutcome> {
-    let blob_owners = clone_blob_owners(py, blob_owners)?;
     let request = make_request(
         request_id,
         caller,
@@ -416,19 +391,14 @@ fn rpc_call_sync(
     let global = current_global().map_err(PyRuntimeError::new_err)?;
     let client = global.client.clone();
     let outcome = py.allow_threads(move || {
-        client.request_with_blob_owners(
-            request,
-            endpoint,
-            Duration::from_millis(timeout_ms),
-            blob_owners,
-        )
+        client.request(request, endpoint, Duration::from_millis(timeout_ms))
     });
     Ok(RpcOutcome::from_result(outcome))
 }
 
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (loop_, callback, endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, blob_owners=None, caller_seated=None))]
+#[pyo3(signature = (loop_, callback, endpoint, request_id, caller, target, payload, timeout_ms, method=None, batch_len=None, caller_seated=None))]
 fn rpc_call_async(
     loop_: Py<PyAny>,
     callback: Py<PyAny>,
@@ -441,10 +411,8 @@ fn rpc_call_async(
     timeout_ms: u64,
     method: Option<String>,
     batch_len: Option<u16>,
-    blob_owners: Option<Vec<Py<PyBlobRef>>>,
     caller_seated: Option<bool>,
 ) -> PyResult<RpcCallTicket> {
-    let blob_owners = Python::with_gil(|py| clone_blob_owners(py, blob_owners))?;
     let request = make_request(
         request_id,
         caller,
@@ -467,11 +435,10 @@ fn rpc_call_async(
         } else {
             RpcOutcome::from_result(
                 client
-                    .request_with_blob_owners_cancellable_async(
+                    .request_cancellable_async(
                         request,
                         endpoint,
                         Duration::from_millis(timeout_ms),
-                        blob_owners,
                         task_cancellation.clone(),
                     )
                     .await,
@@ -595,7 +562,6 @@ impl tinyray::Service for PythonService {
         let operation = match request.operation {
             RpcOperation::Call => "call",
             RpcOperation::Batch => "batch",
-            RpcOperation::BlobAck => "blob_ack",
         };
         let method = request.method;
         let payload = request.payload;
@@ -619,7 +585,6 @@ impl tinyray::Service for PythonService {
                         String::new(),
                         None,
                         None,
-                        Vec::new(),
                     ));
                 }
                 callback
@@ -642,7 +607,6 @@ impl tinyray::Service for PythonService {
                             String,
                             Option<u16>,
                             Option<u16>,
-                            Vec<Py<PyBlobRef>>,
                         )>()
                     })
                     .map(
@@ -654,13 +618,8 @@ impl tinyray::Service for PythonService {
                             traceback,
                             batch_index,
                             completed,
-                            blob_owners,
                         )| {
-                            let blob_owners = blob_owners
-                                .into_iter()
-                                .map(|owner| owner.bind(py).borrow().clone_inner())
-                                .collect::<PyResult<Vec<_>>>()?;
-                            Ok((
+                            (
                                 status,
                                 payload.to_vec(),
                                 error_type,
@@ -668,11 +627,9 @@ impl tinyray::Service for PythonService {
                                 traceback,
                                 batch_index,
                                 completed,
-                                blob_owners,
-                            ))
+                            )
                         },
                     )
-                    .and_then(|result| result)
                     .map_err(|error| error.to_string())
             })
         })
@@ -688,8 +645,7 @@ impl tinyray::Service for PythonService {
                 )))
             }
         };
-        let (status, payload, error_type, message, traceback, batch_index, completed, blob_owners) =
-            result;
+        let (status, payload, error_type, message, traceback, batch_index, completed) = result;
         let Some(status) = status_from_code(status) else {
             return tinyray::ServiceResponse::error(tinyray::ServiceError::Internal(format!(
                 "Python returned unknown RPC status {status}"
@@ -702,7 +658,6 @@ impl tinyray::Service for PythonService {
                 .then(|| RpcError::new(error_type, message, traceback)),
             batch_index,
             completed,
-            blob_owners,
         }
     }
 }
@@ -811,8 +766,6 @@ impl SharedRpcServer {
             ("frames_in_flight".into(), stats.frames_in_flight as u64),
             ("small_frame_bytes".into(), stats.small_frame_bytes as u64),
             ("bulk_frame_bytes".into(), stats.bulk_frame_bytes as u64),
-            ("unacked_blob_refs".into(), stats.unacked_blob_refs as u64),
-            ("unacked_blob_bytes".into(), stats.unacked_blob_bytes as u64),
         ])
     }
 }
