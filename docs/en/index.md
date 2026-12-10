@@ -63,7 +63,7 @@ safe to run twice.
 
 ## Status
 
-**0.21.0** ([PyPI](https://pypi.org/project/tinyray/)) removes `max_concurrency`;
+**0.22.0** ([PyPI](https://pypi.org/project/tinyray/)) removes fixed RPC resource quotas;
 RPC methods own their business concurrency control. It uses `publish()` for member
 state and readiness, and `watch()` for roster changes. RPC carries ordinary
 MessagePack payloads; `BlobRef` is no longer supported. Wheels target

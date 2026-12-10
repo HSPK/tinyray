@@ -15,7 +15,7 @@ import tinyray
 from tinyray import _rpc
 from tinyray._errors import BatchError, Fenced, NotDelivered, OutcomeUnknown, RemoteError
 from tinyray._msgpack import dumps, loads
-from tinyray._rpc import MAX_BATCH, Call, abatch, batch
+from tinyray._rpc import Call, abatch, batch
 from tinyray._serve import CallContext, MethodServer
 
 from tests.support.rpc_wire import frame, recv_reply
@@ -228,19 +228,16 @@ def test_real_signatures_and_stable_derived_context_ids(served, send_batch):
     assert service.contexts[-1][1] not in {"reconcile-42:0", "reconcile-42:2"}
 
 
-@pytest.mark.parametrize("length", [196, 197, 199, 200])
-def test_derived_ids_fit_the_pin_limit_are_unique_and_repeat_stably(length):
+@pytest.mark.parametrize("length", [200, 9000])
+def test_derived_ids_preserve_long_roots_and_repeat_stably(length):
     root = "r" * length
-    ids = [_rpc._batch_request_id(root, index) for index in range(MAX_BATCH)]
-    assert len(set(ids)) == MAX_BATCH
-    assert ids == [_rpc._batch_request_id(root, index) for index in range(MAX_BATCH)]
+    ids = [_rpc._batch_request_id(root, index) for index in range(129)]
+    assert len(set(ids)) == 129
+    assert ids == [_rpc._batch_request_id(root, index) for index in range(129)]
     for index, derived in enumerate(ids):
-        assert len(derived) <= 200
-        assert derived.endswith(f":{index}")
+        assert derived == f"{root}:{index}"
         with tinyray.request_id(derived):
             assert _rpc._request_id() == derived
-        if len(root) + len(f":{index}") <= 200:
-            assert derived == f"{root}:{index}"
 
 
 def test_long_roots_with_a_shared_prefix_have_distinct_derived_ids():
@@ -249,9 +246,9 @@ def test_long_roots_with_a_shared_prefix_have_distinct_derived_ids():
     assert _rpc._batch_request_id(first, 0) != _rpc._batch_request_id(second, 0)
 
 
-def test_max_length_batch_ids_can_be_forwarded_as_single_call_ids(served, send_batch):
+def test_long_batch_ids_can_be_forwarded_as_single_call_ids(served, send_batch):
     service, _, handle = served
-    root = "r" * 200
+    root = "r" * 9000
     with tinyray.request_id(root):
         assert send_batch(handle, [Call("record", (1,)), Call("record", (2,))]) == [1, 2]
     derived = [request_id for _, request_id in service.contexts]
@@ -445,23 +442,30 @@ def test_invalid_call_descriptors_fail_locally(kwargs, error):
         Call(**kwargs)
 
 
-def test_invalid_or_oversized_batches_do_not_contact_a_handle(send_batch):
+def test_invalid_and_empty_batches_do_not_contact_a_handle(send_batch):
     with pytest.raises(TypeError, match="Call"):
         send_batch(object(), [Call("echo"), {}])
-    with pytest.raises(ValueError, match=str(MAX_BATCH)):
-        send_batch(object(), (Call("echo") for _ in range(MAX_BATCH + 1)))
     assert send_batch(object(), []) == []
 
 
-def test_the_batch_limit_is_inclusive_and_empty_batches_are_local(served, send_batch):
+def test_batches_can_exceed_the_former_limit_and_empty_batches_are_local(served, send_batch):
     service, server, handle = served
     assert send_batch(handle, []) == []
     assert server.counters.snapshot()["calls"] == 0
-    assert send_batch(handle, [Call("record", (i,)) for i in range(MAX_BATCH)]) == list(
-        range(MAX_BATCH)
-    )
-    assert service.events == list(range(MAX_BATCH))
+    assert send_batch(handle, [Call("record", (i,)) for i in range(129)]) == list(range(129))
+    assert service.events == list(range(129))
     assert _settled(server)["calls"] == 1
+
+
+def test_batch_failure_indices_can_exceed_u16(served, send_batch):
+    _, _, handle = served
+    count = 65_536
+    calls = [Call("echo", (1,))] * count + [Call("boom")]
+    with pytest.raises(BatchError) as caught:
+        send_batch(handle, calls, timeout=30)
+    assert caught.value.failed_index == count
+    assert caught.value.completed_results == [1] * count
+    assert isinstance(caught.value.cause, RemoteError)
 
 
 @pytest.mark.parametrize(
@@ -509,22 +513,22 @@ def test_malformed_messagepack_batch_is_a_caller_fault(served, body):
     assert _settled(server)["failed"] == 1
 
 
-def test_wire_batch_metadata_limit_and_empty_batch(served):
+def test_wire_large_batch_and_empty_batch(served):
     service, server, handle = served
     reply = _wire_batch(
         handle,
-        {"calls": [_item()] * (MAX_BATCH + 1)},
-        batch_len=MAX_BATCH + 1,
+        {"calls": [_item()] * 129},
+        batch_len=129,
     )
-    assert reply["status"] == "malformed_protocol"
-    assert service.events == []
-    assert server.counters.snapshot()["calls"] == 0
+    assert reply["status"] == "success"
+    assert len(service.events) == 129
+    assert server.counters.snapshot()["calls"] == 1
 
     reply = _wire_batch(handle, {"calls": []}, batch_len=0, request_id="empty")
     assert reply["status"] == "success"
     assert loads(reply["body"]) == []
     stats = _settled(server)
-    assert stats["calls"] == 1
+    assert stats["calls"] == 2
     assert stats["failed"] == 0
 
 

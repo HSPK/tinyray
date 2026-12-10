@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import closing
 
 import msgspec
 import pytest
@@ -21,7 +21,7 @@ import tinyray
 from tinyray._msgpack import dumps, loads
 from tinyray._serve import MethodServer
 
-from tests.support.rpc_wire import MAX_FRAME, frame, recv_frame, recv_reply, request
+from tests.support.rpc_wire import frame, recv_frame, recv_reply, request
 
 
 class Service:
@@ -34,6 +34,9 @@ class Service:
 
     def echo(self, value: int) -> int:
         self.calls += 1
+        return value
+
+    def echo_bytes(self, value: bytes) -> bytes:
         return value
 
     def caller(self, ctx: tinyray.CallContext):
@@ -135,6 +138,7 @@ def test_http_bytes_are_protocol_data_not_an_http_listener(served):
     service, _, handle = served
     with _connect(handle.url) as connection:
         connection.sendall(b"POST /call/ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        connection.shutdown(socket.SHUT_WR)
         reply = recv_reply(connection)
     assert reply["status"] == "malformed_protocol"
     assert service.calls == 0
@@ -145,11 +149,11 @@ def test_http_bytes_are_protocol_data_not_an_http_listener(served):
     [
         b"\x00\x00",
         b"\x00\x00\x00\x00",
-        struct.pack(">I", MAX_FRAME + 1),
+        struct.pack(">I", (32 << 20) + 1),
         struct.pack(">I", 1) + b"\xc1",
         struct.pack(">I", 20) + b"\x80",
     ],
-    ids=["partial-prefix", "empty", "oversized", "malformed-msgpack", "truncated-body"],
+    ids=["partial-prefix", "empty", "large-truncated", "malformed-msgpack", "truncated-body"],
 )
 def test_bad_frames_get_a_protocol_error_and_close(served, raw):
     service, _, handle = served
@@ -172,9 +176,10 @@ def test_bad_frames_get_a_protocol_error_and_close(served, raw):
             request_id="bad-batch",
             target="service/0#1",
             method=None,
-            batch_len=129,
+            batch_len=None,
             body=dumps({"calls": []}),
-        ),
+        )
+        | {"op": "batch"},
     ],
 )
 def test_invalid_protocol_metadata_is_correlated_and_never_dispatched(served, envelope):
@@ -299,8 +304,15 @@ def test_sync_calls_return_a_complete_connection_to_the_native_pool(served):
     assert tinyray._tinyray.rpc_debug_state()["idle_connections"] == after_first
 
 
-@pytest.mark.parametrize(("callers", "connections"), [(8, 4), (128, 4)])
-def test_concurrent_calls_scale_to_a_bounded_number_of_connections(served, callers, connections):
+def test_request_and_reply_can_exceed_the_former_32_mib_frame_limit(served):
+    _, _, handle = served
+    payload = b"x" * ((32 << 20) + 1)
+    assert handle.echo_bytes.timeout(10)(payload) == payload
+
+
+@pytest.mark.parametrize("callers", [8, 128])
+def test_concurrent_calls_reuse_a_multiplexed_connection(served, callers):
+    connections = 1
     _, server, handle = served
     tinyray._tinyray.rpc_debug_clear_pools()
     before = tinyray._tinyray.rpc_debug_state()
@@ -327,7 +339,7 @@ def test_concurrent_calls_scale_to_a_bounded_number_of_connections(served, calle
     assert after_fds - before_fds <= connections * 2 + 1
 
 
-def test_idle_connection_cap_is_process_global_not_per_endpoint():
+def test_idle_connection_count_can_exceed_the_former_global_cap():
     servers = []
     tinyray._tinyray.rpc_debug_clear_pools()
     try:
@@ -346,7 +358,7 @@ def test_idle_connection_cap_is_process_global_not_per_endpoint():
                 server.methods,
             )
             assert handle.ping() == "pong"
-        assert tinyray._tinyray.rpc_debug_state()["idle_connections"] == 64
+        assert tinyray._tinyray.rpc_debug_state()["idle_connections"] == 70
     finally:
         for server in servers:
             server.close()
@@ -538,9 +550,9 @@ def test_reply_protocol_mismatch_is_unknown_and_discards_the_connection():
         b"\x00\x00",
         struct.pack(">I", 20) + b"\x80",
         struct.pack(">I", 1) + b"\xc1",
-        struct.pack(">I", MAX_FRAME + 1),
+        struct.pack(">I", (32 << 20) + 1),
     ],
-    ids=["truncated-prefix", "truncated-body", "malformed", "oversized"],
+    ids=["truncated-prefix", "truncated-body", "malformed", "large-truncated"],
 )
 def test_bad_replies_are_unknown_and_never_reused(bad_reply):
     def handler(peer: FakePeer) -> None:
@@ -601,15 +613,17 @@ def test_sync_timeout_removes_only_its_waiter_and_discards_the_late_reply():
 
 
 def test_async_cancellation_discards_only_its_waiter_and_late_reply():
+    total = 300
     received = threading.Event()
 
     def handler(peer: FakePeer) -> None:
         with peer.accept() as connection:
-            first = _read_request(connection)
+            cancelled = [_read_request(connection) for _ in range(total)]
             received.set()
             second = _read_request(connection)
             connection.sendall(_success(second["id"], "second"))
-            connection.sendall(_success(first["id"], "late"))
+            for envelope in cancelled:
+                connection.sendall(_success(envelope["id"], "late"))
             third = _read_request(connection)
             connection.sendall(_success(third["id"], "third"))
 
@@ -627,11 +641,12 @@ def test_async_cancellation_discards_only_its_waiter_and_late_reply():
             },
             ("ping",),
         )
-        pending = asyncio.create_task(handle.ping())
-        assert await asyncio.to_thread(received.wait, 1)
-        pending.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await pending
+        pending = [asyncio.create_task(handle.ping()) for _ in range(total)]
+        assert await asyncio.to_thread(received.wait, 5)
+        for task in pending:
+            task.cancel()
+        outcomes = await asyncio.gather(*pending, return_exceptions=True)
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
         assert tinyray._tinyray.rpc_debug_state()["in_flight"] == 0
         assert await handle.ping() == "second"
         assert await handle.ping() == "third"
@@ -707,7 +722,7 @@ def test_ordinary_raw_128_way_multiplexing_keeps_frame_boundaries(served):
         gate.wait()
         for future in futures:
             future.result(timeout=60)
-    assert tinyray._tinyray.rpc_debug_state()["connections"] <= 4
+    assert tinyray._tinyray.rpc_debug_state()["connections"] == 1
 
 
 def test_malformed_reply_poisons_every_in_flight_request_and_reconnects():
@@ -746,31 +761,16 @@ def test_malformed_reply_poisons_every_in_flight_request_and_reconnects():
     assert peer.accepted == 2
 
 
-def test_endpoint_multiplexing_limit_refuses_locally_without_polling():
+def test_async_calls_can_exceed_former_endpoint_and_client_limits():
+    total = 640
     accepted = threading.Event()
 
     def handler(peer: FakePeer) -> None:
-        with ExitStack() as stack:
-            connections = [stack.enter_context(peer.accept()) for _ in range(4)]
-            count = 0
-            lock = threading.Lock()
-
-            def drain(connection) -> None:
-                nonlocal count
-                while True:
-                    try:
-                        _read_request(connection)
-                    except (EOFError, OSError):
-                        return
-                    with lock:
-                        count += 1
-                        if count == 256:
-                            accepted.set()
-
-            for connection in connections:
-                threading.Thread(target=drain, args=(connection,), daemon=True).start()
-            assert accepted.wait(2)
-            time.sleep(0.2)
+        with peer.accept() as connection:
+            requests = [_read_request(connection) for _ in range(total)]
+            accepted.set()
+            for envelope in reversed(requests):
+                connection.sendall(_success(envelope["id"], "ok"))
 
     peer = FakePeer(handler)
     handle = tinyray.AsyncHandle(
@@ -785,22 +785,13 @@ def test_endpoint_multiplexing_limit_refuses_locally_without_polling():
         ("ping",),
     )
 
-    async def drive() -> list[BaseException]:
-        outcomes = await asyncio.gather(
-            *(handle.ping.timeout(2)() for _ in range(257)),
-            return_exceptions=True,
-        )
-        return [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    async def drive() -> list[str]:
+        return await asyncio.gather(*(handle.ping.timeout(10)() for _ in range(total)))
 
-    errors = asyncio.run(drive())
+    assert asyncio.run(drive()) == ["ok"] * total
     assert accepted.wait(2)
-    assert len(errors) == 257
-    refused = [error for error in errors if isinstance(error, tinyray.NotDelivered)]
-    unknown = [error for error in errors if isinstance(error, tinyray.OutcomeUnknown)]
-    assert len(refused) == 1
-    assert len(unknown) == 256
     peer.join()
-    assert peer.accepted == 4
+    assert peer.accepted == 1
 
 
 @pytest.mark.parametrize("kind", ["unknown", "duplicate"])

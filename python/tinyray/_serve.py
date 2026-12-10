@@ -19,7 +19,7 @@ import msgspec
 
 from . import _tinyray as _native
 from ._msgpack import convert, convert_msgpack, dumps, is_model_type, loads
-from ._rpc import MAX_BATCH, _batch_request_id, _identity_parts
+from ._rpc import _batch_request_id, _identity_parts
 
 
 class CallContext:
@@ -536,12 +536,6 @@ class _Dispatch:
                 _native.RPC_STATUS_MALFORMED_PROTOCOL,
                 error_type="ProtocolError",
                 message="batch metadata does not match the application payload",
-            )
-        if len(calls) > MAX_BATCH:
-            return _reply(
-                _native.RPC_STATUS_CALLER_FAULT,
-                error_type="ValueError",
-                message=f"a batch can contain at most {MAX_BATCH} calls",
             )
         for item in calls:
             if not isinstance(item, dict) or set(item) != {"method", "args", "kwargs"}:

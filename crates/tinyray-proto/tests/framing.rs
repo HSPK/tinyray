@@ -96,6 +96,17 @@ async fn clean_eof_is_distinct_from_truncated_prefix_and_body() {
 }
 
 #[tokio::test]
+async fn an_unbounded_reader_allocates_only_for_bytes_received() {
+    let mut input = u32::MAX.to_be_bytes().to_vec();
+    input.extend_from_slice(&[1, 2]);
+    assert!(matches!(
+        read_frame(&mut input.as_slice(), usize::MAX).await,
+        Err(FrameError::TruncatedBody { expected, received: 2 })
+            if expected == u32::MAX as usize
+    ));
+}
+
+#[tokio::test]
 async fn an_oversized_length_is_rejected_before_waiting_for_a_body() {
     let (mut writer, mut reader) = tokio::io::duplex(8);
     writer

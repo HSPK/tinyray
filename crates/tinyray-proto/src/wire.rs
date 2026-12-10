@@ -236,19 +236,13 @@ pub async fn read_frame_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     length: usize,
 ) -> Result<Vec<u8>, FrameError> {
-    let mut body = vec![0u8; length];
-    let mut received = 0;
-    while received < body.len() {
-        match reader.read(&mut body[received..]).await {
-            Ok(0) => {
-                return Err(FrameError::TruncatedBody {
-                    expected: length,
-                    received,
-                })
-            }
-            Ok(count) => received += count,
-            Err(error) => return Err(FrameError::Io(error)),
-        }
+    let mut body = Vec::new();
+    reader.take(length as u64).read_to_end(&mut body).await?;
+    if body.len() != length {
+        return Err(FrameError::TruncatedBody {
+            expected: length,
+            received: body.len(),
+        });
     }
     Ok(body)
 }

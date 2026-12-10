@@ -15,8 +15,8 @@ one in `python/tinyray/`.
 | `tinyray.pool(name)` | Get a `Pool` |
 | `tinyray.apool(name)` | Get an `AsyncPool` (its methods return awaitables) |
 | `tinyray.Call(method, args=(), kwargs=None)` | Describe one item in an RPC batch |
-| `tinyray.batch(handle, calls, timeout=30.0)` | Execute an ordered batch on one member |
-| `tinyray.abatch(handle, calls, timeout=30.0)` | Await the same batch operation |
+| `tinyray.batch(handle, calls, timeout=None)` | Execute an ordered batch on one member |
+| `tinyray.abatch(handle, calls, timeout=None)` | Await the same batch operation |
 | `tinyray.__version__` | The installed version |
 | `tinyray.MAX_STATE` | The hard cap on state, 16 KB |
 | `tinyray.FIRST_BEAT_S` | The default for `join(timeout=)`, 30 seconds |
@@ -145,8 +145,8 @@ This process's own registration.
 
 Use `in_flight`, `peak_in_flight`, and `busy_ms` to observe serving load.
 Applications control concurrency inside their RPC methods, for example with
-a semaphore; tinyray adds no handler concurrency limit. Client in-flight and
-transport resource limits still apply.
+a semaphore; RPC adds no fixed handler, in-flight, connection, frame-size,
+or batch-size quotas.
 
 ### Publishing state
 
@@ -194,7 +194,7 @@ publication ordering so that a delayed request cannot roll back that update.
 
 !!! note "State has a hard cap"
     The registry's compact UTF-8 JSON encoding must fit in 16 KiB
-    (`tinyray.MAX_STATE` bytes). It is not the same as the RPC size limit:
+    (`tinyray.MAX_STATE` bytes). Unlike an RPC payload,
     state is copied to **every subscriber**, measured at 6 MB reaching 20
     subscribers as 120 MB. This limit protects other people.
 
@@ -552,20 +552,16 @@ remain unchanged.
 
 ```python
 h.assign("task")  # call it
-h.assign.timeout(5.0)("task")  # this call's timeout; 30 seconds by default
+h.assign.timeout(5.0)("task")  # explicit timeout; no call deadline by default
 h.pull_job.returns(AgentJob)()  # restore the MessagePack result as an AgentJob
 ```
 
 `url` is a bare `host:port`. Method connections are persistent and
-multiplexed: one connection has one serialized frame writer, one reply reader,
-and up to 128 correlated requests in flight. Replies may arrive in any order.
-An endpoint admits at most 256 local calls across at most four connections;
-the process admits 512 calls and 256 client connections in total, with at most
-64 idle connections retained. Selection is least-loaded, and another endpoint
-connection is opened when every existing connection already has two reserved
-calls, until the four-connection cap. This keeps shallow writer/reader queues
-at ordinary concurrency without reverting to one socket per call. Every frame
-is a big-endian `u32` length followed by one MessagePack map:
+multiplexed: one connection has one serialized frame writer and one reply
+reader. Replies are correlated by request ID and may arrive in any order.
+Existing connections are reused without scaling by call count. There are no
+fixed connection, pool, or in-flight call quotas. Every frame is a big-endian
+`u32` length followed by one MessagePack map:
 
 Python and embedded Rust calls use this same public `tinyray::Client`
 implementation. The PyO3 layer only adapts Python values, completion delivery,
@@ -581,28 +577,25 @@ reply = {v: 1, id, status, body: bytes, error?, batch_index?, completed?}
 `body` is opaque to Rust and contains one separately encoded application
 value. Reply statuses are `success`, `method_not_found`, `fenced`,
 `caller_fault`, `concurrency_refused`, `remote_error`,
-`malformed_protocol`, and `internal`. Malformed, truncated, oversized,
+`malformed_protocol`, and `internal`. Malformed, truncated,
 duplicate, or unknown reply IDs poison that connection and fail every
 remaining request according to whether its frame completed. A timed-out or
 cancelled request whose complete frame was written removes only its waiter;
 its known late reply is discarded without poisoning unrelated calls. There
-is no HTTP/JSON listener or compatibility fallback. Method frames have a hard
-32 MiB cap, checked from the length prefix before body allocation. Connection
-and in-flight frame counts have process-global and per-server limits.
-Concurrent request and reply frames have no aggregate byte limit.
-Receive slots are released after decoding, not held for the handler lifetime,
-so the 128 per-server and 512 process-wide receive slots do not cap handler
-concurrency. Native `frames_in_flight` counts frames being received/decoded;
-`in_flight` counts handlers. A full reply queue waits asynchronously, interrupted
-by server or connection shutdown, instead of disconnecting multiplexed calls.
+is no HTTP/JSON listener or compatibility fallback. Method frame sizes have
+no additional quota beyond the wire format's `u32` length representation.
+Receive buffers grow with bytes actually received, not the declared length.
+Frames need no admission slots; replies are encoded once and written directly.
+Native `frames_in_flight` counts frames being received; `in_flight` counts
+handlers. Memory, file descriptors, and network capacity are constrained by
+the operating system; applications control their request volume.
 RPC methods own their concurrency control. Methods within one batch remain
 sequential without blocking independent calls or other batches.
 
-Client pools reuse a connection for at most 10 idle seconds. The server closes
-a connection after 15 idle seconds when no calls are active, and gives a
-started frame one absolute 15-second prefix/body deadline. The five-second
-margin lets the client discard stale pool entries first while ensuring a
-silent peer never owns a server task forever.
+Client pools clean up connections after 10 idle seconds without interrupting
+in-flight calls. The server has no fixed read or write deadline. Python RPC
+has no call deadline by default; set one with `.timeout(seconds)`, or restore
+unlimited waiting with `.timeout(None)`.
 
 Standard dataclasses can be passed and returned directly:
 
@@ -764,10 +757,9 @@ defaults and rejection of duplicate arguments.
 its own tenure number anyway. What it buys is that the caller cannot forget to
 send it or send the wrong one, and nothing more.
 
-`request_id` differs per call by default, so logs on both sides can point at
-the same attempt. If the caller identity is long, TinyRay keeps a readable
-prefix, adds the identity SHA-256 and exact sequence, and remains within 200
-bytes. Explicit `request_id()` values retain their existing length validation.
+`request_id` uses the full caller identity and an increasing sequence by
+default, so logs on both sides can point at the same attempt. Explicit
+`request_id()` values must be nonempty printable ASCII, without a length quota.
 
 To give retries one name for application-level reconciliation or deduplication,
 wrap the whole retry loop:
@@ -808,7 +800,7 @@ results = tinyray.batch(handle, calls)
 results = await tinyray.abatch(handle, calls)
 ```
 
-A batch contains at most 128 calls to one member. Calls run sequentially and
+A batch has no fixed item-count quota and targets one member. Calls run sequentially and
 stop at the first failure. An empty batch is a local no-op. This amortizes one
 framed TCP exchange across several operations; it is **not a transaction**.
 
@@ -818,19 +810,20 @@ items completed; the failing method may already have had side effects before
 raising; later items were not invoked. Each return value is serialized before
 the next item runs. Fencing is rechecked between items.
 
-The transport timeout applies to the batch exchange, not separately to every
-item. `OutcomeUnknown` means an unknown prefix, or the whole batch, may have
+An explicit transport timeout applies to the batch exchange, not separately
+to every item; by default there is no deadline.
+`OutcomeUnknown` means an unknown prefix, or the whole batch, may have
 run. Async cancellation stops waiting, not remote execution. Nothing is
 automatically retried. Old HTTP peers are rejected as incompatible endpoints;
 the batch is never replayed as individual requests.
 
 Each item receives a distinct, stable `CallContext.request_id` derived from
-the batch ID and its index. Short IDs use `<batch-id>:<index>`; long IDs retain
-a deterministic hash and stay within 200 characters. Pin the batch ID with
+the full batch ID and its index: `<batch-id>:<index>`, without truncation or
+hashing. Pin the batch ID with
 `request_id()` when the application needs to reconcile retries. Deduplication
 remains the application's responsibility.
 
-A batch occupies one concurrency slot and counts as one request in `calls`;
+A batch counts as one request in `calls`;
 it is counted as failed if any item fails.
 
 ## Rust SDK
@@ -855,7 +848,7 @@ types are:
   four-worker runtime by default.
 - `ReceivedRawReply`: use `as_bytes()` to inspect the raw payload or
   `decode<T>()` to deserialize it. Low-level requests return `ReceivedRpcReply`.
-- `Server` / `ServerConfig`: standalone listener lifecycle, admission limits,
+- `Server` / `ServerConfig`: standalone listener lifecycle,
   counters, and explicit shutdown.
 
 `Router::raw` does not deserialize application payloads. `typed` decodes the

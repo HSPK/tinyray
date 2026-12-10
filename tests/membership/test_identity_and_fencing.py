@@ -119,7 +119,7 @@ def test_every_call_carries_a_request_id_that_names_that_attempt(peer):
     assert first.startswith(f"caller/3#{peer.incarnation}"), first
 
 
-def test_generated_request_ids_bound_long_identities_without_colliding():
+def test_generated_request_ids_preserve_long_identities_without_colliding():
     first = _rpc._generated_request_id("a" * 512 + "/0#1", 7)
     again = _rpc._generated_request_id("a" * 512 + "/0#1", 7)
     next_attempt = _rpc._generated_request_id("a" * 512 + "/0#1", 8)
@@ -128,16 +128,8 @@ def test_generated_request_ids_bound_long_identities_without_colliding():
     next_huge_sequence = _rpc._generated_request_id("a" * 512 + "/0#1", 10**500 + 1)
     assert first == again
     assert len({first, next_attempt, other_identity, huge_sequence, next_huge_sequence}) == 5
-    assert all(
-        1 <= len(request_id.encode("ascii")) <= 200
-        for request_id in (
-            first,
-            next_attempt,
-            other_identity,
-            huge_sequence,
-            next_huge_sequence,
-        )
-    )
+    assert first == f"{'a' * 512}/0#1-7"
+    assert huge_sequence == f"{'a' * 512}/0#1-{10**500}"
     assert first.endswith("-7") and next_attempt.endswith("-8")
 
 
@@ -157,7 +149,7 @@ def test_a_registry_maximum_length_pool_can_make_native_rpc_calls(registry):
         handle = tinyray.pool(name).slot(0)
         request_ids = [handle.request() for _ in range(3)]
         assert len(set(request_ids)) == len(request_ids)
-        assert all(len(request_id.encode("ascii")) <= 200 for request_id in request_ids)
+        assert all(request_id.startswith(me.identity + "-") for request_id in request_ids)
 
 
 def test_the_context_does_not_disturb_the_real_arguments(peer):
@@ -398,9 +390,11 @@ def test_a_request_id_that_cannot_be_an_envelope_field_is_refused_where_it_is_se
     with pytest.raises(ValueError, match="printable ASCII"):
         with tinyray.request_id("a\rb"):
             pass
-    with pytest.raises(ValueError, match="too long"):
-        with tinyray.request_id("x" * 9000):
-            pass
+
+
+def test_long_request_ids_reach_the_handler_unchanged(peer):
+    with tinyray.request_id("x" * 9000):
+        assert tinyray.pool("svc").slot(0).whoami()["request_id"] == "x" * 9000
 
 
 def test_a_non_ascii_request_id_is_refused_too(peer):

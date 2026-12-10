@@ -67,20 +67,12 @@ async fn listener() -> (TcpListener, String) {
 }
 
 async fn peer_request(peer: &mut TcpStream) -> RpcRequest {
-    decode_message(
-        &read_frame(peer, MAX_RPC_FRAME_BYTES)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap()
+    decode_message(&read_frame(peer, usize::MAX).await.unwrap().unwrap()).unwrap()
 }
 
 async fn peer_reply(peer: &mut TcpStream, reply: RpcReply) {
-    let bytes = encode_message(&reply, MAX_RPC_FRAME_BYTES).unwrap();
-    write_frame_bytes(peer, &bytes, MAX_RPC_FRAME_BYTES)
-        .await
-        .unwrap();
+    let bytes = encode_message(&reply, usize::MAX).unwrap();
+    write_frame_bytes(peer, &bytes, usize::MAX).await.unwrap();
 }
 
 #[tokio::test]
@@ -94,20 +86,13 @@ async fn only_the_writer_can_classify_an_in_progress_write_at_deadline() {
             .reserve(
                 &client.inner,
                 &id,
-                TokioInstant::now() + Duration::from_secs(2),
+                Some(TokioInstant::now() + Duration::from_secs(2)),
             )
             .await
             .unwrap();
-        let connection = reservation.connection;
+        let connection = reservation;
         let (send, receive) = oneshot::channel();
-        assert!(connection.register(
-            id.clone(),
-            send,
-            ClientAdmission {
-                _base: try_admit_slots(&client.inner.inflight, &pool.inflight).unwrap(),
-                _connection: reservation.permit,
-            },
-        ));
+        assert!(connection.register(id.clone(), send,));
         assert!(connection.mark_writing(&id));
 
         if complete {
@@ -126,12 +111,15 @@ async fn only_the_writer_can_classify_an_in_progress_write_at_deadline() {
 }
 
 #[tokio::test]
-async fn retiring_before_the_first_io_poll_releases_the_connection_slot() {
+async fn retiring_before_the_first_io_poll_releases_the_socket() {
     let (listener, endpoint) = listener().await;
     let client = Client::from_current().unwrap();
     let pool = client.inner.pool(&endpoint);
     let deadline = TokioInstant::now() + Duration::from_secs(2);
-    let _reservation = pool.reserve(&client.inner, "one", deadline).await.unwrap();
+    let _reservation = pool
+        .reserve(&client.inner, "one", Some(deadline))
+        .await
+        .unwrap();
     client.drop_endpoint(&endpoint);
     drop(pool);
     let (mut peer, _) = listener.accept().await.unwrap();
@@ -143,10 +131,6 @@ async fn retiring_before_the_first_io_poll_releases_the_connection_slot() {
     })
     .await
     .expect("shutdown before the reader/writer started was lost");
-    assert_eq!(
-        client.inner.connection_admission.available_permits(),
-        MAX_CLIENT_CONNECTIONS
-    );
 }
 
 #[tokio::test]

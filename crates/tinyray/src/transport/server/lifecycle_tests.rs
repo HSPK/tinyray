@@ -1,9 +1,10 @@
 use super::*;
 use crate::Router;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
 #[tokio::test]
-async fn transport_slots_do_not_limit_handler_concurrency() {
+async fn one_client_can_run_more_than_512_handlers_on_one_connection() {
     let count = 640usize;
     let release = Arc::new(Semaphore::new(0));
     let (entered, mut entering) = mpsc::unbounded_channel();
@@ -25,12 +26,10 @@ async fn transport_slots_do_not_limit_handler_concurrency() {
     let config = ServerConfig::new("127.0.0.1:0", "concurrent");
     let server =
         Server::start_on(&tokio::runtime::Handle::current(), config, Arc::new(router)).unwrap();
-    let clients: Vec<_> = (0..count.div_ceil(MAX_INFLIGHT_PER_CONNECTION))
-        .map(|_| Client::from_current().unwrap())
-        .collect();
+    let client = Client::from_current().unwrap();
     let mut calls = JoinSet::new();
     for id in 0..count {
-        let client = clients[id % clients.len()].clone();
+        let client = client.clone();
         let endpoint = server.endpoint().to_owned();
         calls.spawn(async move {
             let reply = client
@@ -66,8 +65,9 @@ async fn transport_slots_do_not_limit_handler_concurrency() {
         assert_eq!(reply.status, RpcStatus::Success);
         assert_eq!(reply.payload, id.to_le_bytes());
     }
-    let opened = clients[0].stats().connections_opened;
-    let reply = clients[0]
+    let opened = client.stats().connections_opened;
+    assert_eq!(opened, 1);
+    let reply = client
         .request_async(
             RpcRequest::call("after", "caller", "concurrent", "hold", vec![7]),
             server.endpoint().to_owned(),
@@ -76,7 +76,7 @@ async fn transport_slots_do_not_limit_handler_concurrency() {
         .await
         .unwrap();
     assert_eq!(reply.payload, [7]);
-    assert_eq!(clients[0].stats().connections_opened, opened);
+    assert_eq!(client.stats().connections_opened, opened);
     assert_eq!(server.stats().small_frame_bytes, 0);
 }
 
@@ -124,7 +124,7 @@ async fn dropping_a_borrowed_runtime_server_releases_its_listener() {
 }
 
 #[tokio::test]
-async fn waiting_for_the_next_frame_does_not_time_out_an_active_call() {
+async fn a_call_without_an_explicit_deadline_can_outlive_30_seconds() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let mut router = Router::new();
@@ -153,15 +153,20 @@ async fn waiting_for_the_next_frame_does_not_time_out_an_active_call() {
     let call = tokio::spawn(async move {
         Client::from_current()
             .unwrap()
-            .call_no_args_async::<String>(
+            .request_async(
+                RpcRequest::call(
+                    "one",
+                    "caller",
+                    "long",
+                    "long",
+                    rmp_serde::to_vec_named(&serde_json::json!({"args": [], "kwargs": {}}))
+                        .unwrap(),
+                ),
                 endpoint,
-                "long",
-                "long",
-                "caller",
-                "one",
-                Duration::from_secs(60),
+                None,
             )
             .await
+            .and_then(|reply| reply.decode::<String>())
     });
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
@@ -173,7 +178,7 @@ async fn waiting_for_the_next_frame_does_not_time_out_an_active_call() {
     );
     assert!(server.stats().small_frame_bytes > 0);
     tokio::time::pause();
-    tokio::time::sleep(SERVER_FRAME_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
     tokio::time::resume();
     release.notify_one();
     assert_eq!(call.await.unwrap().unwrap(), "done");
@@ -181,7 +186,7 @@ async fn waiting_for_the_next_frame_does_not_time_out_an_active_call() {
 }
 
 #[tokio::test]
-async fn partial_frame_cannot_extend_the_idle_read_deadline() {
+async fn idle_and_partial_frames_have_no_fixed_read_deadline() {
     let server = Server::start_on(
         &tokio::runtime::Handle::current(),
         ServerConfig::new("127.0.0.1:0", "partial"),
@@ -193,22 +198,30 @@ async fn partial_frame_cannot_extend_the_idle_read_deadline() {
         tokio::task::yield_now().await;
     }
     tokio::time::pause();
-    tokio::time::sleep(SERVER_FRAME_TIMEOUT - Duration::from_secs(1)).await;
-    peer.write_all(&4u32.to_be_bytes()).await.unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let request = RpcRequest::call("slow-frame", "caller", "partial", "missing", vec![]);
+    let bytes = encode_message(&request, usize::MAX).unwrap();
+    peer.write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
     let started = Instant::now();
     while server.stats().frames_in_flight == 0 {
         assert!(started.elapsed() < Duration::from_secs(2));
         tokio::task::yield_now().await;
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
     tokio::time::resume();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0]))
-            .await
-            .expect("partial body received a fresh frame timeout")
-            .unwrap(),
-        0
-    );
+    peer.write_all(&bytes).await.unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut peer, usize::MAX))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: RpcReply = decode_message(&bytes).unwrap();
+    assert_eq!(reply.request_id, "slow-frame");
+    assert_eq!(reply.status, RpcStatus::MethodNotFound);
 }
 
 async fn test_connection() -> (Server, ServerConnection, TcpStream) {
@@ -227,13 +240,12 @@ async fn test_connection() -> (Server, ServerConnection, TcpStream) {
         .unwrap();
     let (peer, _) = listener.accept().await.unwrap();
     let writer = stream.into_split().1;
-    let mut connection = ServerConnection::new(&server.state, writer);
-    connection.global_replies = Arc::new(Semaphore::new(GLOBAL_FRAME_LIMIT));
+    let connection = ServerConnection::new(writer);
     (server, connection, peer)
 }
 
 #[tokio::test]
-async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() {
+async fn a_stalled_reply_has_no_fixed_timeout_and_close_discards_pending_writes() {
     let (_server, connection, mut peer) = test_connection().await;
     let connection = Arc::new(connection);
     connection
@@ -244,9 +256,7 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
     let first = tokio::spawn({
         let connection = connection.clone();
         async move {
-            let frame = connection
-                .prepare(&RpcReply::success("first", vec![0; 4 << 20]))
-                .await;
+            let frame = encode_message(&RpcReply::success("first", vec![0; 4 << 20]), usize::MAX);
             connection.write_prepared(frame, Some("first")).await;
         }
     });
@@ -268,18 +278,15 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
                 .await;
         }
     });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while connection.replies.available_permits() != SERVER_FRAME_LIMIT - 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::task::yield_now().await;
     tokio::time::pause();
-    tokio::time::advance(SERVER_WRITE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    assert!(!first.is_finished());
+    assert!(!second.is_finished());
+    connection.close();
     first.await.unwrap();
     second.await.unwrap();
-    tokio::time::resume();
     let mut body = vec![];
     tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut body))
         .await
@@ -291,100 +298,32 @@ async fn a_partial_reply_timeout_discards_the_writer_before_the_next_response() 
         .any(|bytes| bytes == b"second"));
     assert!(connection.closed.load(Ordering::Acquire));
     assert!(connection.writer.lock().await.is_none());
-    assert_eq!(connection.replies.available_permits(), SERVER_FRAME_LIMIT);
 }
 
 #[tokio::test]
-async fn waiting_output_holds_a_slot_and_request_id_retires_at_the_writer() {
-    let (_server, mut connection, mut peer) = test_connection().await;
-    connection.replies = Arc::new(Semaphore::new(10));
+async fn waiting_output_retires_its_request_id_only_at_the_writer() {
+    let (_server, connection, mut peer) = test_connection().await;
     let reply = RpcReply::success("same", vec![1; 900 << 10]);
-    // Keep nine frames queued: the tenth crosses the former 8 MiB byte limit.
-    let mut queued = Vec::new();
-    for _ in 0..9 {
-        queued.push(connection.prepare(&reply).await.unwrap());
-    }
     connection
         .requests
         .lock()
         .unwrap()
         .insert("same".into(), CancellationToken::default());
-    let connection = Arc::new(connection);
     let lock = connection.writer.lock().await;
-    let task = tokio::spawn({
-        let connection = connection.clone();
-        let reply = reply.clone();
-        async move {
-            let frame = connection.prepare(&reply).await;
-            connection.write_prepared(frame, Some("same")).await;
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while connection.replies.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(connection.request_active("same"));
-    let mut waiting = Box::pin(connection.prepare(&reply));
+    let mut waiting =
+        Box::pin(connection.write_prepared(encode_message(&reply, usize::MAX), Some("same")));
     tokio::select! {
         biased;
-        _ = &mut waiting => panic!("a full reply queue must wait"),
+        _ = &mut waiting => panic!("the locked writer must wait"),
         _ = std::future::ready(()) => {}
     }
+    assert!(connection.request_active("same"));
     drop(lock);
-    let bytes = read_frame(&mut peer, MAX_RPC_FRAME_BYTES)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, bytes) = tokio::join!(waiting, read_frame(&mut peer, usize::MAX));
+    let bytes = bytes.unwrap().unwrap();
     assert_eq!(decode_message::<RpcReply>(&bytes).unwrap(), reply);
     assert!(!connection.request_active("same"));
-    task.await.unwrap();
-    assert!(waiting.await.is_some());
     assert!(!connection.closed.load(Ordering::Acquire));
-}
-
-#[tokio::test]
-async fn closing_interrupts_reply_admission_and_releases_partial_permits() {
-    for (server_shutdown, global_full) in
-        [(false, false), (false, true), (true, false), (true, true)]
-    {
-        let (server, mut connection, _peer) = test_connection().await;
-        connection.replies = Arc::new(Semaphore::new(1));
-        connection.global_replies = Arc::new(Semaphore::new(1));
-        let blocked = if global_full {
-            &connection.global_replies
-        } else {
-            &connection.replies
-        };
-        let held = blocked.clone().acquire_owned().await.unwrap();
-        let reply = RpcReply::success("waiting", vec![]);
-        let mut waiting = Box::pin(connection.prepare(&reply));
-        tokio::select! {
-            biased;
-            _ = &mut waiting => panic!("a full reply queue must wait"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(connection.replies.available_permits(), 0);
-        assert_eq!(
-            connection.global_replies.available_permits(),
-            usize::from(!global_full)
-        );
-        if server_shutdown {
-            server.begin_close();
-        } else {
-            connection.close();
-        }
-        assert!(tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .unwrap()
-            .is_none());
-        drop(held);
-        assert_eq!(connection.replies.available_permits(), 1);
-        assert_eq!(connection.global_replies.available_permits(), 1);
-        assert!(connection.prepare(&reply).await.is_none());
-    }
 }
 
 #[cfg(unix)]

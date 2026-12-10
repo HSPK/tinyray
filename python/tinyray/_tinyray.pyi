@@ -220,7 +220,7 @@ def rpc_call_sync(
     caller: str,
     target: str,
     payload: bytes,
-    timeout_ms: int,
+    timeout_ms: int | None,
     method: str | None = None,
     batch_len: int | None = None,
     caller_seated: bool | None = None,
@@ -233,7 +233,7 @@ def rpc_call_async(
     caller: str,
     target: str,
     payload: bytes,
-    timeout_ms: int,
+    timeout_ms: int | None,
     method: str | None = None,
     batch_len: int | None = None,
     caller_seated: bool | None = None,
@@ -258,7 +258,6 @@ RPC_STATUS_REMOTE_ERROR: int
 RPC_STATUS_MALFORMED_PROTOCOL: int
 RPC_STATUS_INTERNAL: int
 RPC_PROTOCOL: int
-RPC_MAX_FRAME_BYTES: int
 WAIT_PENDING: int
 WAIT_READY: int
 WAIT_TIMEOUT: int

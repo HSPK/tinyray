@@ -27,12 +27,9 @@ struct ClientInner {
     runtime: Option<Arc<RuntimeOwner>>,
     inline_async: bool,
     pools: Mutex<HashMap<String, Arc<ConnectionPool>>>,
-    pool_clock: AtomicU64,
     idle_connections: Arc<AtomicUsize>,
     connections: AtomicUsize,
     connections_opened: AtomicU64,
-    connection_admission: Arc<Semaphore>,
-    inflight: Arc<Semaphore>,
     blocking: Mutex<()>,
     fds: FdTable,
 }
@@ -92,12 +89,9 @@ impl Client {
                 runtime: Some(runtime),
                 inline_async: false,
                 pools: Mutex::new(HashMap::new()),
-                pool_clock: AtomicU64::new(1),
                 idle_connections: Arc::new(AtomicUsize::new(0)),
                 connections: AtomicUsize::new(0),
                 connections_opened: AtomicU64::new(0),
-                connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
-                inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PROCESS)),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
             })),
@@ -125,12 +119,9 @@ impl Client {
                 runtime: None,
                 inline_async: true,
                 pools: Mutex::new(HashMap::new()),
-                pool_clock: AtomicU64::new(1),
                 idle_connections: Arc::new(AtomicUsize::new(0)),
                 connections: AtomicUsize::new(0),
                 connections_opened: AtomicU64::new(0),
-                connection_admission: Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS)),
-                inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PROCESS)),
                 blocking: Mutex::new(()),
                 fds: FdTable::new(),
             })),
@@ -186,8 +177,9 @@ impl Client {
         &self,
         request: RpcRequest,
         endpoint: String,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<ReceivedRpcReply, CallError> {
+        let timeout = timeout.into();
         self.ensure_current()?;
         let inner = Arc::clone(&self.inner);
         let current = tokio::runtime::Handle::try_current().ok();
@@ -246,7 +238,7 @@ impl Client {
         &self,
         request: RpcRequest,
         endpoint: String,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<ReceivedRpcReply, CallError> {
         self.request_cancellable_async(request, endpoint, timeout, ClientRequestCancellation::new())
             .await
@@ -257,9 +249,10 @@ impl Client {
         &self,
         request: RpcRequest,
         endpoint: String,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
         cancellation: ClientRequestCancellation,
     ) -> Result<ReceivedRpcReply, CallError> {
+        let timeout = timeout.into();
         self.ensure_current()?;
         let inner = Arc::clone(&self.inner);
         if cancellation.inner.in_use.swap(true, Ordering::AcqRel) {
@@ -315,11 +308,6 @@ impl Client {
             in_flight,
             tracked_connections: self.inner.connections.load(Ordering::Relaxed),
             connections_opened: self.inner.connections_opened.load(Ordering::Relaxed),
-            connection_limit: MAX_CLIENT_CONNECTIONS,
-            endpoint_connection_limit: MAX_CONNECTIONS_PER_ENDPOINT,
-            connection_in_flight_limit: MAX_INFLIGHT_PER_CONNECTION,
-            endpoint_in_flight_limit: MAX_INFLIGHT_PER_ENDPOINT,
-            process_in_flight_limit: MAX_INFLIGHT_PROCESS,
         }
     }
 
@@ -509,10 +497,8 @@ fn encode_args<T: Serialize>(args: &[T]) -> Result<Vec<u8>, CallError> {
 
 struct ConnectionPool {
     endpoint: String,
-    last_used: AtomicU64,
     state: Mutex<ConnectionPoolState>,
     available: Notify,
-    inflight: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -542,26 +528,13 @@ impl Drop for ConnectAttempt<'_> {
 impl ClientInner {
     fn pool(self: &Arc<Self>, endpoint: &str) -> Arc<ConnectionPool> {
         let mut pools = self.pools.lock().unwrap();
-        let tick = self.pool_clock.fetch_add(1, Ordering::Relaxed);
         if let Some(pool) = pools.get(endpoint) {
-            pool.last_used.store(tick, Ordering::Relaxed);
             return pool.clone();
-        }
-        if pools.len() >= MAX_ENDPOINT_POOLS {
-            if let Some(oldest) = pools
-                .iter()
-                .min_by_key(|(_, pool)| pool.last_used.load(Ordering::Relaxed))
-                .map(|(endpoint, _)| endpoint.clone())
-            {
-                pools.remove(&oldest);
-            }
         }
         let pool = Arc::new(ConnectionPool {
             endpoint: endpoint.to_owned(),
-            last_used: AtomicU64::new(tick),
             state: Mutex::new(ConnectionPoolState::default()),
             available: Notify::new(),
-            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_PER_ENDPOINT)),
         });
         pools.insert(endpoint.to_owned(), pool.clone());
         pool
@@ -597,21 +570,15 @@ enum WriteProgress {
     Written,
 }
 
-struct ClientAdmission {
-    _base: SlotPermits,
-    _connection: OwnedSemaphorePermit,
-}
-
 struct PendingCall {
     sender: oneshot::Sender<Result<ReceivedRpcReply, CallError>>,
     progress: WriteProgress,
-    _admission: ClientAdmission,
 }
 
 struct WriteCommand {
     attempt: Arc<str>,
     frame: Vec<u8>,
-    deadline: TokioInstant,
+    deadline: Option<TokioInstant>,
 }
 
 pub struct ReceivedRpcReply {
@@ -797,16 +764,10 @@ struct ClientConnection {
     pool: Weak<ConnectionPool>,
     idle_connections: Arc<AtomicUsize>,
     state: Mutex<ClientConnectionState>,
-    outbound: mpsc::Sender<WriteCommand>,
-    slots: Arc<Semaphore>,
+    outbound: mpsc::UnboundedSender<WriteCommand>,
     poisoned: AtomicBool,
     shutdown: Notify,
     activity: Notify,
-}
-
-struct ConnectionReservation {
-    connection: Arc<ClientConnection>,
-    permit: OwnedSemaphorePermit,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -831,10 +792,9 @@ impl ClientConnection {
         tracking: ClientTrackedFd,
         pool: &Arc<ConnectionPool>,
         client: &Arc<ClientInner>,
-        admission: OwnedSemaphorePermit,
     ) -> Arc<Self> {
         let (reader, writer) = stream.into_split();
-        let (outbound, receive_outbound) = mpsc::channel(MAX_INFLIGHT_PER_CONNECTION);
+        let (outbound, receive_outbound) = mpsc::unbounded_channel();
         let connection = Arc::new(Self {
             pid: client.pid,
             pool: Arc::downgrade(pool),
@@ -846,7 +806,6 @@ impl ClientConnection {
                 counted_idle: false,
             }),
             outbound,
-            slots: Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CONNECTION)),
             poisoned: AtomicBool::new(false),
             shutdown: Notify::new(),
             activity: Notify::new(),
@@ -856,26 +815,17 @@ impl ClientConnection {
             client
                 .handle
                 .spawn(client_writer(connection.clone(), receive_outbound, writer));
-        client.handle.spawn(client_reader(
-            connection.clone(),
-            reader,
-            writer,
-            tracking,
-            admission,
-        ));
+        client
+            .handle
+            .spawn(client_reader(connection.clone(), reader, writer, tracking));
         client.handle.spawn(client_idle(connection.clone()));
         connection
     }
 
-    fn load(&self) -> usize {
-        MAX_INFLIGHT_PER_CONNECTION - self.slots.available_permits()
-    }
-
-    fn try_reserve(self: &Arc<Self>, request_id: &str) -> Option<ConnectionReservation> {
+    fn try_reserve(self: &Arc<Self>, request_id: &str) -> Option<Arc<Self>> {
         if self.poisoned.load(Ordering::Acquire) || self.pid != std::process::id() {
             return None;
         }
-        let permit = self.slots.clone().try_acquire_owned().ok()?;
         let mut state = self.state.lock().unwrap();
         if self.poisoned.load(Ordering::Acquire)
             || state.pending.contains_key(request_id)
@@ -890,17 +840,13 @@ impl ClientConnection {
         state.last_activity = TokioInstant::now();
         drop(state);
         self.activity.notify_waiters();
-        Some(ConnectionReservation {
-            connection: self.clone(),
-            permit,
-        })
+        Some(self.clone())
     }
 
     fn register(
         &self,
         request_id: Arc<str>,
         sender: oneshot::Sender<Result<ReceivedRpcReply, CallError>>,
-        admission: ClientAdmission,
     ) -> bool {
         let mut state = self.state.lock().unwrap();
         if self.poisoned.load(Ordering::Acquire)
@@ -914,7 +860,6 @@ impl ClientConnection {
             PendingCall {
                 sender,
                 progress: WriteProgress::Queued,
-                _admission: admission,
             },
         );
         true
@@ -961,31 +906,18 @@ impl ClientConnection {
         let Some(entry) = state.attempt(request_id) else {
             return AbandonedCall::Completed;
         };
-        let PendingCall {
-            progress,
-            sender,
-            _admission,
-        } = entry.remove();
+        let PendingCall { progress, sender } = entry.remove();
         drop(sender);
-        drop(_admission);
         if matches!(progress, WriteProgress::Writing | WriteProgress::Written)
             || (progress == WriteProgress::WaitingForSocket && !at_deadline)
         {
             state.abandoned.insert(request_id.to_string());
         }
-        let overflow = state.abandoned.len() > MAX_ABANDONED_PER_CONNECTION;
-        let close = self.mark_idle(&mut state);
+        self.mark_idle(&mut state);
         drop(state);
         self.activity.notify_waiters();
         if let Some(pool) = self.pool.upgrade() {
             pool.available.notify_waiters();
-        }
-        if overflow || close {
-            self.poison(
-                CallError::NotDelivered("cancelled reply tracking overflowed".into()),
-                CallError::OutcomeUnknown("cancelled reply tracking overflowed".into()),
-                None,
-            );
         }
         match progress {
             WriteProgress::Queued => AbandonedCall::Queued,
@@ -999,12 +931,9 @@ impl ClientConnection {
         let malformed = reply.status == RpcStatus::MalformedProtocol;
         let mut state = self.state.lock().unwrap();
         if let Some(pending) = state.pending.remove(reply.request_id.as_str()) {
-            let PendingCall {
-                sender, _admission, ..
-            } = pending;
-            drop(_admission);
+            let PendingCall { sender, .. } = pending;
             state.last_activity = TokioInstant::now();
-            let close = self.mark_idle(&mut state);
+            self.mark_idle(&mut state);
             drop(state);
             self.activity.notify_waiters();
             if malformed {
@@ -1014,29 +943,15 @@ impl ClientConnection {
                 pool.available.notify_waiters();
             }
             let _ = sender.send(Ok(ReceivedRpcReply { reply }));
-            if close {
-                self.poison(
-                    CallError::NotDelivered("idle connection cap reached".into()),
-                    CallError::OutcomeUnknown("idle connection cap reached".into()),
-                    None,
-                );
-            }
             return malformed;
         }
         if state.abandoned.remove(&reply.request_id) {
-            let close = self.mark_idle(&mut state);
+            self.mark_idle(&mut state);
             drop(state);
             self.activity.notify_waiters();
             if malformed {
                 self.retire_malformed();
                 return true;
-            }
-            if close {
-                self.poison(
-                    CallError::NotDelivered("idle connection cap reached".into()),
-                    CallError::OutcomeUnknown("idle connection cap reached".into()),
-                    None,
-                );
             }
             return false;
         }
@@ -1054,28 +969,14 @@ impl ClientConnection {
         true
     }
 
-    fn mark_idle(&self, state: &mut ClientConnectionState) -> bool {
+    fn mark_idle(&self, state: &mut ClientConnectionState) {
         if !state.pending.is_empty() || state.counted_idle || self.poisoned.load(Ordering::Acquire)
         {
-            return false;
+            return;
         }
-        let mut idle = self.idle_connections.load(Ordering::Relaxed);
-        while idle < MAX_IDLE_CONNECTIONS {
-            match self.idle_connections.compare_exchange_weak(
-                idle,
-                idle + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    state.counted_idle = true;
-                    state.last_activity = TokioInstant::now();
-                    return false;
-                }
-                Err(current) => idle = current,
-            }
-        }
-        true
+        self.idle_connections.fetch_add(1, Ordering::Relaxed);
+        state.counted_idle = true;
+        state.last_activity = TokioInstant::now();
     }
 
     fn retire_malformed(&self) {
@@ -1141,8 +1042,8 @@ impl ConnectionPool {
         self: &Arc<Self>,
         client: &Arc<ClientInner>,
         request_id: &str,
-        deadline: TokioInstant,
-    ) -> Result<ConnectionReservation, CallError> {
+        deadline: Option<TokioInstant>,
+    ) -> Result<Arc<ClientConnection>, CallError> {
         loop {
             let notified = self.available.notified();
             tokio::pin!(notified);
@@ -1152,33 +1053,17 @@ impl ConnectionPool {
                 state
                     .connections
                     .retain(|connection| !connection.poisoned.load(Ordering::Acquire));
-                let mut connections = state.connections.clone();
-                connections.sort_unstable_by_key(|connection| connection.load());
-                let least = connections
-                    .first()
-                    .map_or(usize::MAX, |connection| connection.load());
-                let scale = connections.is_empty()
-                    || (least >= PREFERRED_INFLIGHT_PER_CONNECTION
-                        && connections.len() < MAX_CONNECTIONS_PER_ENDPOINT);
-                if scale && !state.connecting {
-                    state.connecting = true;
-                    true
-                } else if scale {
-                    false
-                } else if let Some(reservation) = connections
+                if let Some(connection) = state
+                    .connections
                     .iter()
                     .find_map(|connection| connection.try_reserve(request_id))
                 {
-                    return Ok(reservation);
-                } else if connections.len() < MAX_CONNECTIONS_PER_ENDPOINT && !state.connecting {
-                    state.connecting = true;
-                    true
+                    return Ok(connection);
                 } else if state.connecting {
                     false
                 } else {
-                    return Err(CallError::NotDelivered(
-                        "endpoint multiplexing admission is full".into(),
-                    ));
+                    state.connecting = true;
+                    true
                 }
             };
             if create {
@@ -1193,7 +1078,7 @@ impl ConnectionPool {
                     CallError::NotDelivered("new connection could not reserve a request".into())
                 });
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            if with_deadline(deadline, notified).await.is_err() {
                 return Err(CallError::NotDelivered(
                     "connection admission exceeded the call timeout".into(),
                 ));
@@ -1204,14 +1089,9 @@ impl ConnectionPool {
     async fn connect(
         self: &Arc<Self>,
         client: &Arc<ClientInner>,
-        deadline: TokioInstant,
+        deadline: Option<TokioInstant>,
     ) -> Result<Arc<ClientConnection>, CallError> {
-        let admission = client
-            .connection_admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| CallError::NotDelivered("process RPC connection limit reached".into()))?;
-        let addresses = tokio::time::timeout_at(deadline, lookup_host(&self.endpoint))
+        let addresses = with_deadline(deadline, lookup_host(&self.endpoint))
             .await
             .map_err(|_| CallError::NotDelivered("connect timed out".into()))?
             .map_err(|error| CallError::NotDelivered(error.to_string()))?;
@@ -1231,7 +1111,7 @@ impl ConnectionPool {
                 }
             };
             let pending = PendingConnectSocket::new(socket, client);
-            match tokio::time::timeout_at(deadline, pending.connect(address)).await {
+            match with_deadline(deadline, pending.connect(address)).await {
                 Ok(Ok(pair)) => {
                     connected = Some(pair);
                     break;
@@ -1250,9 +1130,7 @@ impl ConnectionPool {
         stream
             .set_nodelay(true)
             .map_err(|error| CallError::NotDelivered(error.to_string()))?;
-        Ok(ClientConnection::new(
-            stream, tracking, self, client, admission,
-        ))
+        Ok(ClientConnection::new(stream, tracking, self, client))
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -1365,11 +1243,21 @@ async fn finish_at_deadline(
     }
 }
 
+async fn with_deadline<F: Future>(
+    deadline: Option<TokioInstant>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
+        None => Ok(future.await),
+    }
+}
+
 async fn exchange(
     client: Arc<ClientInner>,
     endpoint: String,
     mut request: RpcRequest,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancellation: Option<Arc<CallCancellation>>,
 ) -> Result<ReceivedRpcReply, CallError> {
     if let Some((identity, seated)) = &client.member_caller {
@@ -1377,28 +1265,20 @@ async fn exchange(
             request.caller_seated = Some(*seated);
         }
     }
-    let frame = encode_message(&request, MAX_RPC_FRAME_BYTES)
+    let frame = encode_message(&request, usize::MAX)
         .map_err(|error| CallError::NotDelivered(error.to_string()))?;
     let pool = client.pool(&endpoint);
-    let Some(base) = try_admit_slots(&client.inflight, &pool.inflight) else {
-        return Err(CallError::NotDelivered(format!(
-            "{endpoint} is at the local native RPC in-flight limit"
-        )));
-    };
     // On platforms with a narrower Instant, use Tokio's far-future deadline
     // rather than panicking on an otherwise valid duration.
-    let deadline = TokioInstant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(|| tokio::time::sleep(timeout).deadline());
-    let reservation = pool.reserve(&client, &request.request_id, deadline).await?;
-    let connection = reservation.connection;
-    let admission = ClientAdmission {
-        _base: base,
-        _connection: reservation.permit,
-    };
+    let deadline = timeout.map(|timeout| {
+        TokioInstant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| tokio::time::sleep(timeout).deadline())
+    });
+    let connection = pool.reserve(&client, &request.request_id, deadline).await?;
     let request_id: Arc<str> = request.request_id.into();
     let (send, mut receive) = oneshot::channel();
-    if !connection.register(request_id.clone(), send, admission) {
+    if !connection.register(request_id.clone(), send) {
         return Err(CallError::NotDelivered(format!(
             "request id {request_id:?} is already in flight to {endpoint}"
         )));
@@ -1412,7 +1292,7 @@ async fn exchange(
     }
     let result = if connection
         .outbound
-        .try_send(WriteCommand {
+        .send(WriteCommand {
             attempt: request_id.clone(),
             frame,
             deadline,
@@ -1424,7 +1304,7 @@ async fn exchange(
             "the request could not enter the writer for {endpoint}"
         )))
     } else {
-        match tokio::time::timeout_at(deadline, &mut receive).await {
+        match with_deadline(deadline, &mut receive).await {
             Ok(result) => result.unwrap_or_else(|_| {
                 Err(CallError::OutcomeUnknown(
                     "the native RPC connection ended without an outcome".into(),

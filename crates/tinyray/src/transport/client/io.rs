@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) async fn client_writer(
     connection: Arc<ClientConnection>,
-    mut requests: mpsc::Receiver<WriteCommand>,
+    mut requests: mpsc::UnboundedReceiver<WriteCommand>,
     mut writer: OwnedWriteHalf,
 ) {
     while let Some(request) = tokio::select! {
@@ -14,7 +14,7 @@ pub(super) async fn client_writer(
         if !connection.mark_writing(id) {
             continue;
         }
-        let frame = write_frame_bytes(&mut writer, &request.frame, MAX_RPC_FRAME_BYTES);
+        let frame = write_frame_bytes(&mut writer, &request.frame, usize::MAX);
         tokio::pin!(frame);
         let write = std::future::poll_fn(|cx| {
             use std::task::Poll;
@@ -30,8 +30,7 @@ pub(super) async fn client_writer(
         let written = tokio::select! {
             biased;
             _ = connection.closed() => break,
-            _ = tokio::time::sleep_until(request.deadline) => Err(()),
-            result = write => Ok(result),
+            result = with_deadline(request.deadline, write) => result,
         };
         match written {
             Ok(Ok(())) => {
@@ -70,13 +69,12 @@ pub(super) async fn client_reader(
     mut reader: OwnedReadHalf,
     writer: tokio::task::JoinHandle<()>,
     tracking: ClientTrackedFd,
-    _admission: OwnedSemaphorePermit,
 ) {
     loop {
         let frame = tokio::select! {
             biased;
             _ = connection.closed() => break,
-            frame = read_frame(&mut reader, MAX_RPC_FRAME_BYTES) => frame,
+            frame = read_frame(&mut reader, usize::MAX) => frame,
         };
         let bytes = match frame {
             Ok(Some(bytes)) => bytes,
@@ -120,7 +118,7 @@ pub(super) async fn client_reader(
             break;
         }
     }
-    // Both halves must stop using the fd before the connection slot is freed.
+    // Both halves must stop using the fd before its tracking is released.
     let _ = writer.await;
     drop(tracking);
     drop(reader);

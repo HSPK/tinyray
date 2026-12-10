@@ -1218,7 +1218,7 @@ MUTANTS.extend(
         (
             "served calls disappear from native statistics",
             RS_SDK_TRANSPORT_SERVER,
-            "flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);",
+            "flight.answered(prepared.is_err() || reply.status != RpcStatus::Success);",
             "",
             "tests/rpc/test_transport.py"
             "::test_answer_is_counted_before_the_client_can_observe_it",
@@ -1226,20 +1226,11 @@ MUTANTS.extend(
         (
             "a complete sync response is never returned to the pool",
             RS_SDK_TRANSPORT_CLIENT,
-            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));\n"
-            "            if close {",
-            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));\n"
-            "            if true {",
+            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));",
+            "            self.retire_malformed();\n"
+            "            let _ = sender.send(Ok(ReceivedRpcReply { reply }));",
             "tests/rpc/test_transport.py"
             "::test_sync_calls_return_a_complete_connection_to_the_native_pool",
-        ),
-        (
-            "the idle connection cap becomes per-endpoint and unbounded",
-            RS_SDK_TRANSPORT,
-            "const MAX_IDLE_CONNECTIONS: usize = 64;",
-            "const MAX_IDLE_CONNECTIONS: usize = usize::MAX;",
-            "tests/rpc/test_transport.py"
-            "::test_idle_connection_cap_is_process_global_not_per_endpoint",
         ),
         (
             "closing a local listener leaves its client pool behind",
@@ -1431,44 +1422,6 @@ MUTANTS.extend(
             "cargo:tinyray-membership",
         ),
         (
-            "a silent method socket gets a fresh first-frame deadline",
-            RS_SDK_TRANSPORT_SERVER,
-            "Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,",
-            "Some(deadline) => tokio::time::timeout_at(deadline + SERVER_FRAME_TIMEOUT, reader.readable()).await,",
-            "cargo:tinyray:transport::server::tests::silent_first_frame_readiness_uses_the_absolute_deadline",
-        ),
-        (
-            "the method frame body starts a fresh timeout budget",
-            RS_SDK_TRANSPORT_SERVER,
-            "    let bytes = tokio::time::timeout_at(deadline, read_frame_body(reader, length))\n"
-            "        .await\n"
-            "        .map_err(|_| ServerFrameError::TimedOut)?\n"
-            "        .map_err(ServerFrameError::Frame)?;\n"
-            "    Ok(AdmittedFrame {",
-            "    let bytes = tokio::time::timeout(SERVER_FRAME_TIMEOUT, read_frame_body(reader, length))\n"
-            "        .await\n"
-            "        .map_err(|_| ServerFrameError::TimedOut)?\n"
-            "        .map_err(ServerFrameError::Frame)?;\n"
-            "    Ok(AdmittedFrame {",
-            "cargo:tinyray:transport::server::tests::prefix_and_body_share_the_original_absolute_deadline",
-        ),
-        (
-            "method connections ignore their per-server admission limit",
-            RS_SDK_TRANSPORT,
-            "    let local = local.clone().try_acquire_owned().ok()?;",
-            "    let local = Arc::new(Semaphore::new(1))\n"
-            "        .try_acquire_owned()\n"
-            "        .ok()?;",
-            "cargo:tinyray:transport::server::tests::connection_admission_is_global_and_per_server",
-        ),
-        (
-            "method RPC accepts 256 MiB frames again",
-            RS_RPC_PROTO,
-            "pub const MAX_RPC_FRAME_BYTES: usize = 32 << 20;",
-            "pub const MAX_RPC_FRAME_BYTES: usize = 256 << 20;",
-            "cargo:tinyray-proto:method_frames_keep_the_documented_control_plane_cap",
-        ),
-        (
             "malformed typed method envelopes lose their request ID",
             RS_SDK_TRANSPORT_SERVER,
             "                    .write(RpcReply::error(\n"
@@ -1513,16 +1466,6 @@ MUTANTS.extend(
             "",
             "tests/rpc/test_codecs.py"
             "::test_unhashable_extension_map_key_is_a_correlated_type_error",
-        ),
-        (
-            "generated request IDs use an overlong caller identity verbatim",
-            PY_RPC,
-            "    if len(direct) <= _MAX_REQUEST_ID:\n"
-            "        return direct",
-            "    if True:\n"
-            "        return direct",
-            "tests/membership/test_identity_and_fencing.py"
-            "::test_generated_request_ids_bound_long_identities_without_colliding",
         ),
         (
             "registry typed-envelope errors lose a recovered request ID",
@@ -1723,8 +1666,8 @@ MUTANTS.extend(
         (
             "the public Rust service SDK acquires a Python runtime dependency",
             RS_SDK_MANIFEST,
-            "async-trait.workspace = true\nsha2.workspace = true",
-            'async-trait.workspace = true\npyo3 = "0.22"\nsha2.workspace = true',
+            "async-trait.workspace = true",
+            'async-trait.workspace = true\npyo3 = "0.22"',
             "tests/project/test_api.py"
             "::test_public_rust_sdk_has_no_python_runtime_dependency",
         ),
@@ -1773,8 +1716,8 @@ MUTANTS.extend(
         (
             "a reply that becomes ready after the absolute client deadline is accepted",
             RS_SDK_TRANSPORT_CLIENT,
-            "match tokio::time::timeout_at(deadline, &mut receive).await {",
-            "match tokio::time::timeout_at(deadline + Duration::from_secs(60), &mut receive).await {",
+            "match with_deadline(deadline, &mut receive).await {",
+            "match with_deadline(None, &mut receive).await {",
             "tests/rpc/test_outcomes.py::test_a_timeout_refuses_to_claim_it_never_arrived",
         ),
         (
@@ -1824,21 +1767,6 @@ MUTANTS.extend(
             "            transferred: false,\n"
             "        }",
             "cargo:tinyray:fork_closes_a_connect_in_progress_rust_client_socket",
-        ),
-        (
-            "Rust service readiness wait consumes the first frame byte",
-            RS_SDK_TRANSPORT_SERVER,
-            "    match deadline {\n"
-            "        Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,\n"
-            "        None => Ok(reader.readable().await),",
-            "    let consume = async {\n"
-            "        let mut consumed = [0u8; 1];\n"
-            "        reader.read(&mut consumed).await.map(|_| ())\n"
-            "    };\n"
-            "    match deadline {\n"
-            "        Some(deadline) => tokio::time::timeout_at(deadline, consume).await,\n"
-            "        None => Ok(consume.await),",
-            "cargo:tinyray:ordinary_raw_128_way_multiplexing_keeps_frame_boundaries",
         ),
         (
             "Rust discovery snapshots ignore their filter",
@@ -1962,25 +1890,11 @@ MUTANTS.extend(
             "cargo:tinyray:service::tests::rejected_duplicate_route_preserves_the_original_handler",
         ),
         (
-            "the idle socket timeout cuts off a live handler",
-            RS_SDK_TRANSPORT_SERVER,
-            "requests\n            .is_empty()\n            .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
-            "Some(TokioInstant::now() + SERVER_FRAME_TIMEOUT)",
-            "cargo:tinyray:transport::server::lifecycle_tests::waiting_for_the_next_frame_does_not_time_out_an_active_call",
-        ),
-        (
             "dropping a borrowed runtime server leaves the listener serving",
             RS_SDK_TRANSPORT_SERVER,
             "            // A borrowed runtime may be running on this very thread.\n            self.begin_close();",
             "",
             "cargo:tinyray:transport::server::lifecycle_tests::dropping_a_borrowed_runtime_server_releases_its_listener",
-        ),
-        (
-            "an idle socket gets a second frame budget after the first byte",
-            RS_SDK_TRANSPORT_SERVER,
-            "let deadline = deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));",
-            "let deadline = frame_deadline;",
-            "cargo:tinyray:transport::server::lifecycle_tests::partial_frame_cannot_extend_the_idle_read_deadline",
         ),
     ]
 )

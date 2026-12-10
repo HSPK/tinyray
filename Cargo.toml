@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -22,7 +22,6 @@ rmp = "0.8"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
 async-trait = "0.1"
-sha2 = "0.10"
 rmpv = { version = "1", features = ["with-serde"] }
 
 [profile.release]

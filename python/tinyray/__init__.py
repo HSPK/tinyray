@@ -1591,7 +1591,7 @@ def join(
 
     Methods own their concurrency control, for example with a semaphore
     inside the method. Tinyray adds no server-side handler concurrency limit.
-    Client in-flight and transport resource limits still apply.
+    RPC adds no fixed in-flight, connection, frame-size, or batch-size quotas.
 
     `timeout` is how long to keep trying before giving up on the registry.
     Launchers routinely start ranks before it is listening, so waiting is the

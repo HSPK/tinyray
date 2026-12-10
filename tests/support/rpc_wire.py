@@ -7,7 +7,6 @@ from typing import Any
 import msgspec
 
 PROTOCOL = 1
-MAX_FRAME = 32 << 20
 
 
 def frame(value: Any) -> bytes:
@@ -51,8 +50,6 @@ def recv_exact(connection: socket.socket, length: int) -> bytes:
 
 def recv_frame(connection: socket.socket) -> bytes:
     length = struct.unpack(">I", recv_exact(connection, 4))[0]
-    if length > MAX_FRAME:
-        raise ValueError(f"reply frame declares {length} bytes")
     return recv_exact(connection, length)
 
 

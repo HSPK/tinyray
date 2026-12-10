@@ -1,13 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const RPC_PROTOCOL: u16 = 1;
-/// Method RPC is a control-plane protocol, not a bulk data transport.
-///
-/// Thirty-two MiB leaves room for model-heavy control messages and complete
-/// large exception text plus traceback while bounding each individual frame.
-pub const MAX_RPC_FRAME_BYTES: usize = 32 << 20;
-pub const MAX_RPC_REQUEST_ID_BYTES: usize = 200;
-pub const MAX_RPC_BATCH: u16 = 128;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -77,7 +70,7 @@ pub struct RpcRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(rename = "batch", default, skip_serializing_if = "Option::is_none")]
-    pub batch_len: Option<u16>,
+    pub batch_len: Option<usize>,
     #[serde(rename = "body", with = "serde_bytes")]
     pub payload: Vec<u8>,
 }
@@ -107,7 +100,7 @@ impl RpcRequest {
         request_id: impl Into<String>,
         caller: impl Into<String>,
         target: impl Into<String>,
-        batch_len: u16,
+        batch_len: usize,
         payload: Vec<u8>,
     ) -> Self {
         Self {
@@ -132,9 +125,9 @@ pub struct RpcReply {
     pub request_id: String,
     pub status: RpcStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch_index: Option<u16>,
+    pub batch_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed: Option<u16>,
+    pub completed: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
     #[serde(rename = "body", with = "serde_bytes")]

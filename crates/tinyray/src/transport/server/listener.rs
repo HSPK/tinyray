@@ -130,17 +130,10 @@ where
             accepted = accept() => match accepted {
                 Ok((stream, _)) => {
                     backoff = min_backoff;
-                    let Some(admission) = try_admit_slots(
-                        &state.global_connections,
-                        &state.connection_admission,
-                    ) else {
-                        state.counters.connections_refused.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
                     let _ = stream.set_nodelay(true);
                     let (reader, writer) = stream.into_split();
                     let tracked = ServerReader::new(state.clone(), reader);
-                    connections.spawn(serve_connection(tracked, writer, admission));
+                    connections.spawn(serve_connection(tracked, writer));
                 }
                 Err(_) if state.closed.load(Ordering::Acquire) => break,
                 Err(error) => {

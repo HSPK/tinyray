@@ -1,7 +1,5 @@
 use super::*;
 
-static GLOBAL_REPLIES: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
-
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: String,
@@ -24,7 +22,6 @@ impl ServerConfig {
 #[derive(Clone, Debug, Default)]
 pub struct ServerStats {
     pub calls: u64,
-    pub connections_refused: u64,
     pub failed: u64,
     pub in_flight: usize,
     pub peak_in_flight: usize,
@@ -51,12 +48,6 @@ struct ServerState {
     identity: String,
     service: Arc<dyn Service>,
     ownership: Option<Arc<AtomicBool>>,
-    connection_admission: Arc<Semaphore>,
-    global_connections: Arc<Semaphore>,
-    frames: Arc<Semaphore>,
-    global_frames: Arc<Semaphore>,
-    replies: Arc<Semaphore>,
-    global_replies: Arc<Semaphore>,
     counters: Arc<ServerCounters>,
     closed: AtomicBool,
     shutdown: Notify,
@@ -74,7 +65,8 @@ struct ServerCounters {
     small_frame_bytes: Arc<AtomicUsize>,
     bulk_frame_bytes: Arc<AtomicUsize>,
     calls: AtomicU64,
-    connections_refused: AtomicU64,
+    connections: AtomicUsize,
+    frames_in_flight: AtomicUsize,
     failed: AtomicU64,
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
@@ -115,14 +107,6 @@ impl Server {
             identity: config.identity,
             service,
             ownership: config.ownership,
-            connection_admission: Arc::new(Semaphore::new(SERVER_CONNECTION_LIMIT)),
-            global_connections: server_global_connections(),
-            frames: Arc::new(Semaphore::new(SERVER_FRAME_LIMIT)),
-            global_frames: server_global_frames(),
-            replies: Arc::new(Semaphore::new(SERVER_FRAME_LIMIT)),
-            global_replies: GLOBAL_REPLIES
-                .get_or_init(|| Arc::new(Semaphore::new(GLOBAL_FRAME_LIMIT)))
-                .clone(),
             counters: Arc::new(ServerCounters::default()),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
@@ -163,14 +147,12 @@ impl Server {
         let counters = &self.state.counters;
         ServerStats {
             calls: counters.calls.load(Ordering::Relaxed),
-            connections_refused: counters.connections_refused.load(Ordering::Relaxed),
             failed: counters.failed.load(Ordering::Relaxed),
             in_flight: counters.in_flight.load(Ordering::Relaxed),
             peak_in_flight: counters.peak_in_flight.load(Ordering::Relaxed),
             busy_ms: counters.busy_ns.load(Ordering::Relaxed) / 1_000_000,
-            connections: SERVER_CONNECTION_LIMIT
-                - self.state.connection_admission.available_permits(),
-            frames_in_flight: SERVER_FRAME_LIMIT - self.state.frames.available_permits(),
+            connections: counters.connections.load(Ordering::Relaxed),
+            frames_in_flight: counters.frames_in_flight.load(Ordering::Relaxed),
             small_frame_bytes: counters.small_frame_bytes.load(Ordering::Relaxed),
             bulk_frame_bytes: counters.bulk_frame_bytes.load(Ordering::Relaxed),
         }
@@ -303,89 +285,36 @@ impl Drop for Flight {
 }
 
 struct ServerConnection {
-    server: Arc<ServerState>,
     writer: AsyncMutex<Option<OwnedWriteHalf>>,
     closed: AtomicBool,
     shutdown: Notify,
     requests: Mutex<HashMap<String, CancellationToken>>,
-    global_replies: Arc<Semaphore>,
-    replies: Arc<Semaphore>,
 }
 
 impl ServerConnection {
-    fn new(state: &Arc<ServerState>, writer: OwnedWriteHalf) -> Self {
+    fn new(writer: OwnedWriteHalf) -> Self {
         Self {
-            server: state.clone(),
             writer: AsyncMutex::new(Some(writer)),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
             requests: Mutex::default(),
-            global_replies: state.global_replies.clone(),
-            replies: state.replies.clone(),
         }
-    }
-
-    async fn prepare(&self, reply: &RpcReply) -> Option<AdmittedFrame> {
-        struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if buf.len() > MAX_RPC_FRAME_BYTES - self.0 {
-                    return Err(std::io::Error::other("RPC reply exceeds frame limit"));
-                }
-                self.0 += buf.len();
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut length = Count(0);
-        rmp_serde::encode::write_named(&mut length, reply).ok()?;
-        if self.closed.load(Ordering::Acquire) || self.server.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let admission = if let Some(admission) =
-            try_admit_slots(&self.global_replies, &self.replies)
-        {
-            admission
-        } else {
-            let shutdown = self.shutdown.notified();
-            let server_shutdown = self.server.shutdown.notified();
-            tokio::pin!(shutdown, server_shutdown);
-            shutdown.as_mut().enable();
-            server_shutdown.as_mut().enable();
-            if self.closed.load(Ordering::Acquire) || self.server.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            tokio::select! {
-                _ = shutdown => return None,
-                _ = server_shutdown => return None,
-                admission = async {
-                    let local = self.replies.clone().acquire_owned().await
-                        .expect("reply admission is never closed");
-                    let global = self.global_replies.clone().acquire_owned().await
-                        .expect("reply admission is never closed");
-                    (global, local)
-                } => admission,
-            }
-        };
-        let mut bytes = Vec::with_capacity(length.0);
-        rmp_serde::encode::write_named(&mut bytes, reply).ok()?;
-        Some(AdmittedFrame { bytes, admission })
     }
 
     async fn write(&self, reply: RpcReply) {
-        let frame = self.prepare(&reply).await;
+        let frame = encode_message(&reply, usize::MAX);
         drop(reply);
         self.write_prepared(frame, None).await;
     }
 
-    async fn write_prepared(&self, frame: Option<AdmittedFrame>, active: Option<&str>) {
-        let Some(frame) = frame else {
-            // A handler may have already run: never report overload here as
-            // a retryable pre-dispatch refusal.
-            self.close();
-            return;
+    async fn write_prepared(&self, frame: Result<Vec<u8>, FrameError>, active: Option<&str>) {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                eprintln!("tinyray RPC reply encoding failed: {error}");
+                self.close();
+                return;
+            }
         };
         let mut slot = self.writer.lock().await;
         if self.closed.load(Ordering::Acquire) {
@@ -403,8 +332,7 @@ impl ServerConnection {
         let written = !self.closed.load(Ordering::Acquire)
             && tokio::select! {
                 _ = shutdown => false,
-                result = tokio::time::timeout(SERVER_WRITE_TIMEOUT,
-                    write_frame_bytes(&mut writer, &frame.bytes, MAX_RPC_FRAME_BYTES)) => matches!(result, Ok(Ok(()))),
+                result = write_frame_bytes(&mut writer, &frame, usize::MAX) => result.is_ok(),
             };
         if written {
             *slot = Some(writer);
@@ -433,18 +361,7 @@ impl ServerConnection {
 enum ServerConnectionEvent {
     Ready(std::io::Result<()>),
     Joined(Option<Result<(), tokio::task::JoinError>>),
-    TimedOut,
     Shutdown,
-}
-
-async fn wait_server_readable(
-    reader: &mut OwnedReadHalf,
-    deadline: Option<TokioInstant>,
-) -> Result<std::io::Result<()>, tokio::time::error::Elapsed> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, reader.readable()).await,
-        None => Ok(reader.readable().await),
-    }
 }
 
 struct ServerReader {
@@ -454,6 +371,7 @@ struct ServerReader {
 
 impl ServerReader {
     fn new(state: Arc<ServerState>, reader: OwnedReadHalf) -> Self {
+        state.counters.connections.fetch_add(1, Ordering::Relaxed);
         #[cfg(unix)]
         state
             .inherited_connections
@@ -464,6 +382,10 @@ impl ServerReader {
 
 impl Drop for ServerReader {
     fn drop(&mut self) {
+        self.state
+            .counters
+            .connections
+            .fetch_sub(1, Ordering::Relaxed);
         #[cfg(unix)]
         {
             let _guard = self.state.fd_gate.lock().unwrap();
@@ -474,14 +396,10 @@ impl Drop for ServerReader {
     }
 }
 
-async fn serve_connection(
-    mut tracked: ServerReader,
-    writer: OwnedWriteHalf,
-    _admission: SlotPermits,
-) {
+async fn serve_connection(mut tracked: ServerReader, writer: OwnedWriteHalf) {
     let state = &tracked.state;
     let reader = &mut tracked.reader;
-    let connection = Arc::new(ServerConnection::new(state, writer));
+    let connection = Arc::new(ServerConnection::new(writer));
     let mut requests = JoinSet::new();
     loop {
         while let Some(joined) = requests.try_join_next() {
@@ -497,20 +415,14 @@ async fn serve_connection(
             break;
         }
         let mut first = [0u8; 1];
-        let deadline = requests
-            .is_empty()
-            .then(|| TokioInstant::now() + SERVER_FRAME_TIMEOUT);
         let event = tokio::select! {
             _ = &mut server_shutdown => ServerConnectionEvent::Shutdown,
             _ = &mut peer_shutdown => ServerConnectionEvent::Shutdown,
             joined = requests.join_next(), if !requests.is_empty() => ServerConnectionEvent::Joined(joined),
-            ready = wait_server_readable(reader, deadline) => match ready {
-                Ok(ready) => ServerConnectionEvent::Ready(ready),
-                Err(_) => ServerConnectionEvent::TimedOut,
-            },
+            ready = reader.readable() => ServerConnectionEvent::Ready(ready),
         };
         match event {
-            ServerConnectionEvent::Shutdown | ServerConnectionEvent::TimedOut => break,
+            ServerConnectionEvent::Shutdown => break,
             ServerConnectionEvent::Joined(Some(Ok(()))) => {
                 continue;
             }
@@ -547,35 +459,18 @@ async fn serve_connection(
                 }
             },
         }
-        let frame_deadline = TokioInstant::now() + SERVER_FRAME_TIMEOUT;
-        let deadline = deadline.map_or(frame_deadline, |prior| prior.min(frame_deadline));
         let frame = tokio::select! {
             _ = server_shutdown => break,
             _ = peer_shutdown => break,
             frame = read_server_frame_after_first(
                 reader,
                 first[0],
-                &state.global_frames,
-                &state.frames,
                 &state.counters,
-                deadline,
             ) => frame,
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(ServerFrameError::TimedOut) => break,
-            Err(ServerFrameError::Admission) => {
-                connection
-                    .write(RpcReply::error(
-                        "",
-                        RpcStatus::ConcurrencyRefused,
-                        "Busy",
-                        "the native RPC in-flight frame limit is full",
-                    ))
-                    .await;
-                break;
-            }
-            Err(ServerFrameError::Frame(error)) => {
+            Err(error) => {
                 connection
                     .write(RpcReply::error(
                         "",
@@ -616,9 +511,7 @@ async fn serve_connection(
             }
         };
         drop(frame.bytes);
-        let (input_slots, input_bytes) = frame.admission;
-        // Frame admission protects decoding, not the lifetime of a handler.
-        drop(input_slots);
+        let input_bytes = frame.accounting;
         if let Err(error) = validate_request(&request) {
             connection
                 .write(RpcReply::error(
@@ -734,19 +627,19 @@ async fn serve_connection(
                 error: response.error,
                 payload: response.payload,
             };
-            let prepared = match connection_for_request.prepare(&reply).await {
-                Some(frame) => Some(frame),
-                None => {
+            let prepared = match encode_message(&reply, usize::MAX) {
+                Ok(frame) => Ok(frame),
+                Err(error) => {
                     reply = RpcReply::error(
                         &request_id,
                         RpcStatus::Internal,
                         "ReplyError",
-                        "RPC reply exceeds the frame limit",
+                        error.to_string(),
                     );
-                    connection_for_request.prepare(&reply).await
+                    encode_message(&reply, usize::MAX)
                 }
             };
-            flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);
+            flight.answered(prepared.is_err() || reply.status != RpcStatus::Success);
             drop(reply);
             drop(input_bytes);
             drop(flight);
@@ -760,9 +653,9 @@ async fn serve_connection(
     while requests.join_next().await.is_some() {}
 }
 
-struct AdmittedFrame<A = SlotPermits> {
+struct InputFrame {
     bytes: Vec<u8>,
-    admission: A,
+    accounting: InputFrameBytes,
 }
 
 struct InputFrameBytes {
@@ -791,52 +684,38 @@ impl Drop for InputFrameBytes {
     }
 }
 
-enum ServerFrameError {
-    Frame(FrameError),
-    TimedOut,
-    Admission,
+struct ReceivingFrame(Arc<ServerCounters>);
+
+impl Drop for ReceivingFrame {
+    fn drop(&mut self) {
+        self.0.frames_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 async fn read_server_frame_after_first<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     first: u8,
-    global: &Arc<Semaphore>,
-    server: &Arc<Semaphore>,
-    counters: &ServerCounters,
-    deadline: TokioInstant,
-) -> Result<AdmittedFrame<(SlotPermits, InputFrameBytes)>, ServerFrameError> {
+    counters: &Arc<ServerCounters>,
+) -> Result<InputFrame, FrameError> {
+    counters.frames_in_flight.fetch_add(1, Ordering::Relaxed);
+    let _receiving = ReceivingFrame(counters.clone());
     let mut prefix = [0u8; 4];
     prefix[0] = first;
     let mut received = 1;
     while received < prefix.len() {
-        let count = tokio::time::timeout_at(deadline, reader.read(&mut prefix[received..]))
-            .await
-            .map_err(|_| ServerFrameError::TimedOut)?
-            .map_err(|error| ServerFrameError::Frame(FrameError::Io(error)))?;
+        let count = reader.read(&mut prefix[received..]).await?;
         if count == 0 {
-            return Err(ServerFrameError::Frame(FrameError::TruncatedPrefix {
-                received,
-            }));
+            return Err(FrameError::TruncatedPrefix { received });
         }
         received += count;
     }
     let length = u32::from_be_bytes(prefix) as usize;
     if length == 0 {
-        return Err(ServerFrameError::Frame(FrameError::EmptyFrame));
+        return Err(FrameError::EmptyFrame);
     }
-    if length > MAX_RPC_FRAME_BYTES {
-        return Err(ServerFrameError::Frame(FrameError::FrameTooLarge {
-            length,
-            maximum: MAX_RPC_FRAME_BYTES,
-        }));
-    }
-    let slots = try_admit_slots(global, server).ok_or(ServerFrameError::Admission)?;
-    let admission = (slots, InputFrameBytes::track(counters, length));
-    let bytes = tokio::time::timeout_at(deadline, read_frame_body(reader, length))
-        .await
-        .map_err(|_| ServerFrameError::TimedOut)?
-        .map_err(ServerFrameError::Frame)?;
-    Ok(AdmittedFrame { bytes, admission })
+    let accounting = InputFrameBytes::track(counters, length);
+    let bytes = read_frame_body(reader, length).await?;
+    Ok(InputFrame { bytes, accounting })
 }
 
 #[derive(Deserialize)]
@@ -856,7 +735,7 @@ struct BorrowedRpcRequest<'a> {
     #[serde(default)]
     method: Option<String>,
     #[serde(rename = "batch", default)]
-    batch_len: Option<u16>,
+    batch_len: Option<usize>,
     #[serde(borrow, rename = "body", with = "serde_bytes")]
     payload: &'a [u8],
 }
@@ -869,7 +748,7 @@ struct ServerRpcRequest {
     target: String,
     operation: RpcOperation,
     method: Option<String>,
-    batch_len: Option<u16>,
+    batch_len: Option<usize>,
     payload: Arc<[u8]>,
 }
 
@@ -897,13 +776,12 @@ fn validate_request(request: &ServerRpcRequest) -> Result<(), String> {
         ));
     }
     if request.request_id.is_empty()
-        || request.request_id.len() > MAX_RPC_REQUEST_ID_BYTES
         || !request
             .request_id
             .bytes()
             .all(|byte| byte.is_ascii() && (b' '..=b'~').contains(&byte))
     {
-        return Err("request id must be 1-200 bytes of printable ASCII".into());
+        return Err("request id must be nonempty printable ASCII".into());
     }
     match request.operation {
         RpcOperation::Call => {
@@ -919,12 +797,8 @@ fn validate_request(request: &ServerRpcRequest) -> Result<(), String> {
             }
         }
         RpcOperation::Batch => {
-            if request.method.is_some()
-                || request.batch_len.is_none_or(|count| count > MAX_RPC_BATCH)
-            {
-                return Err(format!(
-                    "batch metadata needs no method and a length from 0 through {MAX_RPC_BATCH}"
-                ));
+            if request.method.is_some() || request.batch_len.is_none() {
+                return Err("batch metadata needs no method and a non-negative length".into());
             }
         }
     }
@@ -936,78 +810,3 @@ mod fork_tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncWriteExt;
-
-    #[test]
-    fn connection_admission_is_global_and_per_server() {
-        let global = Arc::new(Semaphore::new(2));
-        let server = Arc::new(Semaphore::new(1));
-        let first = try_admit_slots(&global, &server).unwrap();
-        assert!(try_admit_slots(&global, &server).is_none());
-        drop(first);
-        assert!(try_admit_slots(&global, &server).is_some());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn silent_first_frame_readiness_uses_the_absolute_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let writer = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut reader, _) = stream.into_split();
-        let started = TokioInstant::now();
-        let deadline = started + Duration::from_secs(1);
-        assert!(wait_server_readable(&mut reader, Some(deadline))
-            .await
-            .is_err());
-        assert_eq!(started.elapsed(), Duration::from_secs(1));
-        drop(writer);
-    }
-
-    #[tokio::test]
-    async fn readiness_does_not_consume_the_first_frame_byte() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut writer = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut reader, _) = stream.into_split();
-        writer.write_all(&[0x7f]).await.unwrap();
-        wait_server_readable(
-            &mut reader,
-            Some(TokioInstant::now() + Duration::from_secs(1)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut first = [0u8; 1];
-        assert_eq!(reader.try_read(&mut first).unwrap(), 1);
-        assert_eq!(first, [0x7f]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn prefix_and_body_share_the_original_absolute_deadline() {
-        let (mut writer, mut reader) = tokio::io::duplex(16);
-        let sending = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            writer.write_all(&[0, 0, 4, 1, 2]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            writer.write_all(&[3, 4]).await.unwrap();
-        });
-        let global = Arc::new(Semaphore::new(1));
-        let server = Arc::new(Semaphore::new(1));
-        let counters = ServerCounters::default();
-        let deadline = TokioInstant::now() + Duration::from_secs(1);
-        assert!(matches!(
-            read_server_frame_after_first(&mut reader, 0, &global, &server, &counters, deadline)
-                .await,
-            Err(ServerFrameError::TimedOut)
-        ));
-        sending.abort();
-    }
-}

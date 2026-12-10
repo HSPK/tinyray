@@ -6,10 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
-use tinyray_proto::rpc::{
-    RpcError, RpcOperation, RpcRequest, RpcStatus, MAX_RPC_BATCH, MAX_RPC_FRAME_BYTES,
-    MAX_RPC_REQUEST_ID_BYTES, RPC_PROTOCOL,
-};
+use tinyray_proto::rpc::{RpcError, RpcOperation, RpcRequest, RpcStatus, RPC_PROTOCOL};
 
 mod lifecycle;
 
@@ -42,6 +39,7 @@ impl RpcGlobal {
     fn new() -> Result<Arc<Self>, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(RUNTIME_WORKERS)
+            .max_blocking_threads(usize::MAX - RUNTIME_WORKERS)
             .enable_all()
             .thread_name("tinyray-rpc")
             .build()
@@ -139,12 +137,12 @@ impl RpcOutcome {
     }
 
     #[getter]
-    fn batch_index(&self) -> Option<u16> {
+    fn batch_index(&self) -> Option<usize> {
         self.reply.as_ref().and_then(|reply| reply.batch_index)
     }
 
     #[getter]
-    fn completed(&self) -> Option<u16> {
+    fn completed(&self) -> Option<usize> {
         self.reply.as_ref().and_then(|reply| reply.completed)
     }
 
@@ -246,7 +244,6 @@ fn valid_method(method: &str) -> bool {
 
 fn valid_request_id(request_id: &str) -> bool {
     !request_id.is_empty()
-        && request_id.len() <= MAX_RPC_REQUEST_ID_BYTES
         && request_id
             .bytes()
             .all(|byte| byte.is_ascii() && (b' '..=b'~').contains(&byte))
@@ -260,7 +257,7 @@ fn validate_request(request: &RpcRequest) -> Result<(), String> {
         ));
     }
     if !valid_request_id(&request.request_id) {
-        return Err("request id must be 1-200 bytes of printable ASCII".into());
+        return Err("request id must be nonempty printable ASCII".into());
     }
     match request.operation {
         RpcOperation::Call => {
@@ -276,12 +273,8 @@ fn validate_request(request: &RpcRequest) -> Result<(), String> {
             }
         }
         RpcOperation::Batch => {
-            if request.method.is_some()
-                || request.batch_len.is_none_or(|count| count > MAX_RPC_BATCH)
-            {
-                return Err(format!(
-                    "batch metadata needs no method and a length from 0 through {MAX_RPC_BATCH}"
-                ));
+            if request.method.is_some() || request.batch_len.is_none() {
+                return Err("batch metadata needs no method and a non-negative length".into());
             }
         }
     }
@@ -294,7 +287,7 @@ fn make_request(
     caller_seated: Option<bool>,
     target: String,
     method: Option<String>,
-    batch_len: Option<u16>,
+    batch_len: Option<usize>,
     payload: Vec<u8>,
 ) -> Result<RpcRequest, String> {
     let mut request = match (method, batch_len) {
@@ -370,9 +363,9 @@ fn rpc_call_sync(
     target: String,
     // PyBackedBytes avoids PyO3's eager Vec extraction copy at the FFI boundary.
     payload: PyBackedBytes,
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     method: Option<String>,
-    batch_len: Option<u16>,
+    batch_len: Option<usize>,
     caller_seated: Option<bool>,
 ) -> PyResult<RpcOutcome> {
     let request = make_request(
@@ -391,7 +384,7 @@ fn rpc_call_sync(
     let global = current_global().map_err(PyRuntimeError::new_err)?;
     let client = global.client.clone();
     let outcome = py.allow_threads(move || {
-        client.request(request, endpoint, Duration::from_millis(timeout_ms))
+        client.request(request, endpoint, timeout_ms.map(Duration::from_millis))
     });
     Ok(RpcOutcome::from_result(outcome))
 }
@@ -408,9 +401,9 @@ fn rpc_call_async(
     target: String,
     // Keep the borrowed Python buffer until the one owned async request copy.
     payload: PyBackedBytes,
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     method: Option<String>,
-    batch_len: Option<u16>,
+    batch_len: Option<usize>,
     caller_seated: Option<bool>,
 ) -> PyResult<RpcCallTicket> {
     let request = make_request(
@@ -438,7 +431,7 @@ fn rpc_call_async(
                     .request_cancellable_async(
                         request,
                         endpoint,
-                        Duration::from_millis(timeout_ms),
+                        timeout_ms.map(Duration::from_millis),
                         task_cancellation.clone(),
                     )
                     .await,
@@ -518,23 +511,6 @@ fn rpc_debug_state() -> PyResult<HashMap<String, u64>> {
         ),
         ("in_flight".into(), stats.in_flight as u64),
         ("connections_opened".into(), stats.connections_opened),
-        ("connection_limit".into(), stats.connection_limit as u64),
-        (
-            "endpoint_connection_limit".into(),
-            stats.endpoint_connection_limit as u64,
-        ),
-        (
-            "connection_in_flight_limit".into(),
-            stats.connection_in_flight_limit as u64,
-        ),
-        (
-            "endpoint_in_flight_limit".into(),
-            stats.endpoint_in_flight_limit as u64,
-        ),
-        (
-            "process_in_flight_limit".into(),
-            stats.process_in_flight_limit as u64,
-        ),
     ]))
 }
 
@@ -605,8 +581,8 @@ impl tinyray::Service for PythonService {
                             String,
                             String,
                             String,
-                            Option<u16>,
-                            Option<u16>,
+                            Option<usize>,
+                            Option<usize>,
                         )>()
                     })
                     .map(
@@ -754,7 +730,6 @@ impl SharedRpcServer {
         let stats = server.stats();
         HashMap::from([
             ("calls".into(), stats.calls),
-            ("connections_refused".into(), stats.connections_refused),
             ("failed".into(), stats.failed),
             ("in_flight".into(), stats.in_flight as u64),
             ("peak_in_flight".into(), stats.peak_in_flight as u64),
@@ -804,7 +779,6 @@ pub fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("RPC_STATUS_INTERNAL", status_code(RpcStatus::Internal))?;
     module.add("RPC_PROTOCOL", RPC_PROTOCOL)?;
-    module.add("RPC_MAX_FRAME_BYTES", MAX_RPC_FRAME_BYTES)?;
     module.add_class::<RpcOutcome>()?;
     module.add_class::<RpcCompletion>()?;
     module.add_class::<RpcCallTicket>()?;

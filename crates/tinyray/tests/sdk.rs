@@ -930,7 +930,7 @@ fn fork_closes_a_connect_in_progress_rust_client_socket() {
     connection.read_exact(&mut body).unwrap();
     let request: RpcRequest = decode_message(&body).unwrap();
     let reply = RpcReply::success(request.request_id, rmp_serde::to_vec_named("pong").unwrap());
-    let body = encode_message(&reply, tinyray_proto::rpc::MAX_RPC_FRAME_BYTES).unwrap();
+    let body = encode_message(&reply, usize::MAX).unwrap();
     connection
         .write_all(&(body.len() as u32).to_be_bytes())
         .unwrap();

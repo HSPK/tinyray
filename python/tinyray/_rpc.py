@@ -6,7 +6,6 @@ import asyncio
 import atexit
 import contextlib
 import contextvars
-import hashlib
 import itertools
 import math
 import threading
@@ -29,9 +28,7 @@ from ._errors import (
 )
 from ._msgpack import convert, convert_msgpack, dumps, loads, validate_type
 
-DEFAULT_TIMEOUT = 30.0
-MAX_BATCH = 128
-_MAX_REQUEST_ID = 200
+DEFAULT_TIMEOUT = None
 
 _caller: tuple[str, bool | None] = ("", None)
 _anonymous = f"anon-{uuid.uuid4().hex}"
@@ -138,15 +135,7 @@ def _request_id() -> str:
 
 
 def _generated_request_id(identity: str, sequence: int) -> str:
-    suffix = f"-{sequence}"
-    direct = identity + suffix
-    if len(direct) <= _MAX_REQUEST_ID:
-        return direct
-    identity_digest = hashlib.sha256(identity.encode("ascii")).hexdigest()
-    fixed = f"~{identity_digest}{suffix}"
-    if len(fixed) <= _MAX_REQUEST_ID:
-        return identity[: _MAX_REQUEST_ID - len(fixed)] + fixed
-    return hashlib.sha256(f"{identity}\0{sequence}".encode("ascii")).hexdigest()
+    return f"{identity}-{sequence}"
 
 
 @contextlib.contextmanager
@@ -159,11 +148,6 @@ def request_id(value: str) -> Iterator[str]:
             f"a request id has to be printable ASCII; got {value!r}. It travels "
             "in every native RPC envelope."
         )
-    if len(value.encode()) > _MAX_REQUEST_ID:
-        raise ValueError(
-            f"a request id of {len(value.encode())} bytes is too long; keep it "
-            "under 200. It is sent on every attempt."
-        )
     # Contexts (and their reset tokens) survive fork; a parent's pin does not.
     token = _pinned.set((_anonymous, value))
     try:
@@ -173,12 +157,7 @@ def request_id(value: str) -> Iterator[str]:
 
 
 def _batch_request_id(root: str, index: int) -> str:
-    suffix = f":{index}"
-    if len(root) + len(suffix) <= _MAX_REQUEST_ID:
-        return root + suffix
-    digest = hashlib.sha256(root.encode()).hexdigest()
-    prefix = root[: _MAX_REQUEST_ID - len(digest) - len(suffix) - 1]
-    return f"{prefix}~{digest}{suffix}"
+    return f"{root}:{index}"
 
 
 def _timeout_ms(timeout: float, *, operation: str = "RPC") -> int:
@@ -303,7 +282,7 @@ def _native_sync(
     name: str,
     body: bytes,
     request: str,
-    timeout: float,
+    timeout: float | None,
     batch_size: int | None,
 ) -> Any:
     caller, seated = _caller
@@ -313,7 +292,7 @@ def _native_sync(
         caller,
         handle.identity,
         body,
-        _timeout_ms(timeout),
+        None if timeout is None else _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
         caller_seated=seated,
@@ -327,7 +306,7 @@ def invoke(
     handle: Any,
     name: str,
     payload: Any,
-    timeout: float,
+    timeout: float | None,
     *,
     _batch_size: int | None = None,
     _return_type: Any = _RAW_RETURN,
@@ -348,7 +327,7 @@ async def _await_native(
     name: str,
     body: bytes,
     request: str,
-    timeout: float,
+    timeout: float | None,
     batch_size: int | None,
 ) -> Any:
     loop = asyncio.get_running_loop()
@@ -374,7 +353,7 @@ async def _await_native(
         caller,
         handle.identity,
         body,
-        _timeout_ms(timeout),
+        None if timeout is None else _timeout_ms(timeout),
         method=None if batch_size is not None else name,
         batch_len=batch_size,
         caller_seated=seated,
@@ -393,7 +372,7 @@ async def ainvoke(
     handle: Any,
     name: str,
     payload: Any,
-    timeout: float,
+    timeout: float | None,
     *,
     _batch_size: int | None = None,
     _return_type: Any = _RAW_RETURN,
@@ -438,23 +417,23 @@ def _call_payload(call: Call) -> dict[str, Any]:
 def _batch_payload(calls: Iterable[Call]) -> list[dict[str, Any]]:
     items = []
     for index, call in enumerate(calls):
-        if index >= MAX_BATCH:
-            raise ValueError(f"a batch can contain at most {MAX_BATCH} calls")
         if not isinstance(call, Call):
             raise TypeError(f"batch item {index} has to be a Call")
         items.append(_call_payload(call))
     return items
 
 
-def batch(handle: Any, calls: Iterable[Call], timeout: float = DEFAULT_TIMEOUT) -> list[Any]:
-    """Run up to 128 calls in order, stopping at the first failure. Not atomic."""
+def batch(handle: Any, calls: Iterable[Call], timeout: float | None = DEFAULT_TIMEOUT) -> list[Any]:
+    """Run calls in order, stopping at the first failure. Not atomic."""
     items = _batch_payload(calls)
     if not items:
         return []
     return invoke(handle, "batch", {"calls": items}, timeout, _batch_size=len(items))
 
 
-async def abatch(handle: Any, calls: Iterable[Call], timeout: float = DEFAULT_TIMEOUT) -> list[Any]:
+async def abatch(
+    handle: Any, calls: Iterable[Call], timeout: float | None = DEFAULT_TIMEOUT
+) -> list[Any]:
     """Await a native batch; cancellation stops waiting, not remote execution."""
     items = _batch_payload(calls)
     if not items:
@@ -481,14 +460,14 @@ class BoundMethod:
         self,
         handle: Any,
         name: str,
-        timeout: float,
+        timeout: float | None,
         send: Any = invoke,
         return_type: Any = _RAW_RETURN,
     ):
         self._handle, self._name, self._timeout, self._send = handle, name, timeout, send
         self._return_type = return_type
 
-    def timeout(self, seconds: float) -> BoundMethod:
+    def timeout(self, seconds: float | None) -> BoundMethod:
         return BoundMethod(self._handle, self._name, seconds, self._send, self._return_type)
 
     def returns(self, return_type: Any) -> BoundMethod:

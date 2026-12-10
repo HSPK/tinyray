@@ -1,12 +1,26 @@
 use tinyray_proto::rpc::{
-    RpcError, RpcOperation, RpcReply, RpcRequest, RpcRequestHeader, RpcStatus, MAX_RPC_FRAME_BYTES,
-    RPC_PROTOCOL,
+    RpcError, RpcOperation, RpcReply, RpcRequest, RpcRequestHeader, RpcStatus, RPC_PROTOCOL,
 };
 use tinyray_proto::wire::{decode_message, encode_message};
 
 #[test]
-fn method_frames_keep_the_documented_control_plane_cap() {
-    assert_eq!(MAX_RPC_FRAME_BYTES, 32 << 20);
+fn batch_metadata_does_not_truncate_at_u16() {
+    let request = RpcRequest::batch("large-batch", "caller", "peer", 70_000, vec![]);
+    let raw = encode_message(&request, usize::MAX).unwrap();
+    assert_eq!(
+        decode_message::<RpcRequest>(&raw).unwrap().batch_len,
+        Some(70_000)
+    );
+    let mut reply = RpcReply::error(
+        "large-batch",
+        RpcStatus::RemoteError,
+        "ValueError",
+        "failed",
+    );
+    reply.batch_index = Some(69_999);
+    reply.completed = Some(69_999);
+    let raw = encode_message(&reply, usize::MAX).unwrap();
+    assert_eq!(decode_message::<RpcReply>(&raw).unwrap(), reply);
 }
 
 #[test]
@@ -18,7 +32,7 @@ fn call_envelope_round_trips_opaque_bytes() {
         "assign",
         vec![0xc4, 0x02, 0x00, 0xff],
     );
-    let raw = encode_message(&request, MAX_RPC_FRAME_BYTES).unwrap();
+    let raw = encode_message(&request, usize::MAX).unwrap();
     let decoded: RpcRequest = decode_message(&raw).unwrap();
     assert_eq!(decoded, request);
     assert_eq!(decoded.protocol, RPC_PROTOCOL);
@@ -36,7 +50,7 @@ fn batch_failure_carries_correlation_and_prefix_metadata() {
         error: Some(RpcError::new("ValueError", "bad item", "trace")),
         payload: vec![0x92, 0x01, 0x02],
     };
-    let raw = encode_message(&reply, MAX_RPC_FRAME_BYTES).unwrap();
+    let raw = encode_message(&reply, usize::MAX).unwrap();
     let decoded: RpcReply = decode_message(&raw).unwrap();
     assert_eq!(decoded, reply);
 }
@@ -67,7 +81,7 @@ fn rpc_envelope_codec_microbenchmark() {
     let rounds = 10_000;
     let started = std::time::Instant::now();
     for _ in 0..rounds {
-        let raw = encode_message(&request, MAX_RPC_FRAME_BYTES).unwrap();
+        let raw = encode_message(&request, usize::MAX).unwrap();
         let decoded: RpcRequest = decode_message(&raw).unwrap();
         std::hint::black_box(decoded);
     }

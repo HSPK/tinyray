@@ -3,12 +3,11 @@ use async_trait::async_trait;
 use rmpv::Value as MsgpackValue;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tinyray_proto::rpc::{RpcError, RpcOperation, RpcStatus, MAX_RPC_REQUEST_ID_BYTES};
+use tinyray_proto::rpc::{RpcError, RpcOperation, RpcStatus};
 use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
@@ -63,7 +62,7 @@ pub struct ServiceRequest {
     pub context: CallContext,
     pub operation: RpcOperation,
     pub method: Option<String>,
-    pub batch_len: Option<u16>,
+    pub batch_len: Option<usize>,
     pub payload: Arc<[u8]>,
 }
 
@@ -72,8 +71,8 @@ pub struct ServiceResponse {
     pub status: RpcStatus,
     pub payload: Vec<u8>,
     pub error: Option<RpcError>,
-    pub batch_index: Option<u16>,
-    pub completed: Option<u16>,
+    pub batch_index: Option<usize>,
+    pub completed: Option<usize>,
 }
 
 impl ServiceResponse {
@@ -360,7 +359,7 @@ impl Router {
         request: ServiceRequest,
         check: &(dyn Fn() -> Result<(), ServiceError> + Sync),
     ) -> ServiceResponse {
-        let expected = request.batch_len.unwrap_or_default() as usize;
+        let expected = request.batch_len.unwrap_or_default();
         let envelope: BatchEnvelope = match decode_msgpack(&request.payload) {
             Ok(envelope) => envelope,
             Err(error) => {
@@ -454,8 +453,8 @@ fn batch_error(error: ServiceError, completed: Vec<Vec<u8>>, index: usize) -> Se
         status,
         payload: raw_array(completed),
         error: Some(error.into_rpc()),
-        batch_index: Some(index as u16),
-        completed: Some(index as u16),
+        batch_index: Some(index),
+        completed: Some(index),
     }
 }
 
@@ -476,13 +475,7 @@ fn public_method(name: &str) -> bool {
 }
 
 fn batch_request_id(root: &str, index: usize) -> String {
-    let suffix = format!(":{index}");
-    if root.len() + suffix.len() <= MAX_RPC_REQUEST_ID_BYTES {
-        return format!("{root}{suffix}");
-    }
-    let digest = format!("{:x}", Sha256::digest(root.as_bytes()));
-    let prefix_len = MAX_RPC_REQUEST_ID_BYTES - digest.len() - suffix.len() - 1;
-    format!("{}~{digest}{suffix}", &root[..prefix_len])
+    format!("{root}:{index}")
 }
 
 #[derive(Deserialize)]

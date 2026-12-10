@@ -12,8 +12,8 @@
 | `tinyray.pool(name)` | 拿一个 `Pool` |
 | `tinyray.apool(name)` | 拿一个 `AsyncPool`（方法返回 awaitable） |
 | `tinyray.Call(method, args=(), kwargs=None)` | 描述一个批量 RPC 项 |
-| `tinyray.batch(handle, calls, timeout=30.0)` | 在一个成员上按顺序执行一批调用 |
-| `tinyray.abatch(handle, calls, timeout=30.0)` | 批量调用的异步形式 |
+| `tinyray.batch(handle, calls, timeout=None)` | 在一个成员上按顺序执行一批调用 |
+| `tinyray.abatch(handle, calls, timeout=None)` | 批量调用的异步形式 |
 | `tinyray.__version__` | 装上的版本号 |
 | `tinyray.MAX_STATE` | state 的硬上限，16 KB |
 | `tinyray.FIRST_BEAT_S` | `join(timeout=)` 的默认值，30 秒 |
@@ -125,7 +125,7 @@ TinyRay 不从启动器读取进程数。要等指定数量的就绪成员，由
 
 用 `in_flight`、`peak_in_flight` 和 `busy_ms` 观察服务负载。并发控制由应用在
 RPC 方法中实现，例如使用信号量；tinyray 不额外设置业务执行并发上限。
-客户端在途调用和传输资源限制仍然适用。
+RPC 不额外设置在途调用、连接、收发帧、帧大小或批次大小配额。
 
 ### 发布状态
 
@@ -460,17 +460,14 @@ property 或 native 调用。修改它不会污染其他 Handle、缓存或冻�
 
 ```python
 h.assign("task")                    # 调用
-h.assign.timeout(5.0)("task")       # 单次调用的超时，默认 30 秒
+h.assign.timeout(5.0)("task")       # 显式设置单次调用超时；默认不设截止时间
 h.pull_job.returns(AgentJob)()      # 把 MessagePack 结果恢复成 AgentJob
 ```
 
 `url` 是裸 `host:port`。方法连接持久并可多路复用：每条连接只有一条串行 frame
-写路径和一个 reply reader，最多同时承载 128 个按 request ID 相关的调用，回复可
-乱序到达。每端点最多 256 个本地在途调用、4 条连接；每进程最多 512 个在途调用、
-256 条客户端连接，并只保留 64 条 idle 连接。选择时取当前负载最小的连接；所有
-现有连接都已有两个预留调用时，就继续开连接直到端点的 4 条上限。这样普通并发下
-writer/reader 队列保持很浅，又不会退回一调用一 socket。每帧都是 `u32` 大端长度
-加一张 MessagePack map：
+写路径和一个 reply reader，按 request ID 相关的回复可乱序到达。
+优先复用现有连接，不按调用数量扩连接，也不额外限制连接、连接池或在途调用数。
+每帧都是 `u32` 大端长度加一张 MessagePack map：
 
 Python 与嵌入式 Rust 调用共用这一套公开 `tinyray::Client` 实现。PyO3 层只适配
 Python 值、completion 投递和取消，不再维护第二份连接池、socket reader/writer
@@ -485,21 +482,19 @@ reply = {v: 1, id, status, body: bytes, error?, batch_index?, completed?}
 `body` 对 Rust 是 opaque bytes，里面是一份单独编码的 application value。reply
 status 是 `success`、`method_not_found`、`fenced`、`caller_fault`、
 `concurrency_refused`、`remote_error`、`malformed_protocol`、`internal`。
-畸形、截断、超限、重复或未知 reply ID 会毒掉连接，并按各请求的 frame 是否完整
+畸形、截断、重复或未知 reply ID 会毒掉连接，并按各请求的 frame 是否完整
 写出给所有剩余调用分类。完整写出后超时或取消只移除自己的 waiter；已知 request ID
 的迟到回复会被丢弃，不会毒掉别的调用。没有 HTTP/JSON listener 或兼容 fallback。
-方法 frame 的硬上限是 32 MiB，长度前缀会在分配 body 之前检查；连接数、在途
-frame 数仍有进程和服务级别的上限。请求和响应都不按并发 frame 的累计字节数限流。
-接收 frame 的名额在解码后释放，不随 handler 占用，因此 128 个服务级接收槽和
-512 个进程级接收槽不再是业务执行并发上限。原生 `frames_in_flight` 只统计正在
-接收/解码的 frame，handler 执行数看 `in_flight`。回复队列满时异步等待，关闭
-服务或连接会中断等待，不因队列暂时满而断开复用连接。
+方法 frame 不额外限制大小，但必须能用 `u32` 长度前缀表示。接收缓冲区随实际
+到达的数据增长，不按长度前缀预分配整帧。收发帧不占用配额或等待槽位，回复编码
+一次后直接写出。原生 `frames_in_flight` 统计正在接收的 frame，handler 执行数看
+`in_flight`。内存、文件描述符和网络容量由操作系统约束，应用自行控制请求量。
 并发控制由 RPC 方法自行实现；batch 内部的方法仍串行执行，独立调用和其他
 batch 不会因此被阻塞。
 
-客户端池里的连接最多空闲复用 10 秒。服务端只在没有活跃调用时按 15 秒 idle
-关闭连接；一旦 frame 开始，prefix/body 共用一份绝对 15 秒截止时间。这个 5 秒
-余量让客户端先丢弃过期池项，服务端也不会为永远沉默的 peer 永久保留 task。
+客户端会清理空闲超过 10 秒的缓存连接，不中断在途调用。服务端没有固定读写
+截止时间。Python RPC 默认不设调用截止时间；需要时用 `.timeout(seconds)`，
+用 `.timeout(None)` 恢复不设截止时间。
 
 标准 dataclass 可以直接作为参数和返回值：
 
@@ -643,9 +638,9 @@ Context 可以是普通参数、位置专用参数或关键字专用参数。其
 **自称的身份，不是认证。** 这个系统里任期号本来也是成员自己生成的。它买到的是
 "调用方不会忘了传、也不会传错"，仅此而已。
 
-`request_id` 默认每次调用都不同，两侧的日志因此能指着同一次尝试说话。调用方
-identity 太长时会保留可读前缀、加入 identity 的 SHA-256 和精确序号，始终不超过
-200 字节；显式 `request_id()` 仍按原规则拒绝超长值。
+`request_id` 默认由完整调用方 identity 和递增序号生成，每次调用都不同，两侧
+日志因此能指着同一次尝试说话。显式 `request_id()` 必须是非空可打印 ASCII，
+不额外限制长度。
 
 要让重试共用一个名字以便业务核对结果或去重，把重试循环整个包起来：
 
@@ -681,7 +676,7 @@ results = tinyray.batch(handle, calls)
 results = await tinyray.abatch(handle, calls)
 ```
 
-每批最多 128 项，全部发给同一个成员，顺序执行，第一项失败就停止。空批次是本地
+每批不额外限制项数，全部发给同一个成员，顺序执行，第一项失败就停止。空批次是本地
 空操作。它把多项操作合在一次 framed TCP 往返里，**不是事务，也不回滚**。
 
 `BatchError` 包含从 0 开始的 `failed_index`、之前成功项的 `completed_results`
@@ -689,15 +684,16 @@ results = await tinyray.abatch(handle, calls)
 此前的项已完成；失败方法抛错前可能已有副作用；之后的项不会执行。每项结果在
 执行下一项之前就被序列化，且每项之前重新检查 fencing。
 
-传输超时针对整个批次交换，不是每项各享一份。`OutcomeUnknown` 表示不知道执行了
+显式设置的传输超时针对整个批次交换，不是每项各享一份；默认不设截止时间。
+`OutcomeUnknown` 表示不知道执行了
 哪一段，也可能整批都执行了；异步取消只停止等待，不撤销远端执行。库不会自动重试，
 也不会把旧 HTTP 服务悄悄降级成逐项调用；旧 URL 会被明确拒绝为不兼容端点。
 
-每项的 `CallContext.request_id` 从批次 ID 和下标稳定派生。短 ID 形如
-`<batch-id>:<index>`；长 ID 带确定性哈希，保持在 200 字符内。应用需要核对重试
+每项的 `CallContext.request_id` 从完整批次 ID 和下标稳定派生，形如
+`<batch-id>:<index>`，不截断或哈希根 ID。应用需要核对重试
 结果时，用 `request_id()` 固定批次 ID；去重仍由应用负责。
 
-一批占一个并发槽，`calls` 按一次请求计数；任一项失败则整次请求计入 `failed`。
+一批在 `calls` 中按一次请求计数；任一项失败则整次请求计入 `failed`。
 
 ## Rust SDK
 

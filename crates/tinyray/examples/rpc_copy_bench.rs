@@ -3,7 +3,7 @@ use serde_json::json;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
-use tinyray_proto::rpc::{RpcOperation, RpcRequest, MAX_RPC_FRAME_BYTES};
+use tinyray_proto::rpc::{RpcOperation, RpcRequest};
 use tinyray_proto::wire::{decode_message, encode_message};
 
 #[derive(Deserialize)]
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "echo",
             payload.clone(),
         );
-        let encoded = encode_message(&request, MAX_RPC_FRAME_BYTES)?;
+        let encoded = encode_message(&request, usize::MAX)?;
         let clone_us = measure(
             || {
                 black_box(payload.clone());
@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let encode_us = measure(
             || {
-                black_box(encode_message(&request, MAX_RPC_FRAME_BYTES).unwrap());
+                black_box(encode_message(&request, usize::MAX).unwrap());
             },
             rounds,
         );
@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let round_trip_us = measure(
             || {
-                let encoded = encode_message(&request, MAX_RPC_FRAME_BYTES).unwrap();
+                let encoded = encode_message(&request, usize::MAX).unwrap();
                 black_box(decode_message::<RpcRequest>(&encoded).unwrap());
             },
             rounds,
