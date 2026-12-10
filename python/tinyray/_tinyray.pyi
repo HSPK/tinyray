@@ -204,7 +204,6 @@ class RpcServer:
         ],
         owned: Callable[[], bool],
         host: str = "0.0.0.0",
-        max_concurrency: int | None = None,
     ) -> None: ...
     @property
     def port(self) -> int: ...

@@ -1,9 +1,4 @@
-"""计数器存在，是为了让"要不要拆独立通道"这个问题有答案。
-
-`max_concurrency` 挡住的是无限堆积，不是隔离：并发槽被长驻调用占满之后，control
-调用和别的调用一样吃 503。这件事是不是正在发生，不该靠感觉判断 —— 所以
-`refused` 要和 `peak_in_flight` 摆在一起看。
-"""
+"""Serving load counters and application-owned method concurrency."""
 
 from __future__ import annotations
 
@@ -43,13 +38,31 @@ def test_stats_counts_what_was_served(registry):
         assert got["busy_ms"] >= 0
 
 
-def test_stats_shows_saturation_rather_than_leaving_it_to_guesswork(registry):
-    """槽位被占满时，control 调用同样会吃 503 —— 这正是要能看见的东西。"""
-    with tinyray.join("svc", slot=0, serves=Slow(), max_concurrency=2) as me:
+def test_method_owned_limit_does_not_block_control_calls(registry):
+    entered = threading.Semaphore(0)
+    release = threading.Event()
+    slots = threading.Semaphore(2)
+    lock = threading.Lock()
+    active = peak = 0
+
+    class Limited(Slow):
+        def slow(self, ms: int) -> int:
+            nonlocal active, peak
+            with slots:
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    entered.release()
+                    assert release.wait(5), "the test did not release its blocked methods"
+                    return ms
+                finally:
+                    with lock:
+                        active -= 1
+
+    with tinyray.join("svc", slot=0, serves=Limited()) as me:
         me.publish(ready=True)
         h = tinyray.pool("svc").slot(0)
-        assert me.stats()["concurrency_limit"] == 2
-
         errors: list = []
 
         def hog() -> None:
@@ -58,22 +71,28 @@ def test_stats_shows_saturation_rather_than_leaving_it_to_guesswork(registry):
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
-        holders = [threading.Thread(target=hog) for _ in range(2)]
+        holders = [threading.Thread(target=hog) for _ in range(4)]
         for t in holders:
             t.start()
-        time.sleep(0.25)  # 两个槽都占住了
-
-        peak = me.stats()["peak_in_flight"]
-        with pytest.raises(tinyray.NotDelivered):
-            h.quick()  # 一次"控制面"调用，同样被挡在外面
-
-        for t in holders:
-            t.join(timeout=10)
+        try:
+            assert entered.acquire(timeout=5)
+            assert entered.acquire(timeout=5)
+            deadline = time.monotonic() + 5
+            while me.stats()["in_flight"] != 4:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            assert h.quick() == 1
+            assert me.stats()["peak_in_flight"] == 5
+        finally:
+            release.set()
+            for t in holders:
+                t.join(timeout=10)
         got = me.stats()
         assert not errors, errors
-        assert peak == 2, f"占满时 peak_in_flight 是 {peak}，应该是 2"
-        assert got["refused"] == 1, f"被拒的次数记成了 {got['refused']}"
-        assert got["peak_in_flight"] == 2
+        assert not any(t.is_alive() for t in holders)
+        assert peak == 2
+        assert got["calls"] == 5
+        assert got["in_flight"] == 0
 
 
 def test_stats_reports_what_this_member_publishes(registry):

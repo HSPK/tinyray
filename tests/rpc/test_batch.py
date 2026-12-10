@@ -83,7 +83,7 @@ class Service:
 @pytest.fixture
 def served(monkeypatch):
     service = Service()
-    server = MethodServer(service, "batch/0#1", host="127.0.0.1", max_concurrency=1)
+    server = MethodServer(service, "batch/0#1", host="127.0.0.1")
     server.still_ours = lambda: service.owned
     handle = tinyray.Handle(
         "batch",
@@ -301,7 +301,7 @@ def test_takeover_between_items_fences_the_remaining_prefix(served, send_batch):
     assert _settled(server)["failed"] == 1
 
 
-def test_overload_refuses_the_entire_batch_before_execution(served, send_batch):
+def test_a_blocked_batch_does_not_limit_other_calls(served, send_batch):
     service, server, handle = served
     result = []
     errors = []
@@ -316,11 +316,9 @@ def test_overload_refuses_the_entire_batch_before_execution(served, send_batch):
     thread.start()
     try:
         assert service.entered.wait(5)
-        with pytest.raises(NotDelivered, match="concurrency"):
-            send_batch(handle, [Call("record", (3,)), Call("record", (4,))])
-        with pytest.raises(NotDelivered):
-            handle.record(5)
-        assert service.events == [1]
+        assert send_batch(handle, [Call("record", (3,)), Call("record", (4,))]) == [3, 4]
+        assert handle.record(5) == 5
+        assert service.events == [1, 3, 4, 5]
     finally:
         service.release.set()
         thread.join(5)
@@ -328,8 +326,7 @@ def test_overload_refuses_the_entire_batch_before_execution(served, send_batch):
     assert not errors
     assert result == [1, 2]
     stats = _settled(server)
-    assert stats["calls"] == 1
-    assert stats["refused"] == 2
+    assert stats["calls"] == 3
     assert send_batch(handle, [Call("record", (6,))]) == [6]
 
 

@@ -6,7 +6,6 @@ static GLOBAL_REPLIES: ProcessLocal<Arc<Semaphore>> = ProcessLocal::new();
 pub struct ServerConfig {
     pub listen: String,
     pub identity: String,
-    pub max_concurrency: Option<usize>,
     pub ownership: Option<Arc<AtomicBool>>,
     pub worker_threads: usize,
 }
@@ -16,7 +15,6 @@ impl ServerConfig {
         Self {
             listen: listen.into(),
             identity: identity.into(),
-            max_concurrency: None,
             ownership: None,
             worker_threads: 4,
         }
@@ -26,7 +24,6 @@ impl ServerConfig {
 #[derive(Clone, Debug, Default)]
 pub struct ServerStats {
     pub calls: u64,
-    pub refused: u64,
     pub connections_refused: u64,
     pub failed: u64,
     pub in_flight: usize,
@@ -54,7 +51,6 @@ struct ServerState {
     identity: String,
     service: Arc<dyn Service>,
     ownership: Option<Arc<AtomicBool>>,
-    admission: Option<Arc<Semaphore>>,
     connection_admission: Arc<Semaphore>,
     global_connections: Arc<Semaphore>,
     frames: Arc<Semaphore>,
@@ -78,7 +74,6 @@ struct ServerCounters {
     small_frame_bytes: Arc<AtomicUsize>,
     bulk_frame_bytes: Arc<AtomicUsize>,
     calls: AtomicU64,
-    refused: AtomicU64,
     connections_refused: AtomicU64,
     failed: AtomicU64,
     in_flight: AtomicUsize,
@@ -105,11 +100,6 @@ impl Server {
         handle: tokio::runtime::Handle,
         runtime: Option<Arc<RuntimeOwner>>,
     ) -> Result<Self, CallError> {
-        if config.max_concurrency == Some(0) {
-            return Err(CallError::NotDelivered(
-                "max_concurrency must be positive".into(),
-            ));
-        }
         let std_listener = bind_tcp_listener(&config.listen)
             .map_err(|error| CallError::NotDelivered(error.to_string()))?;
         let endpoint = std_listener
@@ -125,9 +115,6 @@ impl Server {
             identity: config.identity,
             service,
             ownership: config.ownership,
-            admission: config
-                .max_concurrency
-                .map(|limit| Arc::new(Semaphore::new(limit))),
             connection_admission: Arc::new(Semaphore::new(SERVER_CONNECTION_LIMIT)),
             global_connections: server_global_connections(),
             frames: Arc::new(Semaphore::new(SERVER_FRAME_LIMIT)),
@@ -176,7 +163,6 @@ impl Server {
         let counters = &self.state.counters;
         ServerStats {
             calls: counters.calls.load(Ordering::Relaxed),
-            refused: counters.refused.load(Ordering::Relaxed),
             connections_refused: counters.connections_refused.load(Ordering::Relaxed),
             failed: counters.failed.load(Ordering::Relaxed),
             in_flight: counters.in_flight.load(Ordering::Relaxed),
@@ -278,11 +264,10 @@ struct Flight {
     counters: Arc<ServerCounters>,
     started: Instant,
     answered: bool,
-    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Flight {
-    fn new(counters: Arc<ServerCounters>, permit: Option<OwnedSemaphorePermit>) -> Self {
+    fn new(counters: Arc<ServerCounters>) -> Self {
         let current = counters.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         counters
             .peak_in_flight
@@ -291,7 +276,6 @@ impl Flight {
             counters,
             started: Instant::now(),
             answered: false,
-            _permit: permit,
         }
     }
 
@@ -319,6 +303,7 @@ impl Drop for Flight {
 }
 
 struct ServerConnection {
+    server: Arc<ServerState>,
     writer: AsyncMutex<Option<OwnedWriteHalf>>,
     closed: AtomicBool,
     shutdown: Notify,
@@ -328,8 +313,9 @@ struct ServerConnection {
 }
 
 impl ServerConnection {
-    fn new(state: &ServerState, writer: OwnedWriteHalf) -> Self {
+    fn new(state: &Arc<ServerState>, writer: OwnedWriteHalf) -> Self {
         Self {
+            server: state.clone(),
             writer: AsyncMutex::new(Some(writer)),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),
@@ -339,7 +325,7 @@ impl ServerConnection {
         }
     }
 
-    fn prepare(&self, reply: &RpcReply) -> Option<AdmittedFrame> {
+    async fn prepare(&self, reply: &RpcReply) -> Option<AdmittedFrame> {
         struct Count(usize);
         impl std::io::Write for Count {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -353,16 +339,43 @@ impl ServerConnection {
                 Ok(())
             }
         }
-        let admission = try_admit_slots(&self.global_replies, &self.replies)?;
         let mut length = Count(0);
         rmp_serde::encode::write_named(&mut length, reply).ok()?;
+        if self.closed.load(Ordering::Acquire) || self.server.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let admission = if let Some(admission) =
+            try_admit_slots(&self.global_replies, &self.replies)
+        {
+            admission
+        } else {
+            let shutdown = self.shutdown.notified();
+            let server_shutdown = self.server.shutdown.notified();
+            tokio::pin!(shutdown, server_shutdown);
+            shutdown.as_mut().enable();
+            server_shutdown.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) || self.server.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            tokio::select! {
+                _ = shutdown => return None,
+                _ = server_shutdown => return None,
+                admission = async {
+                    let local = self.replies.clone().acquire_owned().await
+                        .expect("reply admission is never closed");
+                    let global = self.global_replies.clone().acquire_owned().await
+                        .expect("reply admission is never closed");
+                    (global, local)
+                } => admission,
+            }
+        };
         let mut bytes = Vec::with_capacity(length.0);
         rmp_serde::encode::write_named(&mut bytes, reply).ok()?;
         Some(AdmittedFrame { bytes, admission })
     }
 
     async fn write(&self, reply: RpcReply) {
-        let frame = self.prepare(&reply);
+        let frame = self.prepare(&reply).await;
         drop(reply);
         self.write_prepared(frame, None).await;
     }
@@ -603,6 +616,9 @@ async fn serve_connection(
             }
         };
         drop(frame.bytes);
+        let (input_slots, input_bytes) = frame.admission;
+        // Frame admission protects decoding, not the lifetime of a handler.
+        drop(input_slots);
         if let Err(error) = validate_request(&request) {
             connection
                 .write(RpcReply::error(
@@ -667,24 +683,6 @@ async fn serve_connection(
                 .await;
             continue;
         }
-        let permit = match &state.admission {
-            Some(admission) => match admission.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    state.counters.refused.fetch_add(1, Ordering::Relaxed);
-                    connection
-                        .write(RpcReply::error(
-                            request.request_id,
-                            RpcStatus::ConcurrencyRefused,
-                            "Busy",
-                            "at the concurrency limit",
-                        ))
-                        .await;
-                    continue;
-                }
-            },
-            None => None,
-        };
         let token = CancellationToken::default();
         {
             let mut requests = connection.requests.lock().unwrap();
@@ -697,7 +695,7 @@ async fn serve_connection(
         let connection_for_request = connection.clone();
         requests.spawn(async move {
             let request_id = request.request_id.clone();
-            let mut flight = Flight::new(state_for_request.counters.clone(), permit);
+            let mut flight = Flight::new(state_for_request.counters.clone());
             let context = CallContext {
                 caller: Arc::from(request.caller),
                 caller_seated: request.caller_seated,
@@ -736,18 +734,21 @@ async fn serve_connection(
                 error: response.error,
                 payload: response.payload,
             };
-            let prepared = connection_for_request.prepare(&reply).or_else(|| {
-                reply = RpcReply::error(
-                    &request_id,
-                    RpcStatus::Internal,
-                    "ReplyError",
-                    "RPC reply exceeds the frame limit or the bounded reply queue is full",
-                );
-                connection_for_request.prepare(&reply)
-            });
+            let prepared = match connection_for_request.prepare(&reply).await {
+                Some(frame) => Some(frame),
+                None => {
+                    reply = RpcReply::error(
+                        &request_id,
+                        RpcStatus::Internal,
+                        "ReplyError",
+                        "RPC reply exceeds the frame limit",
+                    );
+                    connection_for_request.prepare(&reply).await
+                }
+            };
             flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);
             drop(reply);
-            drop(frame.admission);
+            drop(input_bytes);
             drop(flight);
             connection_for_request
                 .write_prepared(prepared, Some(&request_id))

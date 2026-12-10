@@ -102,23 +102,28 @@ Hand an ordinary object to `serves=` and its public methods become the
 interface -- no decorators, no IDL.
 
 ```python
+import threading
+
 import tinyray
 
 
 class Collector:
+    def __init__(self):
+        self.slots = threading.Semaphore(64)
+
     def assign(self, task: str) -> dict:
-        return {"took": task}
+        with self.slots:
+            return {"took": task}
 
 
-with tinyray.join(
-    "collector", slot=0, serves=Collector(), max_concurrency=64
-) as me:
+with tinyray.join("collector", slot=0, serves=Collector()) as me:
     me.publish({"model_version": 17}, ready=True)
     ...
 ```
 
-`max_concurrency` caps concurrency. Past it callers are refused rather than
-queued -- a refusal is bounded, a queue is not.
+Methods own their concurrency control. This semaphore limits only concurrent
+`assign()` executions, leaving other methods independent. Async methods can use
+`asyncio.Semaphore` with `async with` in the application's event loop.
 
 The advertised address is a native `host:port` endpoint. Calls use persistent
 TCP, with a big-endian `u32` frame length and a MessagePack envelope:

@@ -64,7 +64,6 @@ pub struct MemberBuilder {
     coalesce_ms: u64,
     listen: String,
     advertise_host: Option<String>,
-    max_concurrency: Option<usize>,
     rpc_worker_threads: usize,
     service: Option<Arc<dyn Service>>,
 }
@@ -79,7 +78,6 @@ impl MemberBuilder {
             coalesce_ms: 50,
             listen: "127.0.0.1:0".into(),
             advertise_host: None,
-            max_concurrency: None,
             rpc_worker_threads: 4,
             service: None,
         }
@@ -102,11 +100,6 @@ impl MemberBuilder {
 
     pub fn advertise_host(mut self, host: impl Into<String>) -> Self {
         self.advertise_host = Some(host.into());
-        self
-    }
-
-    pub fn max_concurrency(mut self, limit: usize) -> Self {
-        self.max_concurrency = Some(limit);
         self
     }
 
@@ -158,8 +151,7 @@ impl MemberBuilder {
                 shared: shared.clone(),
                 inner: service,
             });
-            let mut config = ServerConfig::new(self.listen, identity.clone());
-            config.max_concurrency = self.max_concurrency;
+            let config = ServerConfig::new(self.listen, identity.clone());
             let server = rpc_runtime.start_server(config, owned)?;
             let endpoint = advertised_endpoint(server.endpoint(), self.advertise_host.as_deref())?;
             {

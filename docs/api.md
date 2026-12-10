@@ -29,7 +29,6 @@ tinyray.join(
     slot: int | None = None,
     url: str | None = None,
     serves: Any = None,
-    max_concurrency: int | None = None,
     timeout: float = FIRST_BEAT_S,
     registry_url: str | None = None,
     coalesce_ms: int = 50,
@@ -64,8 +63,6 @@ TinyRay 不从启动器读取进程数。要等指定数量的就绪成员，由
   类型标注即校验表，可以省略。已写的参数或返回类型注解如果无法解析，`join()` 会在登记服务前
   抛出 `TypeError`，指出出错的方法。地址自动登记。服务发现公布的是整个池的方法列表，
   不是每个成员各自的列表（见 [`Handle`](#handle)）。
-- **`max_concurrency=`** —— 同时执行的调用数上限。超了返回 `NotDelivered`
-  给调用方，不排队。默认无限制。
 - **`coalesce_ms=`** —— 持续变化时成员通信的合并等待预算，单位毫秒，默认仍为 50。
   较小值降低突发变化的通知延迟，但会增加请求数；0 关闭这项间隔限制。只接受
   非负整数，实际间隔不超过租约的四分之一，避免大值阻碍续租。
@@ -123,15 +120,12 @@ TinyRay 不从启动器读取进程数。要等指定数量的就绪成员，由
 | 键 | 含义 |
 |---|---|
 | `calls` / `failed` | 处理过几次调用，其中几次抛了 |
-| `refused` | 因为到并发上限被挡回去几次（503）|
 | `in_flight` / `peak_in_flight` | 此刻在飞几个，历史峰值多少 |
 | `busy_ms` | 花在处理函数里的总时间 |
-| `concurrency_limit` | `max_concurrency` 的值 |
 
-这一半存在，是为了让"要不要给长调用单开一条通道"有答案而不是有观点。
-`max_concurrency` 挡的是无限堆积，**不是隔离**：并发槽被占满之后，control 调用
-和别的调用一样吃 503。`refused` 和 `peak_in_flight` 摆在一起看，就知道这件事是
-不是正在发生。
+用 `in_flight`、`peak_in_flight` 和 `busy_ms` 观察服务负载。并发控制由应用在
+RPC 方法中实现，例如使用信号量；tinyray 不额外设置业务执行并发上限。
+客户端在途调用和传输资源限制仍然适用。
 
 ### 发布状态
 
@@ -496,7 +490,12 @@ status 是 `success`、`method_not_found`、`fenced`、`caller_fault`、
 的迟到回复会被丢弃，不会毒掉别的调用。没有 HTTP/JSON listener 或兼容 fallback。
 方法 frame 的硬上限是 32 MiB，长度前缀会在分配 body 之前检查；连接数、在途
 frame 数仍有进程和服务级别的上限。请求和响应都不按并发 frame 的累计字节数限流。
-`max_concurrency` 仍在进入 Python 方法前逐请求限流；batch 只占一个槽，内部仍串行。
+接收 frame 的名额在解码后释放，不随 handler 占用，因此 128 个服务级接收槽和
+512 个进程级接收槽不再是业务执行并发上限。原生 `frames_in_flight` 只统计正在
+接收/解码的 frame，handler 执行数看 `in_flight`。回复队列满时异步等待，关闭
+服务或连接会中断等待，不因队列暂时满而断开复用连接。
+并发控制由 RPC 方法自行实现；batch 内部的方法仍串行执行，独立调用和其他
+batch 不会因此被阻塞。
 
 客户端池里的连接最多空闲复用 10 秒。服务端只在没有活跃调用时按 15 秒 idle
 关闭连接；一旦 frame 开始，prefix/body 共用一份绝对 15 秒截止时间。这个 5 秒

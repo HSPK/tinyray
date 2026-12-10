@@ -674,14 +674,13 @@ struct SharedRpcServer {
 #[pymethods]
 impl SharedRpcServer {
     #[new]
-    #[pyo3(signature = (identity, methods, callback, owned, host="0.0.0.0", max_concurrency=None))]
+    #[pyo3(signature = (identity, methods, callback, owned, host="0.0.0.0"))]
     fn new(
         identity: String,
         methods: Vec<String>,
         callback: Py<PyAny>,
         owned: Py<PyAny>,
         host: &str,
-        max_concurrency: Option<usize>,
     ) -> PyResult<Self> {
         let listen = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:0")
@@ -693,8 +692,7 @@ impl SharedRpcServer {
             callback: Arc::new(callback),
             owned: Arc::new(owned),
         });
-        let mut config = tinyray::ServerConfig::new(listen, identity.clone());
-        config.max_concurrency = max_concurrency;
+        let config = tinyray::ServerConfig::new(listen, identity.clone());
         let global = current_global().map_err(PyRuntimeError::new_err)?;
         let server = tinyray::Server::start_on(global.runtime.handle(), config, service)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -756,7 +754,6 @@ impl SharedRpcServer {
         let stats = server.stats();
         HashMap::from([
             ("calls".into(), stats.calls),
-            ("refused".into(), stats.refused),
             ("connections_refused".into(), stats.connections_refused),
             ("failed".into(), stats.failed),
             ("in_flight".into(), stats.in_flight as u64),

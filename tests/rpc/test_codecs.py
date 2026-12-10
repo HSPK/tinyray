@@ -73,7 +73,7 @@ class Service:
 @pytest.fixture
 def echo():
     service = Service()
-    server = MethodServer(service, "codec/0#1", host="127.0.0.1", max_concurrency=2)
+    server = MethodServer(service, "codec/0#1", host="127.0.0.1")
     handle = tinyray.Handle(
         "codec",
         {

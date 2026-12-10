@@ -32,7 +32,6 @@ tinyray.join(
     slot: int | None = None,
     url: str | None = None,
     serves: Any = None,
-    max_concurrency: int | None = None,
     timeout: float = FIRST_BEAT_S,
     registry_url: str | None = None,
     coalesce_ms: int = 50,
@@ -77,8 +76,6 @@ registered, can be reclaimed after the watches expire.
   `TypeError` naming the method before registering the service. The address
   is registered for you. Discovery advertises one method list per pool, not
   per member (see [`Handle`](#handle)).
-- **`max_concurrency=`** -- a ceiling on calls running at once. Past it the
-  caller gets `NotDelivered` rather than a queue. Unlimited by default.
 - **`coalesce_ms=`** -- coalescing delay for rapidly changing membership
   traffic, in milliseconds. The default remains 50; smaller values reduce
   burst notification latency at the cost of more requests. Zero opts out of
@@ -143,16 +140,13 @@ This process's own registration.
 | Key | Meaning |
 |---|---|
 | `calls` / `failed` | Calls handled, and how many raised |
-| `refused` | Calls turned away at the concurrency limit (503) |
 | `in_flight` / `peak_in_flight` | How many are running now, and the high-water mark |
 | `busy_ms` | Total time spent inside handlers |
-| `concurrency_limit` | The value of `max_concurrency` |
 
-This half exists so that "should long calls get their own channel?" has an
-answer rather than an opinion. `max_concurrency` bounds pile-up, **not
-isolation**: once the slots are full, a control call gets the same 503 as any
-other. Reading `refused` next to `peak_in_flight` tells you whether that is
-happening.
+Use `in_flight`, `peak_in_flight`, and `busy_ms` to observe serving load.
+Applications control concurrency inside their RPC methods, for example with
+a semaphore; tinyray adds no handler concurrency limit. Client in-flight and
+transport resource limits still apply.
 
 ### Publishing state
 
@@ -596,8 +590,13 @@ is no HTTP/JSON listener or compatibility fallback. Method frames have a hard
 32 MiB cap, checked from the length prefix before body allocation. Connection
 and in-flight frame counts have process-global and per-server limits.
 Concurrent request and reply frames have no aggregate byte limit.
-`max_concurrency` still gates each request before Python invocation; a batch
-is one admission unit and remains sequential internally.
+Receive slots are released after decoding, not held for the handler lifetime,
+so the 128 per-server and 512 process-wide receive slots do not cap handler
+concurrency. Native `frames_in_flight` counts frames being received/decoded;
+`in_flight` counts handlers. A full reply queue waits asynchronously, interrupted
+by server or connection shutdown, instead of disconnecting multiplexed calls.
+RPC methods own their concurrency control. Methods within one batch remain
+sequential without blocking independent calls or other batches.
 
 Client pools reuse a connection for at most 10 idle seconds. The server closes
 a connection after 15 idle seconds when no calls are active, and gives a

@@ -63,7 +63,8 @@ safe to run twice.
 
 ## Status
 
-**0.20.1** ([PyPI](https://pypi.org/project/tinyray/)) uses `publish()` for member
+**0.21.0** ([PyPI](https://pypi.org/project/tinyray/)) removes `max_concurrency`;
+RPC methods own their business concurrency control. It uses `publish()` for member
 state and readiness, and `watch()` for roster changes. RPC carries ordinary
 MessagePack payloads; `BlobRef` is no longer supported. Wheels target
 py3.10-3.13 on Linux x86_64 / aarch64 and macOS universal2.

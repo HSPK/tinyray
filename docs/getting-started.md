@@ -88,19 +88,25 @@ TinyRay 不读 `WORLD_SIZE`；应用可以在等待其他成员时使用它。
 把一个普通对象交给 `serves=`，它的公开方法就是接口 —— 不用装饰器，不用 IDL。
 
 ```python
+import threading
+
 import tinyray
 
 class Collector:
-    def assign(self, task: str) -> dict:
-        return {"took": task}
+    def __init__(self):
+        self.slots = threading.Semaphore(64)
 
-with tinyray.join("collector", slot=0,
-                  serves=Collector(), max_concurrency=64) as me:
+    def assign(self, task: str) -> dict:
+        with self.slots:
+            return {"took": task}
+
+with tinyray.join("collector", slot=0, serves=Collector()) as me:
     me.publish({"model_version": 17}, ready=True)
     ...
 ```
 
-`max_concurrency` 给并发封顶。超了直接拒绝而不是排队 —— 拒绝是有界的，排队不是。
+并发控制由方法自己负责。上例只限制 `assign()` 同时执行的数量，其他方法不受
+这把信号量影响；异步方法可在应用事件循环中用 `asyncio.Semaphore` 配合 `async with`。
 
 登记的是原生 `host:port` 端点。调用复用持久 TCP，每帧是 `u32` 大端长度加
 MessagePack envelope：

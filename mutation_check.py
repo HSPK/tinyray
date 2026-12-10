@@ -1216,14 +1216,6 @@ MUTANTS.extend(
             "cargo:tinyray:external_client_cancellation_removes_the_waiter_synchronously",
         ),
         (
-            "overloaded method calls wait in a queue",
-            RS_SDK_TRANSPORT_SERVER,
-            "        Some(admission) => match admission.clone().try_acquire_owned() {",
-            "        Some(admission) => match admission.clone().acquire_owned().await {",
-            "tests/rpc/test_outcomes.py"
-            "::test_going_over_the_concurrency_limit_is_refused_not_queued",
-        ),
-        (
             "served calls disappear from native statistics",
             RS_SDK_TRANSPORT_SERVER,
             "flight.answered(prepared.is_none() || reply.status != RpcStatus::Success);",

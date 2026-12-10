@@ -50,7 +50,8 @@ job 是什么、结果能有多大、能不能重跑。
 
 ## 状态
 
-**0.20.1**（[PyPI](https://pypi.org/project/tinyray/)）统一用 `publish()` 发布成员状态和就绪标记，
+**0.21.0**（[PyPI](https://pypi.org/project/tinyray/)）移除 `max_concurrency`，业务并发由 RPC 方法自行控制。
+统一用 `publish()` 发布成员状态和就绪标记，
 用 `watch()` 观察名单。RPC 只传普通 MessagePack 数据，不再支持 `BlobRef`。
 提供 py3.10–3.13 的 Linux x86_64 / aarch64 与 macOS universal2 wheel。
 

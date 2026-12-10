@@ -292,7 +292,7 @@ STOPPED_LOOP_SERVER = textwrap.dedent(
         async def doubled(self, x: int) -> int: return x * 2
         def plain(self, x: int) -> int: return x + 1
     async def setup():
-        m = tinyray.join("stopped", slot=0, serves=S(), max_concurrency=2)
+        m = tinyray.join("stopped", slot=0, serves=S())
         m.publish(ready=True)
         return m
     if sys.argv[1] == "closed":
@@ -314,9 +314,8 @@ def test_a_member_still_answers_after_the_loop_it_joined_on_stops(registry, how)
     转不转。交给一个没人转的循环，`run_coroutine_threadsafe(...).result()`
     **没有超时**，于是永不返回。
 
-    实测 `max_concurrency=2`：两次 async 调用就把两个槽位永久占死，之后这个成员
-    对**任何**调用都答 `at its concurrency limit`，连同步方法也一样 —— 而它还在
-    注册、还在心跳、还在广告地址。循环被关掉那种也没好到哪去：调用方收到的是
+    这种调用会一直占着执行资源，而成员还在注册、还在心跳、还在广告地址。
+    循环被关掉那种也没好到哪去：调用方收到的是
     `RemoteError: Event loop is closed`，好像是它的方法抛了异常，其实方法压根
     没跑。
 
@@ -337,7 +336,6 @@ def test_a_member_still_answers_after_the_loop_it_joined_on_stops(registry, how)
             h = tinyray.pool("stopped").slot(0)
             assert h.doubled.timeout(5)(21) == 42
             assert h.doubled.timeout(5)(3) == 6
-            # 槽位得还回来。带着 bug 时这一句是 `at its concurrency limit`。
             assert h.plain(1) == 2, "两次 async 调用之后，这个成员再也不答话了"
     finally:
         try:

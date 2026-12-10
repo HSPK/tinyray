@@ -459,9 +459,8 @@ async fn rust_member_serves_typed_raw_context_errors_and_batches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rust_client_multiplexes_out_of_order_and_refuses_overload() {
-    let mut config = tinyray::ServerConfig::new("127.0.0.1:0", "service/0#1");
-    config.max_concurrency = Some(2);
+async fn rust_client_multiplexes_out_of_order_and_preserves_timeout_outcomes() {
+    let config = tinyray::ServerConfig::new("127.0.0.1:0", "service/0#1");
     let mut server = tinyray::Server::start(config, Arc::new(router())).unwrap();
     let client = Client::from_current().unwrap();
 
@@ -506,20 +505,19 @@ async fn rust_client_multiplexes_out_of_order_and_refuses_overload() {
         &200,
         Duration::from_secs(2),
     );
-    let refused = client.call_arg_async::<_, u64>(
+    let third = client.call_arg_async::<_, u64>(
         server.endpoint(),
         "service/0#1",
         "sleep",
         "caller",
-        "refused",
+        "third",
         &1,
         Duration::from_secs(2),
     );
-    let (first, second, refused) = tokio::join!(first, second, refused);
+    let (first, second, third) = tokio::join!(first, second, third);
     assert_eq!(first.unwrap(), 200);
     assert_eq!(second.unwrap(), 200);
-    assert!(matches!(refused, Err(CallError::ConcurrencyRefused(_))));
-    assert_eq!(server.stats().refused, 1);
+    assert_eq!(third.unwrap(), 1);
 
     let timed_out = client
         .call_arg_async::<_, u64>(

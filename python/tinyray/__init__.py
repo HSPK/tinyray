@@ -1372,11 +1372,8 @@ class Member:
         """Counters for this process: the heartbeat, the watches, and -- if it
         serves anything -- the calls it has been asked to run.
 
-        The serving half exists so "do the long calls need a transport of their
-        own" is a question with an answer. `max_concurrency` bounds pile-up,
-        but it does not keep control traffic apart from data traffic: once every
-        slot is held, a control call is refused like any other. `refused` next
-        to `peak_in_flight` says whether that is happening.
+        Use `in_flight`, `peak_in_flight`, and `busy_ms` to observe serving load.
+        Methods own their concurrency control; tinyray adds no handler limit.
 
         | key | meaning |
         |---|---|
@@ -1386,7 +1383,7 @@ class Member:
         | `watch_wakeups` | times the local cache moved and woke a waiter |
         | `state_bytes` | size of what this member is publishing |
         | `pool_revision` | version of its own pool, as last heard |
-        | `calls` / `failed` / `refused` | served, raised, turned away at the limit |
+        | `calls` / `failed` | served, raised |
         | `in_flight` / `peak_in_flight` | concurrent calls now, and the most so far |
         | `busy_ms` | total time spent inside handlers |
         """
@@ -1394,8 +1391,6 @@ class Member:
         out = self._c.stats()
         if self._server is not None:
             out.update(self._server.counters.snapshot())
-            if self._server.limit is not None:
-                out["concurrency_limit"] = self._server.limit
         return out
 
     @property
@@ -1584,7 +1579,6 @@ def join(
     slot: int | None = None,
     url: str | None = None,
     serves: Any = None,
-    max_concurrency: int | None = None,
     timeout: float = FIRST_BEAT_S,
     registry_url: str | None = None,
     coalesce_ms: int = 50,
@@ -1595,11 +1589,9 @@ def join(
     a launcher rank such as `TINYRAY_SLOT`. Slots may be sparse. A new tenure cannot join an
     occupied slot until its holder leaves or its lease expires.
 
-    `max_concurrency` bounds how many calls this process will run at once.
-    Past it callers are refused rather than queued, and a refusal is bounded
-    where an unbounded thread count is not -- a hundred workers all pulling at
-    the same moment is otherwise a hundred threads. The refusal arrives as
-    NotDelivered, because nothing ran, so retrying elsewhere is safe.
+    Methods own their concurrency control, for example with a semaphore
+    inside the method. Tinyray adds no server-side handler concurrency limit.
+    Client in-flight and transport resource limits still apply.
 
     `timeout` is how long to keep trying before giving up on the registry.
     Launchers routinely start ranks before it is listening, so waiting is the
@@ -1649,9 +1641,7 @@ def join(
         server = None
         methods: list[str] = []
         if serves is not None:
-            server = _MethodServer(
-                serves, _identity(pool, slot, incarnation), max_concurrency=max_concurrency
-            )
+            server = _MethodServer(serves, _identity(pool, slot, incarnation))
             cleanup.callback(server.close)
             methods = server.methods
             url = _checked_method_endpoint(url) if url is not None else server.url(_advertise())

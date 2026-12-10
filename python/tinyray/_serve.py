@@ -189,7 +189,6 @@ class Counters:
 
     __slots__ = (
         "calls",
-        "refused",
         "failed",
         "in_flight",
         "peak_in_flight",
@@ -200,7 +199,6 @@ class Counters:
 
     def __init__(self, native: Any = None) -> None:
         self.calls = 0
-        self.refused = 0
         self.failed = 0
         self.in_flight = 0
         self.peak_in_flight = 0
@@ -223,17 +221,12 @@ class Counters:
             self.in_flight -= 1
             self.busy_ns += spent_ns
 
-    def refuse(self) -> None:
-        with self._lock:
-            self.refused += 1
-
     def snapshot(self) -> dict[str, int]:
         if self._native is not None:
             return dict(self._native.stats())
         with self._lock:
             return {
                 "calls": self.calls,
-                "refused": self.refused,
                 "failed": self.failed,
                 "in_flight": self.in_flight,
                 "peak_in_flight": self.peak_in_flight,
@@ -625,10 +618,7 @@ class MethodServer:
         obj: Any,
         identity: str,
         host: str = "0.0.0.0",
-        max_concurrency: int | None = None,
     ):
-        if max_concurrency is not None and max_concurrency <= 0:
-            raise ValueError("max_concurrency has to be positive or None")
         self.dispatch = scan(obj)
         try:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -641,10 +631,8 @@ class MethodServer:
             self._dispatch,
             self._dispatch.owned,
             host,
-            max_concurrency,
         )
         self.counters = Counters(self._srv)
-        self.limit = max_concurrency
         self.port = self._srv.port
         self._endpoints: set[str] = set()
         self._closed = False
